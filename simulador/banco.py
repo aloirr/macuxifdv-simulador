@@ -16,6 +16,9 @@ from pathlib import Path
 from . import contrato as k
 
 
+CAMPOS_FISCAIS = {"filial": "regime_pis_cofins", "produto": "cest"}
+
+
 def _q(nome: str) -> str:
     return '"' + nome.replace('"', '""') + '"'
 
@@ -37,18 +40,24 @@ class Banco:
         self._criar()
 
     def _criar(self) -> None:
-        for cad in k.ORDEM:
-            cols = ", ".join(f"{_q(c)} TEXT" for c in k.colunas(cad) if c != "external_id")
-            self.con.execute(f"CREATE TABLE IF NOT EXISTS {cad} (external_id TEXT PRIMARY KEY, {cols})")
-            self.con.execute(f"CREATE INDEX IF NOT EXISTS ix_{cad}_delta ON {cad}(alterado_em, external_id)")
-        self.con.execute("CREATE TABLE IF NOT EXISTS historico (em TEXT, cadastro TEXT, lote_id TEXT, status TEXT, recebidas INT, novas INT,"
-                         " atualizadas INT, inalteradas INT, obsoletas INT, com_erro INT, detalhe TEXT)")
-        self.con.execute("CREATE TABLE IF NOT EXISTS erros_linha (lote_id TEXT, cadastro TEXT, external_id TEXT, campo TEXT, codigo TEXT, mensagem TEXT)")
-        self.con.execute("""CREATE TABLE IF NOT EXISTS envios_lotes (
-            destino TEXT NOT NULL, cadastro TEXT NOT NULL, chave TEXT NOT NULL, impressao TEXT NOT NULL,
-            corpo TEXT, lote_id TEXT, recusado INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (destino, cadastro)
-        )""")
-        self.con.commit()
+        with self.con:
+            # Serializa a leitura do esquema e a migração ao abrir a mesma base.
+            self.con.execute("BEGIN IMMEDIATE")
+            for cad in k.ORDEM:
+                cols = ", ".join(f"{_q(c)} TEXT" for c in k.colunas(cad) if c != "external_id")
+                self.con.execute(f"CREATE TABLE IF NOT EXISTS {cad} (external_id TEXT PRIMARY KEY, {cols})")
+                self.con.execute(f"CREATE INDEX IF NOT EXISTS ix_{cad}_delta ON {cad}(alterado_em, external_id)")
+            for cad, campo in CAMPOS_FISCAIS.items():
+                colunas = {r["name"] for r in self.con.execute(f"PRAGMA table_info({_q(cad)})")}
+                if campo not in colunas:
+                    self.con.execute(f"ALTER TABLE {_q(cad)} ADD COLUMN {_q(campo)} TEXT")
+            self.con.execute("CREATE TABLE IF NOT EXISTS historico (em TEXT, cadastro TEXT, lote_id TEXT, status TEXT, recebidas INT, novas INT,"
+                             " atualizadas INT, inalteradas INT, obsoletas INT, com_erro INT, detalhe TEXT)")
+            self.con.execute("CREATE TABLE IF NOT EXISTS erros_linha (lote_id TEXT, cadastro TEXT, external_id TEXT, campo TEXT, codigo TEXT, mensagem TEXT)")
+            self.con.execute("""CREATE TABLE IF NOT EXISTS envios_lotes (
+                destino TEXT NOT NULL, cadastro TEXT NOT NULL, chave TEXT NOT NULL, impressao TEXT NOT NULL,
+                corpo TEXT, lote_id TEXT, recusado INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (destino, cadastro)
+            )""")
 
     # ------------------------------------------------------------------------------------------------ leitura e edição
     def contar(self, cad: str) -> int:
@@ -91,6 +100,10 @@ class Banco:
         sep = ";" if texto.split("\n", 1)[0].count(";") >= texto.split("\n", 1)[0].count(",") else ","
         leitor = csv.DictReader(io.StringIO(texto), delimiter=sep)
         cols = k.colunas(cad)
+        campo_fiscal = CAMPOS_FISCAIS.get(cad)
+        # Sem o cabeçalho fiscal, o upsert mantém o campo já gravado.
+        if campo_fiscal and campo_fiscal not in {c.strip() for c in leitor.fieldnames or ()}:
+            cols.remove(campo_fiscal)
         c = {"novas": 0, "alteradas": 0, "iguais": 0, "ignoradas": 0}
         atuais = {r["external_id"]: dict(r) for r in self.con.execute(f"SELECT * FROM {cad}")}
         agora = k.agora_utc()

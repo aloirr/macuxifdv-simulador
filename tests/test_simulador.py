@@ -378,3 +378,175 @@ def test_abre_sqlite_v1_sem_perder_cadastro_ou_historico(tmp_path):
     assert banco.erros("lote-antigo")[0]["codigo"] == "referencia_ausente"
     assert Sincronizador(banco, ErpIdempotente()).rodada(["vendedor"])["parados"] == []
     assert {linha["lote_id"] for linha in banco.historico()} == {"lote-antigo", "lote-0"}
+
+
+def _filial_fiscal(**extras):
+    return {"external_id": "F-TESTE", "ativo": "1", "alterado_em": "2026-11-28T15:00:00.000Z",
+            "codigo": "9101", "nome": "Filial fictícia", "crt": "3", **extras}
+
+
+def _produto_fiscal(**extras):
+    return {"external_id": "P-TESTE", "ativo": "1", "alterado_em": "2026-11-28T15:00:00.000Z",
+            "sku": "P1", "nome": "Produto fictício", "unidade": "UN", "ncm": "22021000", **extras}
+
+
+def _csv_fiscal(path, linha):
+    import csv
+
+    with path.open("w", encoding="utf-8-sig", newline="") as arquivo:
+        escritor = csv.DictWriter(arquivo, fieldnames=list(linha), delimiter=";")
+        escritor.writeheader()
+        escritor.writerow(linha)
+    return path
+
+
+def test_migracao_fiscal_preserva_cadastros_historico_e_envio_pendente(tmp_path):
+    from simulador.banco import EnvioLote
+
+    caminho = tmp_path / "legado.sqlite3"
+    original = Banco(caminho)
+    dados = {"filial": _filial_fiscal(), "produto": _produto_fiscal()}
+    campos = {"filial": "regime_pis_cofins", "produto": "cest"}
+    instante = dados["filial"]["alterado_em"]
+    envio = EnvioLote("idem-ficticia", "hash-ficticio", k.envelope(
+        "produto", [{"external_id": "P-TESTE", "ativo": True, "alterado_em": instante}], None,
+    ))
+    for cadastro, linha in dados.items():
+        original.gravar(cadastro, linha, tocar=False)
+    original.registrar_lote("produto", {"lote_id": "fiscal-antigo", "status": "concluido_com_erros",
+        "contagens": {"recebidas": 1, "com_erro": 1}, "erros": [
+            {"external_id": "P-TESTE", "campo": "ncm", "codigo": "regra_invalida", "mensagem": "Inválido"},
+        ]})
+    assert original.preparar_envio("destino-ficticio", "produto", envio, None)
+    original.confirmar_envio("destino-ficticio", "produto", envio.chave, "lote-pendente")
+    historico = original.historico()
+    erros = original.erros("fiscal-antigo")
+    pendente = original.ler_envio("destino-ficticio", "produto")
+    assert pendente is not None and pendente.lote_id == "lote-pendente"
+    with original.con:
+        original.con.execute("ALTER TABLE filial DROP COLUMN regime_pis_cofins")
+        original.con.execute("ALTER TABLE produto DROP COLUMN cest")
+    original.con.close()
+
+    for _ in range(2):
+        migrado = Banco(caminho)
+        for cadastro, linha in dados.items():
+            [atual] = migrado.linhas(cadastro)
+            assert atual[campos[cadastro]] in (None, "")
+            assert {chave: atual[chave] for chave in linha} == linha
+            assert migrado.pendentes(cadastro, {"alterado_em": instante, "external_id": linha["external_id"]}) == 0
+        assert migrado.historico() == historico
+        assert migrado.erros("fiscal-antigo") == erros
+        assert migrado.ler_envio("destino-ficticio", "produto") == pendente
+        migrado.con.close()
+
+
+@pytest.mark.parametrize(("cadastro", "montar", "campo", "valor"), [
+    ("filial", _filial_fiscal, "regime_pis_cofins", "nao_cumulativo"),
+    ("produto", _produto_fiscal, "cest", "0600700"),
+])
+def test_csv_fiscal_novo_e_legado_preservam_zeros_e_delta(tmp_path, monkeypatch, cadastro, montar, campo, valor):
+    banco = Banco(":memory:")
+    arquivo = tmp_path / (cadastro + ".csv")
+    linha = montar(**{campo: valor})
+    assert banco.importar_csv(cadastro, _csv_fiscal(arquivo, linha))["novas"] == 1
+    [gravada] = banco.linhas(cadastro)
+    assert gravada[campo] == valor
+    assert k.para_registro(cadastro, gravada)[0][campo] == valor
+    assert banco.exportar_csv(cadastro, arquivo) == 1
+    assert valor in arquivo.read_text(encoding="utf-8-sig")
+    assert banco.importar_csv(cadastro, arquivo)["iguais"] == 1
+
+    legado = montar()
+    assert campo not in legado
+    assert banco.importar_csv(cadastro, _csv_fiscal(arquivo, legado))["iguais"] == 1
+    cursor = {chave: gravada[chave] for chave in ("alterado_em", "external_id")}
+    assert banco.delta(cadastro, cursor) == []
+    legado["nome"] += " atualizado"
+    monkeypatch.setattr(k, "agora_utc", lambda: "2026-11-28T15:15:00.000Z")
+    assert banco.importar_csv(cadastro, _csv_fiscal(arquivo, legado))["alteradas"] == 1
+    [delta] = banco.delta(cadastro, cursor)
+    assert delta[campo] == valor and delta["nome"] == legado["nome"]
+
+    assert banco.importar_csv(cadastro, _csv_fiscal(arquivo, {**legado, campo: ""}))["alteradas"] == 1
+    [atual] = banco.linhas(cadastro)
+    registro, erros = k.para_registro(cadastro, atual)
+    assert atual[campo] in (None, "") and campo not in registro and not erros
+
+
+@pytest.mark.parametrize(("cadastro", "montar", "campo", "valor"), [
+    ("filial", _filial_fiscal, "regime_pis_cofins", "cumulativo"),
+    ("filial", _filial_fiscal, "regime_pis_cofins", "nao_cumulativo"),
+    ("produto", _produto_fiscal, "cest", "0600700"),
+])
+def test_contrato_fiscal_preserva_opcoes_e_omissao(cadastro, montar, campo, valor):
+    registro, erros = k.para_registro(cadastro, montar(**{campo: valor}))
+    assert not erros and registro[campo] == valor
+    registro_omitido, erros = k.para_registro(cadastro, montar(**{campo: ""}))
+    assert not erros and campo not in registro_omitido
+
+
+@pytest.mark.parametrize(("cadastro", "montar", "campo", "invalido"), [
+    ("filial", _filial_fiscal, "regime_pis_cofins", "CUMULATIVO"),
+    ("filial", _filial_fiscal, "regime_pis_cofins", "não cumulativo"),
+    ("produto", _produto_fiscal, "cest", "0"),
+    ("produto", _produto_fiscal, "cest", "06.007.00"),
+    ("produto", _produto_fiscal, "cest", "０６００７００"),
+])
+def test_contrato_fiscal_recusa_formato_sem_ecoar_valor(cadastro, montar, campo, invalido):
+    _, erros = k.para_registro(cadastro, montar(**{campo: invalido}))
+    assert len(erros) == 1 and erros[0].startswith(campo + ":")
+    if len(invalido) > 1:  # O código do campo pode citar a quantidade de caracteres.
+        assert invalido not in erros[0]
+
+
+def test_sincronizador_envia_campos_fiscais_por_delta(tmp_path, monkeypatch):
+    class ErpComEnvelope(ErpFalso):
+        def __init__(self):
+            super().__init__()
+            self.envelopes = []
+
+        def enviar(self, corpo, idem):
+            self.envelopes.append(corpo)
+            return super().enviar(corpo, idem)
+
+    banco = Banco(":memory:")
+    filial = _filial_fiscal(regime_pis_cofins="cumulativo")
+    produto = _produto_fiscal(cest="0600700")
+    pasta = tmp_path
+    _csv_fiscal(pasta / "filial.csv", filial)
+    _csv_fiscal(pasta / "produto.csv", produto)
+    banco.importar_pasta(pasta)
+    erp = ErpComEnvelope()
+    sinc = Sincronizador(banco, erp, aviso=lambda _m: None, espera_lote_s=0)
+    assert sinc.rodada()["parados"] == []
+    assert [lote["entidade"] for lote in erp.envelopes] == ["filial", "produto"]
+    assert erp.envelopes[0]["registros"][0]["regime_pis_cofins"] == "cumulativo"
+    assert erp.envelopes[1]["registros"][0]["cest"] == "0600700"
+    assert all(lote["modo"] == "delta" for lote in erp.envelopes)
+
+    assert sinc.rodada()["parados"] == []
+    assert len(erp.envelopes) == 2
+    monkeypatch.setattr(k, "agora_utc", lambda: "2026-11-28T15:15:00.000Z")
+    _csv_fiscal(pasta / "filial.csv", {**filial, "regime_pis_cofins": "nao_cumulativo"})
+    assert banco.importar_pasta(pasta)["filial"]["alteradas"] == 1
+    assert sinc.rodada()["parados"] == []
+    assert [lote["entidade"] for lote in erp.envelopes] == ["filial", "produto", "filial"]
+    assert erp.envelopes[-1]["registros"][0]["regime_pis_cofins"] == "nao_cumulativo"
+
+
+@pytest.mark.parametrize(("cadastro", "linha"), [
+    ("filial", _filial_fiscal(regime_pis_cofins="CUMULATIVO")),
+    ("produto", _produto_fiscal(cest="0")),
+])
+def test_dado_fiscal_malformado_para_antes_do_post(cadastro, linha):
+    banco = Banco(":memory:")
+    banco.gravar(cadastro, linha, tocar=False)
+    erp = ErpFalso()
+    mensagens = []
+
+    resultado = Sincronizador(banco, erp, aviso=mensagens.append).rodada([cadastro])
+
+    assert resultado == {"resumo": {cadastro: {"enviados": 0}}, "parados": [cadastro]}
+    assert not erp.enviados
+    assert any("1 linha(s) fora do formato" in aviso for aviso in mensagens)
