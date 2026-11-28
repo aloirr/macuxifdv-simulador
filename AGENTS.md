@@ -33,3 +33,27 @@ python iniciar.py
 6. **Versão e Release:** quando o `VERSAO_SIMULADOR` (em `simulador/api.py`) muda e chega ao `main`, a automação cria a tag `vX.Y.Z` e a Release com o `.zip`. Suba a versão só quando a mudança for para o usuário baixar.
 7. **Testes antes do PR:** `python -m pytest -q tests` verde. Mudança de tela vai antes como simulação (prints) para aprovação do Alexandre.
 8. **Git:** só por branch e PR; nada direto no `main`; sem force push.
+
+## Sessões fixas
+
+| Sessão | Papel | Skill de abertura |
+|---|---|---|
+| Macuxi Simulador - Gerente Projeto | Recebe diretrizes, organiza tarefas e delega ao time | `$simulador-gestao` |
+| Macuxi Simulador - Cliente | Conversa com Alexandre e opera uma base de demonstração | `$simulador-cliente` |
+
+No Codex, os papéis estão em `.codex/agents/` e as skills em `.agents/skills/`. No Claude, use os papéis e as skills em `.claude/` e invoque as skills com `/` no lugar de `$`. O gerente sênior encaminha as diretrizes ao gerente pleno. A sessão de cliente encaminha ao gerente pleno os defeitos observados, com passos reproduzíveis e dados fictícios.
+
+## Regras de coordenação e demonstração
+
+- Escreva em português do Brasil, use horário de Manaus (UTC−4) e marque premissas com **[SUPOSIÇÃO]**. Escreva **BAP AUTOPARTS** dessa forma.
+- Use somente dados fictícios. Preserve os valores digitados até que Alexandre peça uma alteração específica. Se duas contagens ou valores divergirem, informe a origem de cada um e resolva a diferença antes de usá-los.
+- Demonstrações e testes usam banco isolado e transporte simulado. O endereço de produção e as APIs reais do ERP ficam fora desse fluxo. Nunca inclua chaves, credenciais ou dados pessoais em código, chat, logs ou recados.
+- “Simule” pede uma prévia para aprovação antes do PR. Registre pedido no backlog apenas se Alexandre disser “backlog”.
+- Use o checkout deste repositório para as tarefas do Simulador. Se uma tarefa autorizada de geração de massa precisar da base do Catálogo, consulte-a somente para leitura. O gerador está em `ferramentas/gerar_mockup.py`.
+- O pedido original de v1.0.0 é histórico. A primeira implementação consta no commit `8d79f4c`. Para entregas futuras, confira o histórico vigente e use `$simulador-entrega`.
+
+## Continuidade entre Codex e Claude
+
+O Codex é o ambiente de trabalho principal. O Claude retoma pelo `CLAUDE.md`, pelas skills e pelos agentes em `.claude/`. Atualize `AGENTS.md` e `CLAUDE.md` juntos quando mudar uma diretriz. Espelhe as skills em `.agents/skills/` e `.claude/skills/`; mantenha os papéis em `.codex/agents/` e `.claude/agents/` equivalentes.
+
+No fim de um lote ou ao pausar, atualize [a passagem de bastão](.claude/continuidade.md) com a origem das decisões, branch e SHA, tarefa ou PR, testes, bloqueios e o próximo passo. Registre a localização da base fictícia e como retomá-la. Só declare a base disponível no outro ambiente depois de confirmar o acesso ao mesmo arquivo. Caso seja preciso transportar a base, combine com Alexandre onde guardar uma cópia autorizada. Mantenha bancos, segredos e dados pessoais fora do Git.
