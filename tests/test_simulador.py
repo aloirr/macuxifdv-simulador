@@ -1,8 +1,11 @@
 import json
+import sqlite3
 from pathlib import Path
 
+import pytest
+
 from simulador import contrato as k
-from simulador.api import Resposta, Sincronizador
+from simulador.api import ClienteEntrada, ErroRede, Resposta, Sincronizador
 from simulador.banco import Banco
 
 RAIZ = Path(__file__).resolve().parent.parent
@@ -52,6 +55,8 @@ def test_importar_de_novo_so_marca_o_que_mudou(tmp_path):
 
 class ErpFalso:
     """Dublê da /v1/entrada: guarda o cursor por cadastro e conclui todo lote."""
+    destino = "erp-falso"
+
     def __init__(self):
         self.cursores = {}
         self.lotes = {}
@@ -95,3 +100,281 @@ def test_sincronizador_envia_delta_em_ordem_e_depois_nada():
     b.gravar("vendedor", lin)
     s.rodada()
     assert erp.enviados[-1][:2] == ("vendedor", 1)
+
+
+class ErpIdempotente(ClienteEntrada):
+    """Dublê da entrada que associa a chave a todo o envelope e só avança o cursor ao concluir."""
+
+    def __init__(self, url="https://erp.exemplo.invalid", conector="ficticio", chave="credencial-ficticia"):
+        super().__init__(url, conector, chave)
+        self.pedidos = {}
+        self.chamadas = []
+        self.ultimo_cursor = None
+        self.perder_resposta = False
+        self.recusa = None
+        self.falhar_lote = False
+
+    def cursor(self, cadastro):
+        self.chamadas.append(("cursor", cadastro))
+        return Resposta(200, {"cursor": self.ultimo_cursor})
+
+    def enviar(self, corpo, idem):
+        envelope = json.dumps(corpo, ensure_ascii=False)
+        self.chamadas.append(("post", idem, envelope))
+        if self.recusa is not None:
+            return Resposta(self.recusa, {})
+        lote_id, original = self.pedidos.setdefault(idem, (f"lote-{len(self.pedidos)}", envelope))
+        if envelope != original:
+            return Resposta(409, {})
+        if self.perder_resposta:
+            self.perder_resposta = False
+            raise ErroRede("resposta perdida após aceite")
+        return Resposta(202, {"lote_id": lote_id})
+
+    def lote(self, lote_id, limite_erros=100):
+        self.chamadas.append(("lote", lote_id))
+        if self.falhar_lote:
+            return Resposta(200, {"lote_id": lote_id, "status": "falhou", "cursor": None})
+        envelope = next(envelope for lid, envelope in self.pedidos.values() if lid == lote_id)
+        registros = json.loads(envelope)["registros"]
+        ultimo = registros[-1]
+        self.ultimo_cursor = {campo: ultimo[campo] for campo in ("alterado_em", "external_id")}
+        return Resposta(200, {"lote_id": lote_id, "status": "concluido", "cursor": self.ultimo_cursor,
+                              "contagens": {"recebidas": len(registros)}})
+
+
+def _salvar_vendedor(banco, nome, instante="2026-11-28T15:00:00.000Z"):
+    banco.gravar("vendedor", {"external_id": "VEN-FICTICIO", "nome": nome, "alterado_em": instante}, tocar=False)
+
+
+def test_reabre_banco_e_repete_exatamente_o_lote_com_resposta_perdida(tmp_path):
+    caminho = tmp_path / "cliente-ficticio.sqlite3"
+    banco = Banco(caminho)
+    _salvar_vendedor(banco, "Vendedora fictícia")
+    erp = ErpIdempotente()
+    erp.perder_resposta = True
+    with pytest.raises(ErroRede, match="resposta perdida"):
+        Sincronizador(banco, erp).rodada(["vendedor"])
+    primeiro_post = erp.chamadas[-1]
+    banco.con.close()
+
+    banco = Banco(caminho)
+    _salvar_vendedor(banco, "Vendedora fictícia editada", "2026-11-28T15:01:00.000Z")
+    erp.chamadas.clear()
+    resultado = Sincronizador(banco, erp).rodada(["vendedor"])
+    assert resultado == {"resumo": {"vendedor": {"enviados": 2}}, "parados": []}
+    assert erp.chamadas[0] == primeiro_post  # Sem consulta ao cursor antes da retomada.
+    assert erp.chamadas[1] == ("lote", "lote-0")
+    posts = [chamada for chamada in erp.chamadas if chamada[0] == "post"]
+    assert len(posts) == len(erp.pedidos) == 2  # Lote recuperado e delta da edição.
+    assert posts[0][1] != posts[1][1]
+    assert json.loads(posts[1][2])["registros"][0]["nome"] == "Vendedora fictícia editada"
+    assert {linha["lote_id"] for linha in banco.historico()} == {"lote-0", "lote-1"}
+    assert b"credencial-ficticia" not in caminho.read_bytes()
+
+
+@pytest.mark.parametrize("motivo", ["tempo_esgotado", "cancelado_no_simulador"])
+def test_reabre_banco_e_consulta_id_do_lote_ja_aceito(tmp_path, monkeypatch, motivo):
+    caminho = tmp_path / "cliente-ficticio.sqlite3"
+    banco = Banco(caminho)
+    _salvar_vendedor(banco, "Vendedor fictício")
+    erp = ErpIdempotente()
+    sincronizador = Sincronizador(banco, erp, espera_lote_s=0)
+    with monkeypatch.context() as ajuste:
+        if motivo == "tempo_esgotado":
+            sincronizador.tempo_max_lote_s = 0
+        else:
+            def cancelar_durante_a_consulta(lote_id):
+                sincronizador.cancelado = True
+                return Resposta(200, {"lote_id": lote_id, "status": "processando"})
+
+            ajuste.setattr(erp, "lote", cancelar_durante_a_consulta)
+        assert sincronizador.rodada(["vendedor"])["parados"] == ["vendedor"]
+    assert banco.historico()[0]["status"] == motivo
+    banco.con.close()
+
+    banco = Banco(caminho)
+    erp.chamadas.clear()
+    assert Sincronizador(banco, erp).rodada(["vendedor"])["parados"] == []
+    assert erp.chamadas == [("lote", "lote-0"), ("cursor", "vendedor")]
+    assert {linha["status"] for linha in banco.historico()} == {motivo, "concluido"}
+
+
+def test_conflito_definitivo_aguarda_mudanca_no_delta():
+    banco = Banco(":memory:")
+    _salvar_vendedor(banco, "Vendedor fictício")
+    erp = ErpIdempotente()
+    erp.recusa = 409
+    avisos = []
+    sincronizador = Sincronizador(banco, erp, aviso=avisos.append)
+    assert sincronizador.rodada(["vendedor"])["parados"] == ["vendedor"]
+    assert any("HTTP 409" in aviso for aviso in avisos)
+    primeiro_post = erp.chamadas[-1]
+    assert primeiro_post[0] == "post"
+
+    erp.recusa = None
+    erp.chamadas.clear()
+    assert sincronizador.rodada(["vendedor"])["parados"] == ["vendedor"]
+    assert erp.chamadas == [("cursor", "vendedor")]
+
+    _salvar_vendedor(banco, "Vendedor fictício corrigido", "2026-11-28T15:01:00.000Z")
+    assert sincronizador.rodada(["vendedor"])["parados"] == []
+    novo_post = next(chamada for chamada in erp.chamadas if chamada[0] == "post")
+    assert novo_post[1] != primeiro_post[1]
+    assert len(erp.pedidos) == 1
+
+
+@pytest.mark.parametrize("status", [401, 403, 429, 503])
+def test_resposta_http_sem_aceite_preserva_o_pedido(status):
+    banco = Banco(":memory:")
+    _salvar_vendedor(banco, "Vendedora fictícia")
+    erp = ErpIdempotente()
+    erp.recusa = status
+    sincronizador = Sincronizador(banco, erp)
+    assert sincronizador.rodada(["vendedor"])["parados"] == ["vendedor"]
+    primeiro_post = erp.chamadas[-1]
+
+    erp.recusa = None
+    erp.chamadas.clear()
+    assert sincronizador.rodada(["vendedor"])["parados"] == []
+    assert erp.chamadas[0] == primeiro_post
+
+
+@pytest.mark.parametrize("status", [400, 422])
+def test_recusa_do_formato_permite_novo_envio_em_outra_rodada(status):
+    banco = Banco(":memory:")
+    _salvar_vendedor(banco, "Vendedora fictícia")
+    erp = ErpIdempotente()
+    erp.recusa = status
+    sincronizador = Sincronizador(banco, erp)
+    assert sincronizador.rodada(["vendedor"])["parados"] == ["vendedor"]
+    primeiro_post = erp.chamadas[-1]
+
+    erp.recusa = None
+    erp.chamadas.clear()
+    assert sincronizador.rodada(["vendedor"])["parados"] == []
+    novo_post = next(chamada for chamada in erp.chamadas if chamada[0] == "post")
+    assert novo_post[1] != primeiro_post[1]
+    assert len(erp.pedidos) == 1
+
+
+@pytest.mark.parametrize("reprocessavel", [False, True])
+def test_resultado_com_erros_usa_a_indicacao_de_reprocessamento(monkeypatch, reprocessavel):
+    banco = Banco(":memory:")
+    _salvar_vendedor(banco, "Vendedora fictícia")
+    erp = ErpIdempotente()
+    sincronizador = Sincronizador(banco, erp)
+
+    def concluir_com_erro(lote_id):
+        return Resposta(200, {"lote_id": lote_id, "status": "concluido_com_erros", "cursor": None,
+                              "contagens": {"recebidas": 1, "com_erro": 1},
+                              "erros": [{"external_id": "VEN-FICTICIO", "reprocessavel": reprocessavel}]})
+
+    with monkeypatch.context() as ajuste:
+        ajuste.setattr(erp, "lote", concluir_com_erro)
+        assert sincronizador.rodada(["vendedor"])["parados"] == ["vendedor"]
+    assert banco.historico()[0]["status"] == "concluido_com_erros"
+    if not reprocessavel:
+        assert sincronizador.rodada(["vendedor"])["parados"] == ["vendedor"]
+        assert len(erp.pedidos) == 1
+        _salvar_vendedor(banco, "Vendedora fictícia corrigida", "2026-11-28T15:01:00.000Z")
+    assert sincronizador.rodada(["vendedor"])["parados"] == []
+    assert len(erp.pedidos) == 2
+
+
+def test_lote_que_falhou_definitivamente_pode_ser_enviado_em_outra_rodada():
+    banco = Banco(":memory:")
+    _salvar_vendedor(banco, "Vendedora fictícia")
+    erp = ErpIdempotente()
+    erp.falhar_lote = True
+    sincronizador = Sincronizador(banco, erp)
+    assert sincronizador.rodada(["vendedor"])["parados"] == ["vendedor"]
+    assert len(erp.pedidos) == 1
+    primeiro_post = next(chamada for chamada in erp.chamadas if chamada[0] == "post")
+
+    erp.falhar_lote = False
+    erp.chamadas.clear()
+    assert sincronizador.rodada(["vendedor"])["parados"] == []
+    novo_post = next(chamada for chamada in erp.chamadas if chamada[0] == "post")
+    assert novo_post[1] != primeiro_post[1]
+    assert len(erp.pedidos) == 2
+    assert {linha["status"] for linha in banco.historico()} == {"falhou", "concluido"}
+
+
+@pytest.mark.parametrize("status", [401, 403, 404])
+def test_consulta_recusada_preserva_id_para_rodada_seguinte(monkeypatch, status):
+    banco = Banco(":memory:")
+    _salvar_vendedor(banco, "Vendedora fictícia")
+    erp = ErpIdempotente()
+    avisos = []
+    sincronizador = Sincronizador(banco, erp, aviso=avisos.append)
+    consultas = []
+
+    def recusar_consulta(lote_id):
+        consultas.append(lote_id)
+        return Resposta(status, {})
+
+    with monkeypatch.context() as ajuste:
+        ajuste.setattr(erp, "lote", recusar_consulta)
+        assert sincronizador.rodada(["vendedor"])["parados"] == ["vendedor"]
+    assert consultas == ["lote-0"]
+    assert any(f"HTTP {status}" in aviso for aviso in avisos)
+    assert banco.historico()[0]["status"] == "consulta_recusada"
+
+    erp.chamadas.clear()
+    assert sincronizador.rodada(["vendedor"])["parados"] == []
+    assert erp.chamadas[0] == ("lote", "lote-0")
+    assert all(acao[0] != "post" for acao in erp.chamadas)
+
+
+def test_retomada_do_mesmo_lote_depois_da_troca_da_credencial():
+    banco = Banco(":memory:")
+    _salvar_vendedor(banco, "Vendedora fictícia")
+    erp = ErpIdempotente()
+    erp.perder_resposta = True
+    with pytest.raises(ErroRede):
+        Sincronizador(banco, erp).rodada(["vendedor"])
+    novo_cliente = ErpIdempotente(chave="nova-credencial-ficticia")
+    novo_cliente.pedidos = erp.pedidos
+
+    assert Sincronizador(banco, novo_cliente).rodada(["vendedor"])["parados"] == []
+    assert novo_cliente.chamadas[0] == erp.chamadas[-1]
+    assert len(novo_cliente.pedidos) == 1
+
+
+def test_pendencia_nao_e_retomada_em_outro_destino():
+    banco = Banco(":memory:")
+    _salvar_vendedor(banco, "Vendedora fictícia")
+    erp = ErpIdempotente()
+    erp.perder_resposta = True
+    with pytest.raises(ErroRede):
+        Sincronizador(banco, erp).rodada(["vendedor"])
+
+    for outro in (ErpIdempotente(url="https://outro.exemplo.invalid"), ErpIdempotente(conector="outro")):
+        assert Sincronizador(banco, outro).rodada(["vendedor"])["parados"] == []
+        assert outro.chamadas[0] == ("cursor", "vendedor")
+        assert next(iter(outro.pedidos)) != next(iter(erp.pedidos))
+
+
+def test_abre_sqlite_v1_sem_perder_cadastro_ou_historico(tmp_path):
+    caminho = tmp_path / "cliente-v1.sqlite3"
+    legado = sqlite3.connect(caminho)
+    with legado:
+        legado.executescript("""
+            CREATE TABLE vendedor (external_id TEXT PRIMARY KEY, ativo TEXT, alterado_em TEXT, nome TEXT, filial_external_id TEXT);
+            CREATE TABLE historico (em TEXT, cadastro TEXT, lote_id TEXT, status TEXT, recebidas INT, novas INT,
+                atualizadas INT, inalteradas INT, obsoletas INT, com_erro INT, detalhe TEXT);
+            CREATE TABLE erros_linha (lote_id TEXT, cadastro TEXT, external_id TEXT, campo TEXT, codigo TEXT, mensagem TEXT);
+            INSERT INTO vendedor VALUES ('VEN-FICTICIO', '0', '2026-11-28T15:00:00.000Z', 'Edição fictícia', 'FIL-FICTICIA');
+            INSERT INTO historico VALUES ('2026-11-28T14:00:00.000Z', 'vendedor', 'lote-antigo', 'concluido_com_erros', 1, 0, 0, 0, 0, 1, '');
+            INSERT INTO erros_linha VALUES ('lote-antigo', 'vendedor', 'VEN-FICTICIO', 'filial_external_id', 'referencia_ausente', 'Filial fictícia ausente');
+        """)
+    legado.close()
+
+    banco = Banco(caminho)
+    assert banco.linhas("vendedor") == [{"external_id": "VEN-FICTICIO", "ativo": "0", "alterado_em": "2026-11-28T15:00:00.000Z",
+                                         "nome": "Edição fictícia", "filial_external_id": "FIL-FICTICIA"}]
+    assert banco.historico()[0]["status"] == "concluido_com_erros"
+    assert banco.erros("lote-antigo")[0]["codigo"] == "referencia_ausente"
+    assert Sincronizador(banco, ErpIdempotente()).rodada(["vendedor"])["parados"] == []
+    assert {linha["lote_id"] for linha in banco.historico()} == {"lote-antigo", "lote-0"}

@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import sqlite3
+from dataclasses import dataclass
 from pathlib import Path
 
 from . import contrato as k
@@ -16,6 +18,15 @@ from . import contrato as k
 
 def _q(nome: str) -> str:
     return '"' + nome.replace('"', '""') + '"'
+
+
+@dataclass(frozen=True)
+class EnvioLote:
+    chave: str
+    impressao: str
+    corpo: dict | None
+    lote_id: str | None = None
+    recusado: bool = False
 
 
 class Banco:
@@ -33,6 +44,10 @@ class Banco:
         self.con.execute("CREATE TABLE IF NOT EXISTS historico (em TEXT, cadastro TEXT, lote_id TEXT, status TEXT, recebidas INT, novas INT,"
                          " atualizadas INT, inalteradas INT, obsoletas INT, com_erro INT, detalhe TEXT)")
         self.con.execute("CREATE TABLE IF NOT EXISTS erros_linha (lote_id TEXT, cadastro TEXT, external_id TEXT, campo TEXT, codigo TEXT, mensagem TEXT)")
+        self.con.execute("""CREATE TABLE IF NOT EXISTS envios_lotes (
+            destino TEXT NOT NULL, cadastro TEXT NOT NULL, chave TEXT NOT NULL, impressao TEXT NOT NULL,
+            corpo TEXT, lote_id TEXT, recusado INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (destino, cadastro)
+        )""")
         self.con.commit()
 
     # ------------------------------------------------------------------------------------------------ leitura e edição
@@ -138,15 +153,50 @@ class Banco:
                                     (cursor["alterado_em"], cursor["alterado_em"], cursor["external_id"])).fetchone()[0]
         return self.contar(cad)
 
+    # ------------------------------------------------------------------------------------------------- sincronização
+    def ler_envio(self, destino: str, cad: str) -> EnvioLote | None:
+        linha = self.con.execute("SELECT chave, impressao, corpo, lote_id, recusado FROM envios_lotes WHERE destino=? AND cadastro=?",
+                                 (destino, cad)).fetchone()
+        if linha is None:
+            return None
+        corpo = json.loads(linha["corpo"]) if linha["corpo"] is not None else None
+        return EnvioLote(linha["chave"], linha["impressao"], corpo, linha["lote_id"], bool(linha["recusado"]))
+
+    def preparar_envio(self, destino: str, cad: str, envio: EnvioLote, anterior: EnvioLote | None) -> bool:
+        with self.con:
+            res = self.con.execute("""INSERT INTO envios_lotes (destino, cadastro, chave, impressao, corpo)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT (destino, cadastro) DO UPDATE SET chave=excluded.chave, impressao=excluded.impressao,
+                corpo=excluded.corpo, lote_id=NULL, recusado=0
+                WHERE envios_lotes.corpo IS NULL AND envios_lotes.chave=?""",
+                (destino, cad, envio.chave, envio.impressao, json.dumps(envio.corpo, ensure_ascii=False),
+                 anterior.chave if anterior else None))
+            return res.rowcount == 1
+
+    def confirmar_envio(self, destino: str, cad: str, chave: str, lote_id: str) -> None:
+        with self.con:
+            self.con.execute("UPDATE envios_lotes SET lote_id=? WHERE destino=? AND cadastro=? AND chave=? AND corpo IS NOT NULL",
+                             (lote_id, destino, cad, chave))
+
+    def encerrar_envio(self, destino: str, cad: str, envio: EnvioLote, recusado: bool, resultado: dict | None = None) -> None:
+        with self.con:
+            res = self.con.execute("UPDATE envios_lotes SET corpo=NULL, recusado=? WHERE destino=? AND cadastro=? AND chave=? AND corpo IS NOT NULL",
+                                   (recusado, destino, cad, envio.chave))
+            if res.rowcount and resultado is not None:
+                self._inserir_lote(cad, resultado)
+
     # ------------------------------------------------------------------------------------------------- histórico
     def registrar_lote(self, cad: str, resultado: dict) -> None:
+        with self.con:
+            self._inserir_lote(cad, resultado)
+
+    def _inserir_lote(self, cad: str, resultado: dict) -> None:
         c = resultado.get("contagens") or {}
         self.con.execute("INSERT INTO historico VALUES (?,?,?,?,?,?,?,?,?,?,?)", (
             k.agora_utc(), cad, resultado.get("lote_id"), resultado.get("status"), c.get("recebidas"), c.get("novas"), c.get("atualizadas"),
             c.get("inalteradas"), c.get("obsoletas"), c.get("com_erro"), resultado.get("detalhe", "")))
         for e in resultado.get("erros") or []:
             self.con.execute("INSERT INTO erros_linha VALUES (?,?,?,?,?,?)", (resultado.get("lote_id"), cad, e.get("external_id"), e.get("campo"), e.get("codigo"), e.get("mensagem")))
-        self.con.commit()
 
     def historico(self, limite: int = 200) -> list[dict]:
         return [dict(r) for r in self.con.execute("SELECT * FROM historico ORDER BY em DESC LIMIT ?", (limite,))]
