@@ -1,0 +1,47 @@
+name: gerar-exe
+
+# Gera o MacuxiSimulador.exe (Windows) a cada push no main e em cada tag v*.
+# O .zip (exe + mockup-data + LEIA-ME) fica em Actions → execução → Artifacts; nas tags v*, também em Releases.
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Dependências
+        run: python -m pip install --upgrade pip && pip install -r requirements.txt pyinstaller==6.11.1 pytest
+      - name: Testes
+        run: python -m pytest -q tests
+      - name: Gerar o .exe
+        run: pyinstaller --noconfirm --onefile --windowed --name MacuxiSimulador --hidden-import keyring.backends.Windows iniciar.py
+      - name: Montar o pacote
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force pacote | Out-Null
+          Copy-Item dist/MacuxiSimulador.exe pacote/
+          Copy-Item -Recurse mockup-data pacote/mockup-data
+          Copy-Item LEIA-ME.md pacote/
+          Compress-Archive -Path pacote/* -DestinationPath MacuxiSimulador-windows.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MacuxiSimulador-windows
+          path: MacuxiSimulador-windows.zip
+          retention-days: 30
+      - name: Publicar na Release (tags v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: MacuxiSimulador-windows.zip
