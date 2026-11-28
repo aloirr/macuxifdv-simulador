@@ -40,8 +40,21 @@ jobs:
           name: MacuxiSimulador-windows
           path: MacuxiSimulador-windows.zip
           retention-days: 30
-      - name: Publicar na Release (tags v*)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Versão (VERSAO_SIMULADOR) e se a Release já existe
+        id: versao
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=$(grep -m1 '^VERSAO_SIMULADOR' simulador/api.py | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
+          echo "tag=v$v" >> "$GITHUB_OUTPUT"
+          if gh release view "v$v" >/dev/null 2>&1; then echo "nova=false" >> "$GITHUB_OUTPUT"; else echo "nova=true" >> "$GITHUB_OUTPUT"; fi
+      # Nas tags v*, publica na Release da tag. No main, cria sozinha a tag v<VERSAO_SIMULADOR> e a Release quando ela ainda não existe.
+      - name: Publicar na Release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.versao.outputs.nova == 'true')
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || steps.versao.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || steps.versao.outputs.tag }}
           files: MacuxiSimulador-windows.zip
