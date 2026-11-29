@@ -5,13 +5,14 @@ on:
     paths:
       - .github/workflows/abrir-pacote-piloto.yml
       - ferramentas/verificar-abertura.ps1
+      - ferramentas/piloto-t0057/**
 permissions:
   contents: read
   actions: read
 jobs:
   abertura:
     runs-on: windows-latest
-    timeout-minutes: 10
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -24,3 +25,26 @@ jobs:
       - name: Conferir digest e abrir o executável em perfil temporário
         shell: pwsh
         run: ./ferramentas/verificar-abertura.ps1 -Artefato ./artefato.zip
+      - name: Obter a revisão do ERP usada na prova fiscal
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: aloirr/macuxierp
+          ref: 056ff9c62861bc11502d48bc0b126a0bb058a911
+          path: erp
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - name: Preparar dependências da validação
+        shell: pwsh
+        run: |
+          npm install --global pnpm@12.11.2
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m pip install keyring==25.5.0 pywinauto==0.6.9
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Set-Location erp
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Piloto com aplicativo, ERP e PostgreSQL descartáveis no mesmo runner
+        shell: pwsh
+        run: ./ferramentas/piloto-t0057/rodar.ps1

@@ -1,0 +1,98 @@
+[
+  {
+    "entidade": "filial",
+    "id": "THA-FIL-1-5E5DC9-FISCAL-0010",
+    "contrato": "aceita",
+    "erp": "grava",
+    "campo": "",
+    "codigo": ""
+  },
+  {
+    "entidade": "filial",
+    "id": "THA-FIL-1-5E5DC9-FISCAL-0011",
+    "contrato": "aceita",
+    "erp": "grava",
+    "campo": "",
+    "codigo": ""
+  },
+  {
+    "entidade": "filial",
+    "id": "THA-FIL-1-5E5DC9-FISCAL-0012",
+    "contrato": "aceita",
+    "erp": "grava",
+    "campo": "",
+    "codigo": ""
+  },
+  {
+    "entidade": "filial",
+    "id": "THA-FIL-1-5E5DC9-FISCAL-0013",
+    "contrato": "aceita",
+    "erp": "grava",
+    "campo": "",
+    "codigo": ""
+  },
+  {
+    "entidade": "filial",
+    "id": "THA-FIL-1-5E5DC9-FISCAL-0014",
+    "contrato": "aceita",
+    "erp": "grava",
+    "campo": "",
+    "codigo": ""
+  },
+  {
+    "entidade": "filial",
+    "id": "THA-FIL-1-5E5DC9-FISCAL-0015",
+    "contrato": "aceita",
+    "erp": "recusa",
+    "campo": "regime_pis_cofins",
+    "codigo": "regra_invalida"
+  },
+  {
+    "entidade": "filial",
+    "id": "THA-FIL-1-5E5DC9-FISCAL-0016",
+    "contrato": "recusa",
+    "erp": "recusa",
+    "campo": "regime_pis_cofins",
+    "codigo": "formato_invalido"
+  },
+  {
+    "entidade": "filial",
+    "id": "THA-FIL-1-5E5DC9-FISCAL-0017",
+    "contrato": "aceita",
+    "erp": "recusa",
+    "campo": "regime_pis_cofins",
+    "codigo": "regra_invalida"
+  },
+  {
+    "entidade": "produto",
+    "id": "THA-PRO-1-5E5DC9-FISCAL-1",
+    "contrato": "aceita",
+    "erp": "grava",
+    "campo": "",
+    "codigo": ""
+  },
+  {
+    "entidade": "produto",
+    "id": "THA-PRO-1-5E5DC9-FISCAL-2",
+    "contrato": "aceita",
+    "erp": "grava",
+    "campo": "",
+    "codigo": ""
+  },
+  {
+    "entidade": "produto",
+    "id": "THA-PRO-1-5E5DC9-FISCAL-3",
+    "contrato": "aceita",
+    "erp": "recusa",
+    "campo": "cest",
+    "codigo": "regra_invalida"
+  },
+  {
+    "entidade": "produto",
+    "id": "THA-PRO-1-5E5DC9-FISCAL-4",
+    "contrato": "aceita",
+    "erp": "recusa",
+    "campo": "cest",
+    "codigo": "regra_invalida"
+  }
+]
