@@ -34,20 +34,20 @@ python iniciar.py
 7. **Testes antes do PR:** `python -m pytest -q tests` verde. Mudança de tela vai antes como simulação (prints) para aprovação do Alexandre.
 8. **Git:** só por branch e PR; nada direto no `main`; sem force push.
 
-## Sessões fixas
+## Trabalho por subagentes
 
-| Sessão | Papel | Skill de abertura |
+| Subagente | Responsabilidade | Skill |
 |---|---|---|
-| Macuxi Simulador - Gerente Projeto | Recebe diretrizes, organiza tarefas e delega ao time | `$simulador-gestao` |
-| Macuxi Simulador - Cliente | Conversa com Alexandre e opera uma base de demonstração | `$simulador-cliente` |
+| simulador-gerente-projetos | Recebe diretrizes, organiza tarefas e delega ao time | `$simulador-gestao` |
+| simulador-cliente | Conversa com Alexandre e opera uma base de demonstração | `$simulador-cliente` |
 
-No Codex, os papéis estão em `.codex/agents/` e as skills em `.agents/skills/`. No Claude, use os papéis e as skills em `.claude/` e invoque as skills com `/` no lugar de `$`. O gerente sênior encaminha as diretrizes ao gerente pleno. A sessão de cliente encaminha ao gerente pleno os defeitos observados, com passos reproduzíveis e dados fictícios.
+No Codex, os papéis estão em `.codex/agents/` e as skills em `.agents/skills/`. No Claude, use os papéis e as skills em `.claude/` e invoque as skills com `/` no lugar de `$`. A gerência sênior delega a coordenação ao subagente gerente, que distribui as tarefas entre Engenharia, Validação e Cliente conforme o escopo. O subagente Cliente informa os defeitos ao gerente com passos reproduzíveis e dados fictícios. Os recados desta frente ficam no canal [Macuxi ERP](https://github.com/aloirr/macuxierp-recados).
 
 ## Regras de coordenação e demonstração
 
 - Escreva em português do Brasil, use horário de Manaus (UTC−4) e marque premissas com **[SUPOSIÇÃO]**. Escreva **BAP AUTOPARTS** dessa forma.
 - Use somente dados fictícios. Preserve os valores digitados até que Alexandre peça uma alteração específica. Se duas contagens ou valores divergirem, informe a origem de cada um e resolva a diferença antes de usá-los.
-- Demonstrações e testes usam banco isolado e transporte simulado. O endereço de produção e as APIs reais do ERP ficam fora desse fluxo. Nunca inclua chaves, credenciais ou dados pessoais em código, chat, logs ou recados.
+- As demonstrações do subagente Cliente e os testes automatizados usam banco isolado e transporte simulado. O piloto Windows da T-0057 tem [autorização própria](https://github.com/aloirr/macuxierp-recados/blob/main/recados/todos/R-20261128-230358-gerente-projetos.md) para usar a amostra fictícia conferida e o ERP isolado. A gerência valida o resultado por linha e preserva a base do Cliente. A produção fica fora do piloto. Nunca inclua chaves, credenciais ou dados pessoais em código, chat, logs ou recados.
 - “Simule” pede uma prévia para aprovação antes do PR. Registre pedido no backlog apenas se Alexandre disser “backlog”.
 - Use o checkout deste repositório para as tarefas do Simulador. Se uma tarefa autorizada de geração de massa precisar da base do Catálogo, consulte-a somente para leitura. O gerador está em `ferramentas/gerar_mockup.py`.
 - O pedido original de v1.0.0 é histórico. A primeira implementação consta no commit `8d79f4c`. Para entregas futuras, confira o histórico vigente e use `$simulador-entrega`.
