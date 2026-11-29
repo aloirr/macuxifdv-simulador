@@ -120,5 +120,21 @@ with tempfile.TemporaryDirectory() as td:
                 print('Histórico do perfil fictício:',resumo,flush=True)
             raise RuntimeError('O histórico do executável não confirmou os dois lotes.')
     finally:
-        subprocess.run(['taskkill','/T','/F','/PID',str(proc.pid)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-        keyring.delete_password('MacuxiFDV-Simulador',sessao['conector'])
+        try:
+            if proc.poll() is None:
+                for janela in Desktop(backend='win32').windows(title_re=r'Macuxi FDV.*Simulador do banco do cliente.*'):
+                    janela.close()
+                try:
+                    proc.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    subprocess.run(['taskkill','/T','/F','/PID',str(proc.pid)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                    proc.wait(timeout=8)
+            for tentativa in range(30):
+                try:
+                    app.unlink(missing_ok=True)
+                    break
+                except PermissionError:
+                    if tentativa==29: raise
+                    time.sleep(.35)
+        finally:
+            keyring.delete_password('MacuxiFDV-Simulador',sessao['conector'])
