@@ -1,4 +1,5 @@
 """Prepara perfil sintético local, opera a janela do EXE e confere o histórico."""
+import csv
 import hashlib
 import io
 import json
@@ -28,7 +29,21 @@ with tempfile.TemporaryDirectory() as td:
     app.write_bytes(exe)
     perfil = raiz/'perfil'/'MacuxiFDV-Simulador'
     perfil.mkdir(parents=True)
-    cfg = {'erp_url':sessao['url'],'conector_id':sessao['conector'],'pasta_mockup':str(pasta/'amostra')}
+    # A linha sintaticamente inválida impediria o envio de todo o cadastro.
+    # Preserve a amostra original e aplique a classificação previamente conferida.
+    transmitidos = raiz/'enviar'
+    transmitidos.mkdir()
+    manifesto = json.loads((pasta/'amostra'/'resultado-por-linha.json').read_text(encoding='utf8'))
+    permitidos = {r['id'] for r in manifesto if r['contrato']=='aceita'}
+    assert len(permitidos)==11
+    for entidade in ['filial','produto']:
+        with (pasta/'amostra'/(entidade+'.csv')).open(encoding='utf-8-sig',newline='') as entrada:
+            rows=csv.DictReader(entrada,delimiter=';')
+            with (transmitidos/(entidade+'.csv')).open('w',encoding='utf-8-sig',newline='') as saida:
+                writer=csv.DictWriter(saida,delimiter=';',fieldnames=rows.fieldnames)
+                writer.writeheader()
+                writer.writerows(r for r in rows if r['external_id'] in permitidos)
+    cfg = {'erp_url':sessao['url'],'conector_id':sessao['conector'],'pasta_mockup':str(transmitidos)}
     (perfil/'empresa.json').write_text(json.dumps(cfg),encoding='utf8')
     keyring.set_password('MacuxiFDV-Simulador',sessao['conector'],sessao['chave'])
     proc = subprocess.Popen([str(app)],cwd=raiz,env={**os.environ,'APPDATA':str(perfil.parent)})
@@ -41,18 +56,49 @@ with tempfile.TemporaryDirectory() as td:
             if db.is_file():
                 with sqlite3.connect(db) as conn:
                     try:
-                        if conn.execute('select count(*) from filial').fetchone()[0] == 8 and conn.execute('select count(*) from produto').fetchone()[0] == 4: break
+                        if conn.execute('select count(*) from filial').fetchone()[0] == 7 and conn.execute('select count(*) from produto').fetchone()[0] == 4: break
                     except sqlite3.OperationalError: pass
             time.sleep(.3)
         else: raise RuntimeError('O executável não importou os dois CSVs sintéticos.')
-        print('Executável importou 8 filiais e 4 produtos sintéticos.',flush=True)
-        win.click_input(coords=(166,20))
-        win.click_input(coords=(295,90))
+        print('Executável importou 7 filiais e 4 produtos sintéticos.',flush=True)
+        # As coordenadas são medidas a partir dos mesmos widgets e tema do build.
+        # A janela de medida usa outro perfil e nunca recebe as credenciais do piloto.
+        sys.path.insert(0,str(pasta.parents[1]))
+        from simulador.app import App
+        from tkinter import ttk
+        root_anterior=os.environ.get('APPDATA')
+        os.environ['APPDATA']=str(raiz/'medicao')
+        ref=App()
+        try:
+            ref.update_idletasks()
+            abas=next(w for w in ref.winfo_children() if isinstance(w,ttk.Notebook))
+            abas.select(ref.aba_integ)
+            ref.update_idletasks()
+            y=10
+            xs=[]
+            for x in range(450):
+                try:
+                    if abas.index(f'@{x},{y}')==2: xs.append(x)
+                except Exception: pass
+            assert xs
+            tab=(abas.winfo_rootx()-ref.winfo_rootx()+(xs[0]+xs[-1])//2,abas.winfo_rooty()-ref.winfo_rooty()+y)
+            botao=(ref.bt_enviar.winfo_rootx()-ref.winfo_rootx()+ref.bt_enviar.winfo_width()//2,ref.bt_enviar.winfo_rooty()-ref.winfo_rooty()+ref.bt_enviar.winfo_height()//2)
+        finally:
+            ref.destroy()
+            if root_anterior is None: os.environ.pop('APPDATA',None)
+            else: os.environ['APPDATA']=root_anterior
+        win.set_focus()
+        win.click_input(coords=tab)
+        time.sleep(.4)
+        win.click_input(coords=botao)
         for _ in range(120):
             with sqlite3.connect(db) as conn:
                 cadastros={r[0] for r in conn.execute('select cadastro from historico where lote_id is not null and lote_id != ?',('',))}
                 if {'filial','produto'} <= cadastros:
-                    print('O SQLite do executável registrou os lotes de filial e produto.',flush=True)
+                    previstos={(r['id'],r['campo'],r['codigo']) for r in manifesto if r['contrato']=='aceita' and r['erp']=='recusa'}
+                    observados=set(conn.execute('select external_id,campo,codigo from erros_linha'))
+                    assert observados==previstos, f'Erros fiscais esperados {len(previstos)}, observados {len(observados)}'
+                    print(f'Os dois lotes e {len(observados)} recusas fiscais coincidem por ID, campo e código.',flush=True)
                     break
             time.sleep(.7)
         else: raise RuntimeError('O histórico do executável não confirmou os dois lotes.')

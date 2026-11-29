@@ -19,6 +19,17 @@ try {
     (Get-FileHash "$PSScriptRoot/amostra/filial.csv" -Algorithm SHA256).Hash
     (Get-FileHash "$PSScriptRoot/amostra/produto.csv" -Algorithm SHA256).Hash
     Copy-Item "$PSScriptRoot/piloto.test.ts" erp/tests/ponta-a-ponta-fdv/t0057-exe.test.ts
+    # O psql interpreta barras invertidas nos nomes de arquivo de seus metacomandos.
+    # Normalize exclusivamente os dois argumentos de caminho no checkout descartável.
+    foreach ($alvo in @(
+        @('erp/db/src/migrar.ts','literal(m.caminho)','literal(m.caminho.split(String.fromCharCode(92)).join("/"))'),
+        @('erp/db/src/oficiais.ts','literal(caminho)','literal(caminho.split(String.fromCharCode(92)).join("/"))')
+    )) {
+        $arquivo = (Resolve-Path $alvo[0]).Path
+        $texto = [IO.File]::ReadAllText($arquivo)
+        if (($texto.Split($alvo[1]).Length - 1) -ne 1) { throw "Fonte de migração divergente: $arquivo" }
+        [IO.File]::WriteAllText($arquivo, $texto.Replace($alvo[1], $alvo[2]))
+    }
     Set-Location erp
     pnpm exec vitest run --config tests/vitest.config.ts tests/ponta-a-ponta-fdv/t0057-exe.test.ts
     if ($LASTEXITCODE) { throw 'O piloto do executável não passou.' }
