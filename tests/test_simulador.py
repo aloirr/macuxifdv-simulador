@@ -685,17 +685,20 @@ def test_gerador_monta_a_arvore_do_catalogo():
 
 def test_gerador_separa_referencias_e_oferece_junto():
     g = _carregar_gerador()
-    assert g.parse_referencias("BOSCH: 0986AB1; Cobreq - N-123 | TRW GDB1234; sem-marca;  Fras-le 99; Extra: 5") == [("BOSCH", "0986AB1"), ("Cobreq", "N-123"), ("TRW", "GDB1234")]
-    assert g.parse_referencias(None) == [] and g.parse_referencias("X" * 31 + ": Y" * 1) == [("X" * 31, "Y")]
+    real = "REFERENCIAS CRUZADAS - AMPRI: 24125, TRW: 16900255S, NAKATA: NCDH50002, CÓD. ORIGINAL: 16151141S; INDISA: CX450255"
+    assert g.parse_referencias(real) == [("AMPRI", "24125"), ("TRW", "16900255S"), ("NAKATA", "NCDH50002")]
+    assert g.parse_referencias("REFERENCIAS CRUZADAS - CÓD. ORIGINAL: 46450678 / 46540679 / 51787666; INDISA: CX350162") == [("CÓD. ORIGINAL", "46450678"), ("INDISA", "CX350162")]
+    assert g.parse_referencias("REFERENCIAS CRUZADAS - NAKATA: NCDH 10002, SEM CODIGO:, : 55, LONGA: " + "9" * 31) == [("NAKATA", "NCDH 10002")]
+    assert g.parse_referencias(None) == [] and g.parse_referencias("") == []
     existentes = {"THA-PRO-A", "THA-PRO-B", "THA-PRO-C", "THA-PRO-D", "THA-PRO-E"}
-    assert g.parse_oferece_junto("A; B; Z; C; D; E", existentes, "THA-PRO-E") == ["THA-PRO-A", "THA-PRO-B", "THA-PRO-C"]
+    assert g.parse_oferece_junto("A, B / Z; C D E", existentes, "THA-PRO-E") == ["THA-PRO-A", "THA-PRO-B", "THA-PRO-C"]
     assert g.parse_oferece_junto("E;A;A", existentes, "THA-PRO-E") == ["THA-PRO-A"]
     produtos, _ = g.montar_produtos_e_nos([
-        {"CODIGO_BAP": "A", "CATEGORIA": "Freios", "REFERENCIAS_CRUZADAS": "BOSCH: 1; TRW: 2", "OFERECA_JUNTO": "B;Z", "APLICACAO": "  Gol   1.0 "},
+        {"CODIGO_BAP": "A", "CATEGORIA": "Freios", "REFERENCIAS_CRUZADAS": "REFERENCIAS CRUZADAS - BOSCH: 1; TRW: 2", "OFERECA_JUNTO": "B,Z", "APLICACAO": "  Gol   1.0 " + "x" * 3000},
         {"CODIGO_BAP": "B", "CATEGORIA": "Freios"}])
     a = produtos[0]
     assert (a["referencia_1"], a["marca_referencia_1"], a["referencia_2"], a["marca_referencia_2"]) == ("1", "BOSCH", "2", "TRW") and "referencia_3" not in a
-    assert a["oferece_junto"] == "THA-PRO-B" and a["aplicacao"] == "Gol 1.0"
+    assert a["oferece_junto"] == "THA-PRO-B" and a["aplicacao"].startswith("Gol 1.0 x") and len(a["aplicacao"]) == 2000
     assert k.para_registro("produto", a)[1] == []
 
 
