@@ -364,8 +364,10 @@ class App(tk.Tk):
         ttk.Label(b, text="Clique duas vezes num lote para ver os erros por linha.").pack(side="left", padx=8)
         cols = ["em", "cadastro", "lote_id", "status", "recebidas", "novas", "atualizadas", "inalteradas", "obsoletas", "com_erro"]
         self.hist = ttk.Treeview(f, columns=cols, show="headings")
+        rotulos = {"em": "Data e hora", "cadastro": "Cadastro", "lote_id": "Lote", "status": "Situação", "recebidas": "Recebidas", "novas": "Novas",
+                   "atualizadas": "Atualizadas", "inalteradas": "Iguais", "obsoletas": "Antigas", "com_erro": "Com erro"}
         for c in cols:
-            self.hist.heading(c, text=c)
+            self.hist.heading(c, text=rotulos[c])
             self.hist.column(c, width=110 if c not in ("lote_id", "em") else 200, stretch=False)
         self.hist.pack(fill="both", expand=True, pady=6)
         self.hist.bind("<Double-1>", self._ver_erros)
@@ -374,7 +376,10 @@ class App(tk.Tk):
     def _listar_hist(self) -> None:
         self.hist.delete(*self.hist.get_children())
         for i, h in enumerate(self.banco.historico()):
-            self.hist.insert("", "end", iid=str(i), values=[h.get(c) if h.get(c) is not None else "" for c in self.hist["columns"]])
+            valores = [h.get(c) if h.get(c) is not None else "" for c in self.hist["columns"]]
+            valores[0] = k.data_hora_local(valores[0])
+            valores[1] = k.ROTULOS.get(valores[1], valores[1])
+            self.hist.insert("", "end", iid=str(i), values=valores)
 
     def _ver_erros(self, _e) -> None:
         sel = self.hist.selection()

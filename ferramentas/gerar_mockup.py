@@ -56,7 +56,10 @@ PRAZOS = """001|DINHEIRO|0|P/ A Vista;002|PIX|0|Deposito;003|BOLETO|2|P/ 02 Dias
 Z21|BOLETO|21|P/ 21 Dias;Z60|BOLETO|60|P/ 60 Dias"""
 FORMAS = [("BOLETO", "BOLETO", "Boleto"), ("CREDITO", "CARTAO_CREDITO", "Cartão de crédito"), ("DEBITO", "CARTAO_DEBITO", "Cartão de débito"),
           ("DINHEIRO", "DINHEIRO", "Dinheiro"), ("PIX", "PIX", "PIX")]
-NCM_CATEGORIA = {"BATERIAS": "85071000", "LUBRIFICANTES": "27101932", "PNEUS": "40111000", "QUÍMICOS": "38190000"}
+NCM_CATEGORIA = {"BATERIAS": "85071090", "LUBRIFICANTES": "27101932", "PNEUS": "40111000", "QUÍMICOS": "38190000"}
+# CEST de cada NCM, pela tabela oficial do ERP (db/tabelas-fiscais/cest_ncm): o ERP recusa NCM de ST sem CEST (RN-CAD-04).
+# 38190000 (fluido de freio) não está em segmento de ST e vai sem CEST.
+CEST_POR_NCM = {"87089990": "0107500", "85071090": "0105300", "27101932": "0600700", "40111000": "1600100"}
 
 
 def ler(nome: str) -> list[dict]:
@@ -108,7 +111,7 @@ def cadastros_base(seco: bool, catalogo: Path | None) -> None:
         p1 = [5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2]
         b += dv(b, p1)
         filiais.append({"external_id": fil, "ativo": "1", "codigo": fil[-7:], "nome": f"Thathyany Autopecas {i:03d}", "cnpj": b + dv(b, [6] + p1),
-                        "crt": "3", "logradouro": "Avenida Ficticia das Autopecas", "numero": str(i * 100), "bairro": "Distrito Industrial",
+                        "crt": "3", "regime_pis_cofins": "nao_cumulativo", "logradouro": "Avenida Ficticia das Autopecas", "numero": str(i * 100), "bairro": "Distrito Industrial",
                         "cep": f"{cep_ini:05d}000", "cidade": cidade, "uf": uf})
     gravar("filial", filiais, seco)
     gravar("vendedor", [{"external_id": f"THA-VEN-{i:03d}", "ativo": "1", "nome": f"Vendedor Ficticio {i:02d}", "filial_external_id": filiais[(i - 1) % len(filiais)]["external_id"]}
@@ -132,7 +135,7 @@ def cadastros_base(seco: bool, catalogo: Path | None) -> None:
                 continue
             produtos.append({"external_id": f"THA-PRO-{cod}", "ativo": "0" if str(d.get("STATUS_CADASTRO")) == "INATIVO" else "1", "sku": cod,
                              "nome": str(d.get("DESCRICAO") or cod)[:120], "unidade": "UN", "marca": "BAP",
-                             "ncm": NCM_CATEGORIA.get(str(d.get("CATEGORIA")), "87089990")})
+                             "ncm": (ncm := NCM_CATEGORIA.get(str(d.get("CATEGORIA")), "87089990")), "cest": CEST_POR_NCM.get(ncm, "")})
         gravar("produto", produtos, seco)
 
 

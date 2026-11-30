@@ -113,6 +113,14 @@ def agora_utc() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + f"{datetime.now(timezone.utc).microsecond // 1000:03d}Z"
 
 
+def data_hora_local(carimbo: str) -> str:
+    """Carimbo UTC do banco (2026-11-30T13:36:54.123Z) na hora do computador: 30/11/2026 09:36:54. Texto que não é carimbo volta igual."""
+    try:
+        return datetime.fromisoformat(str(carimbo).replace("Z", "+00:00")).astimezone().strftime("%d/%m/%Y %H:%M:%S")
+    except ValueError:
+        return str(carimbo)
+
+
 def _numero(s: str) -> float:
     s = s.strip()
     if "," in s and "." in s:
