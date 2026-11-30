@@ -16,7 +16,7 @@ from uuid import uuid4
 from . import contrato as k
 from .banco import Banco, EnvioLote
 
-VERSAO_SIMULADOR = "1.0.2"
+VERSAO_SIMULADOR = "1.0.4"
 
 
 @dataclass
@@ -57,7 +57,7 @@ class ClienteEntrada:
                     return Resposta(e.code, None)
             except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
                 if tentativa == 4:
-                    raise ErroRede(f"sem conexão com o ERP ({type(e).__name__})") from None
+                    raise ErroRede(f"sem conexão com o ERP ({type(e).__name__}: {getattr(e, 'reason', e)})") from None
                 time.sleep(2 ** tentativa)
         raise ErroRede("sem conexão com o ERP")
 

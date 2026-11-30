@@ -550,3 +550,35 @@ def test_dado_fiscal_malformado_para_antes_do_post(cadastro, linha):
     assert resultado == {"resumo": {cadastro: {"enviados": 0}}, "parados": [cadastro]}
     assert not erp.enviados
     assert any("1 linha(s) fora do formato" in aviso for aviso in mensagens)
+
+
+def test_data_hora_local_mostra_dia_e_hora_legiveis():
+    import os
+    import time
+    if not hasattr(time, "tzset"):
+        return
+    antes = os.environ.get("TZ")
+    os.environ["TZ"] = "America/Manaus"
+    time.tzset()
+    try:
+        assert k.data_hora_local("2026-11-30T13:36:54.123Z") == "30/11/2026 09:36:54"
+        assert k.data_hora_local("") == ""
+    finally:
+        if antes is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = antes
+        time.tzset()
+
+
+def test_mockup_passa_nas_regras_fiscais_do_erp():
+    """RN-FIS-02: filial de CRT 3 leva o regime de PIS/COFINS. RN-CAD-04: NCM de ST leva o CEST do mesmo NCM; NCM 85071000 não está vigente."""
+    import csv
+    from pathlib import Path
+    pasta = Path(__file__).resolve().parent.parent / "mockup-data"
+    ler = lambda n: list(csv.DictReader(open(pasta / f"{n}.csv", encoding="utf-8-sig"), delimiter=";"))
+    assert all(f["regime_pis_cofins"] in ("cumulativo", "nao_cumulativo") for f in ler("filial") if f["crt"] == "3")
+    cest_ncm = {"87089990": "0107500", "85071090": "0105300", "27101932": "0600700", "40111000": "1600100", "38190000": ""}
+    for p in ler("produto"):
+        assert p["ncm"] in cest_ncm, p["external_id"]
+        assert p["cest"] == cest_ncm[p["ncm"]], p["external_id"]

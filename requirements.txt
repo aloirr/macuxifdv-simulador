@@ -1,1 +1,2 @@
 keyring==25.5.0
+truststore==0.10.5
