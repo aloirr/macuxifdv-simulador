@@ -163,7 +163,7 @@ class App(tk.Tk):
             self.grade.column(c, width=150 if c not in ("ativo",) else 50, stretch=False)
         linhas = self.banco.linhas(cad, self.var_busca.get().strip(), 1000)
         for ln in linhas:
-            self.grade.insert("", "end", iid=ln["external_id"], values=[ln.get(c) or "" for c in cols])
+            self.grade.insert("", "end", iid=ln["external_id"], values=[k.valor_exibido(c, ln.get(c)) for c in cols])
         total = self.banco.contar(cad)
         self.lbl_total.config(text=f"{k.ROTULOS[cad]}: {total} registro(s)" + (f" · mostrando {len(linhas)}" if len(linhas) < total else ""))
 
