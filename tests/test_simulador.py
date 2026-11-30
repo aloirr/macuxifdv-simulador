@@ -582,3 +582,150 @@ def test_mockup_passa_nas_regras_fiscais_do_erp():
     for p in ler("produto"):
         assert p["ncm"] in cest_ncm, p["external_id"]
         assert p["cest"] == cest_ncm[p["ncm"]], p["external_id"]
+
+
+# ---------------------------------------------------------------------------------------------- catálogo na entrada (T-0146)
+def _carregar_gerador():
+    import importlib.util
+    espec = importlib.util.spec_from_file_location("gerar_mockup", RAIZ / "ferramentas" / "gerar_mockup.py")
+    modulo = importlib.util.module_from_spec(espec)
+    espec.loader.exec_module(modulo)
+    return modulo
+
+
+def test_catalogo_no_entra_antes_do_produto_na_ordem():
+    assert k.ORDEM.index("catalogo_no") < k.ORDEM.index("produto")
+    assert k.colunas("catalogo_no") == ["external_id", "ativo", "alterado_em", "codigo", "nome", "pai_external_id", "nivel", "ordem"]
+
+
+def test_catalogo_no_converte_e_confere():
+    reg, erros = k.para_registro("catalogo_no", {"external_id": "THA-CAT-A", "ativo": "1", "alterado_em": "2026-11-30T12:00:00.000Z", "codigo": "A", "nome": "Freios",
+                                                "pai_external_id": "", "nivel": "1", "ordem": "0"})
+    assert erros == []
+    assert reg == {"external_id": "THA-CAT-A", "ativo": True, "alterado_em": "2026-11-30T12:00:00.000Z", "codigo": "A", "nome": "Freios", "nivel": 1, "ordem": 0}
+    reg, erros = k.para_registro("catalogo_no", {"external_id": "THA-CAT-A/B", "codigo": "B", "nome": "Pastilhas", "pai_external_id": "THA-CAT-A", "nivel": "2", "ordem": "3"})
+    assert erros == [] and reg["pai_external_id"] == "THA-CAT-A" and reg["nivel"] == 2 and reg["ordem"] == 3
+
+
+@pytest.mark.parametrize("campo, valor", [("nivel", "0"), ("nivel", "9"), ("ordem", "-1"), ("codigo", "X" * 61), ("nome", "X" * 121), ("pai_external_id", "X" * 201), ("nivel", "")])
+def test_catalogo_no_recusa_fora_dos_tetos(campo, valor):
+    linha = {"external_id": "N1", "codigo": "C", "nome": "N", "nivel": "1", "ordem": "0", campo: valor}
+    _, erros = k.para_registro("catalogo_no", linha)
+    assert any(e.startswith(campo) for e in erros), erros
+    assert valor not in "".join(erros) or valor == ""  # o erro não ecoa o valor
+
+
+def test_produto_monta_referencias_e_oferece_junto():
+    reg, erros = k.para_registro("produto", {
+        "external_id": "P1", "sku": "S1", "nome": "N", "unidade": "UN", "catalogo_no_external_id": "THA-CAT-A/B", "categoria": "Freios", "marca_codigo": "BAP01",
+        "aplicacao": "Gol 1.0 2010 a 2014", "referencia_1": "123", "marca_referencia_1": "Bosch", "referencia_3": "789", "marca_referencia_3": "Cobreq",
+        "oferece_junto": "THA-PRO-A|THA-PRO-B"})
+    assert erros == []
+    assert reg["catalogo_no_external_id"] == "THA-CAT-A/B" and reg["categoria"] == "Freios" and reg["marca_codigo"] == "BAP01" and reg["aplicacao"] == "Gol 1.0 2010 a 2014"
+    assert reg["referencias"] == [{"marca_nome": "Bosch", "codigo": "123"}, {"marca_nome": "Cobreq", "codigo": "789"}]
+    assert reg["oferece_junto"] == ["THA-PRO-A", "THA-PRO-B"]
+    assert not any(c.startswith(("referencia_", "marca_referencia_")) for c in reg)
+
+
+def test_produto_sem_catalogo_continua_valido_e_sem_arrays():
+    reg, erros = k.para_registro("produto", {"external_id": "P2", "sku": "S2", "nome": "N", "unidade": "UN"})
+    assert erros == [] and "referencias" not in reg and "oferece_junto" not in reg and "catalogo_no_external_id" not in reg
+
+
+@pytest.mark.parametrize("campo, valor", [("categoria", "X" * 81), ("marca_codigo", "X" * 31), ("referencia_2", "X" * 31), ("catalogo_no_external_id", "X" * 201)])
+def test_produto_catalogo_recusa_acima_do_teto(campo, valor):
+    _, erros = k.para_registro("produto", {"external_id": "P3", "sku": "S", "nome": "N", "unidade": "UN", campo: valor})
+    assert any(e.startswith(campo) for e in erros), erros
+
+
+def test_banco_antigo_ganha_as_colunas_novas_e_o_csv_antigo_nao_apaga_o_catalogo(tmp_path):
+    caminho = tmp_path / "antigo.sqlite3"
+    con = sqlite3.connect(caminho)
+    con.execute("CREATE TABLE produto (external_id TEXT PRIMARY KEY, ativo TEXT, alterado_em TEXT, sku TEXT, nome TEXT, unidade TEXT, ean TEXT, marca TEXT, ncm TEXT, cest TEXT)")
+    con.execute("INSERT INTO produto VALUES ('P1','1','2026-01-01T00:00:00.000Z','S1','Nome','UN','','BAP','87089990','0107500')")
+    con.commit()
+    con.close()
+    b = Banco(caminho)
+    cols = {r["name"] for r in b.con.execute("PRAGMA table_info(produto)")}
+    assert {"catalogo_no_external_id", "categoria", "marca_codigo", "aplicacao", "oferece_junto", "referencia_1", "marca_referencia_3"} <= cols
+    b.con.execute("UPDATE produto SET categoria='Freios', catalogo_no_external_id='THA-CAT-FREIOS' WHERE external_id='P1'")
+    b.con.commit()
+    csv_antigo = tmp_path / "produto.csv"
+    csv_antigo.write_text("external_id;ativo;alterado_em;sku;nome;unidade;ean;marca;ncm;cest\nP1;1;;S1;Nome;UN;;BAP;87089990;0107500\n", encoding="utf-8-sig")
+    assert b.importar_csv("produto", csv_antigo)["iguais"] == 1
+    p1 = b.linhas("produto")[0]
+    assert p1["categoria"] == "Freios" and p1["catalogo_no_external_id"] == "THA-CAT-FREIOS"
+
+
+def test_gerador_monta_a_arvore_do_catalogo():
+    g = _carregar_gerador()
+    assert g.id_no(["Freios e Suspensão", "Sistema/Hidráulico"]) == "THA-CAT-FREIOS-E-SUSPENSAO/SISTEMA-HIDRAULICO"
+    assert len(g.id_no(["X" * 150, "Y" * 150])) == 200
+    base = [
+        {"CODIGO_BAP": "A1", "CATEGORIA": "Freios", "SISTEMA": "Disco", "FAMILIA": "Pastilha", "LINHA": "Linha Leve", "DESCRICAO": "Pastilha A1"},
+        {"CODIGO_BAP": "A2", "CATEGORIA": "Freios", "SISTEMA": "Disco", "FAMILIA": "Disco", "LINHA": "Linha Leve", "DESCRICAO": "Disco A2"},
+        {"CODIGO_BAP": "B1", "CATEGORIA": "Motor", "SISTEMA": "", "FAMILIA": "Ignorada", "DESCRICAO": "Sem sistema"},
+        {"CODIGO_BAP": "C1", "DESCRICAO": "Sem catálogo"},
+    ]
+    produtos, nos = g.montar_produtos_e_nos(base)
+    ids = [n["external_id"] for n in nos]
+    assert ids == sorted(ids) and len(ids) == len(set(ids)) == 7  # Freios, Disco, 2 famílias, 2 linhas e Motor
+    por_id = {n["external_id"]: n for n in nos}
+    for n in nos:
+        assert not n["pai_external_id"] or ids.index(n["pai_external_id"]) < ids.index(n["external_id"])
+        assert int(n["nivel"]) == (1 if not n["pai_external_id"] else int(por_id[n["pai_external_id"]]["nivel"]) + 1)
+    assert por_id["THA-CAT-MOTOR"]["nivel"] == "1" and por_id["THA-CAT-MOTOR"]["pai_external_id"] == ""
+    assert {n["ordem"] for n in nos if n["pai_external_id"] == "THA-CAT-FREIOS/DISCO"} == {"0", "1"}
+    p = {x["sku"]: x for x in produtos}
+    assert p["A1"]["catalogo_no_external_id"] == "THA-CAT-FREIOS/DISCO/PASTILHA/LINHA-LEVE" and p["A1"]["categoria"] == "Freios"
+    assert p["B1"]["catalogo_no_external_id"] == "THA-CAT-MOTOR" and p["C1"]["catalogo_no_external_id"] == ""
+    for ln in nos:
+        assert k.para_registro("catalogo_no", ln)[1] == []
+
+
+def test_gerador_separa_referencias_e_oferece_junto():
+    g = _carregar_gerador()
+    assert g.parse_referencias("BOSCH: 0986AB1; Cobreq - N-123 | TRW GDB1234; sem-marca;  Fras-le 99; Extra: 5") == [("BOSCH", "0986AB1"), ("Cobreq", "N-123"), ("TRW", "GDB1234")]
+    assert g.parse_referencias(None) == [] and g.parse_referencias("X" * 31 + ": Y" * 1) == [("X" * 31, "Y")]
+    existentes = {"THA-PRO-A", "THA-PRO-B", "THA-PRO-C", "THA-PRO-D", "THA-PRO-E"}
+    assert g.parse_oferece_junto("A; B; Z; C; D; E", existentes, "THA-PRO-E") == ["THA-PRO-A", "THA-PRO-B", "THA-PRO-C"]
+    assert g.parse_oferece_junto("E;A;A", existentes, "THA-PRO-E") == ["THA-PRO-A"]
+    produtos, _ = g.montar_produtos_e_nos([
+        {"CODIGO_BAP": "A", "CATEGORIA": "Freios", "REFERENCIAS_CRUZADAS": "BOSCH: 1; TRW: 2", "OFERECA_JUNTO": "B;Z", "APLICACAO": "  Gol   1.0 "},
+        {"CODIGO_BAP": "B", "CATEGORIA": "Freios"}])
+    a = produtos[0]
+    assert (a["referencia_1"], a["marca_referencia_1"], a["referencia_2"], a["marca_referencia_2"]) == ("1", "BOSCH", "2", "TRW") and "referencia_3" not in a
+    assert a["oferece_junto"] == "THA-PRO-B" and a["aplicacao"] == "Gol 1.0"
+    assert k.para_registro("produto", a)[1] == []
+
+
+def test_massa_do_catalogo_respeita_o_contrato_e_os_tetos():
+    import csv
+    pasta = RAIZ / "mockup-data"
+    ler = lambda n: list(csv.DictReader(open(pasta / f"{n}.csv", encoding="utf-8-sig"), delimiter=";"))
+    nos, produtos = ler("catalogo_no"), ler("produto")
+    assert nos and produtos
+    ids_nos = [n["external_id"] for n in nos]
+    assert len(ids_nos) == len(set(ids_nos))
+    posicao = {e: i for i, e in enumerate(ids_nos)}
+    assert ids_nos == sorted(ids_nos)  # a ordem do envio (alterado_em igual, depois external_id) põe o pai antes do filho
+    for n in nos:
+        assert k.para_registro("catalogo_no", n)[1] == [], n["external_id"]
+        assert 1 <= len(n["external_id"]) <= 200 and 1 <= int(n["nivel"]) <= k.NIVEL_MAXIMO_CATALOGO and int(n["ordem"]) >= 0
+        if n["pai_external_id"]:
+            assert n["pai_external_id"] in posicao and posicao[n["pai_external_id"]] < posicao[n["external_id"]], n["external_id"]
+            assert int(n["nivel"]) == int(nos[posicao[n["pai_external_id"]]]["nivel"]) + 1
+        else:
+            assert n["nivel"] == "1"
+    existentes = {p["external_id"] for p in produtos}
+    com_no = 0
+    for p in produtos:
+        reg, erros = k.para_registro("produto", p)
+        assert erros == [], p["external_id"]
+        if p["catalogo_no_external_id"]:
+            com_no += 1
+            assert p["catalogo_no_external_id"] in posicao, p["external_id"]
+        juntos = [x for x in p["oferece_junto"].split("|") if x]
+        assert len(juntos) <= k.MAX_OFERECE_JUNTO and set(juntos) <= existentes and p["external_id"] not in juntos
+        assert len(reg.get("referencias", [])) <= k.MAX_REFERENCIAS and len(p["aplicacao"]) <= 2000
+    assert com_no == len(produtos)  # todo produto da massa tem nó
