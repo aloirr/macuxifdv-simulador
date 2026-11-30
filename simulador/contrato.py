@@ -133,6 +133,13 @@ def data_hora_local(carimbo: str) -> str:
         return str(carimbo)
 
 
+def valor_exibido(coluna: str, valor: object) -> str:
+    """Valor de uma célula da aba Dados: o carimbo `alterado_em` aparece na hora do computador (30/11/2026 09:54:01); o resto, igual."""
+    if valor is None or valor == "":
+        return ""
+    return data_hora_local(str(valor)) if coluna == "alterado_em" else str(valor)
+
+
 def _numero(s: str) -> float:
     s = s.strip()
     if "," in s and "." in s:

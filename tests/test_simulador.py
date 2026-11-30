@@ -732,3 +732,12 @@ def test_massa_do_catalogo_respeita_o_contrato_e_os_tetos():
         assert len(juntos) <= k.MAX_OFERECE_JUNTO and set(juntos) <= existentes and p["external_id"] not in juntos
         assert len(reg.get("referencias", [])) <= k.MAX_REFERENCIAS and len(p["aplicacao"]) <= 2000
     assert com_no == len(produtos)  # todo produto da massa tem nó
+
+
+def test_aba_dados_mostra_alterado_em_na_hora_local():
+    from simulador import contrato as k
+    exibido = k.valor_exibido("alterado_em", "2026-11-30T13:54:01.473Z")
+    assert "T" not in exibido and "Z" not in exibido
+    assert exibido.startswith(("30/11/2026", "29/11/2026", "01/12/2026"))
+    assert k.valor_exibido("codigo", "0101001") == "0101001"
+    assert k.valor_exibido("alterado_em", None) == ""
