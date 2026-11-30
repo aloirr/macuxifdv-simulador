@@ -1,16 +1,20 @@
 """Gera a massa de demonstração da autopeças simulada em mockup-data/ (tudo fictício e determinístico).
 
-Uso: python ferramentas/gerar_mockup.py [--catalogo BASE_BAP_UNIFICADA_PRODUTOS_BAP.xlsx] [--seco]
-  --catalogo  refaz o produto.csv a partir da aba PRODUTOS da base unificada (precisa do openpyxl)
+Uso: python ferramentas/gerar_mockup.py [--catalogo <extrato.csv | BASE_BAP_UNIFICADA_PRODUTOS_BAP.xlsx>] [--sem-catalogo] [--seco]
+  --catalogo  refaz o catalogo_no.csv e o produto.csv a partir do extrato CSV (padrão: ferramentas/dados/base_bap_catalogo.csv)
+              ou da aba PRODUTOS da base unificada (.xlsx, precisa do openpyxl);
+              nunca lê as colunas de preço nem de estoque da base
   --seco      só confere e conta, sem gravar
-Gera filial, vendedor, forma_pagamento e prazo_pagamento; com --catalogo, produto; e, a partir do produto.csv,
+Gera filial, vendedor, forma_pagamento e prazo_pagamento; com --catalogo, catalogo_no e produto; e, a partir do produto.csv,
 preco, estoque, produto_unidade, cliente e cliente_endereco.
 """
 from __future__ import annotations
 
 import csv
 import random
+import re
 import sys
+import unicodedata
 from pathlib import Path
 
 RAIZ = Path(__file__).resolve().parent.parent
@@ -82,6 +86,120 @@ def gravar(nome: str, linhas: list[dict], seco: bool) -> None:
         w.writerows({c: ln.get(c, "") for c in k.colunas(nome)} for ln in linhas)
 
 
+# ------------------------------------------------------------------------------------------------------------ catálogo
+LIMITE_APLICACAO = 2000  # o ERP corta a aplicação aqui, com aviso; a massa já vai no limite
+NIVEIS_CATALOGO = ["CATEGORIA", "SISTEMA", "FAMILIA", "LINHA"]  # colunas da base, da raiz à folha
+
+
+def _slug(texto: str) -> str:
+    """Normaliza um trecho do caminho: sem acento, maiúsculo, só A-Z, 0-9 e hífen (a barra é o separador do caminho)."""
+    t = unicodedata.normalize("NFKD", str(texto or "")).encode("ascii", "ignore").decode().upper()
+    return re.sub(r"[^A-Z0-9]+", "-", t).strip("-")
+
+
+def id_no(caminho: list[str]) -> str:
+    """external_id determinístico do nó: THA-CAT-<CAT>/<SIS>/<FAM>/<LIN>, normalizado e com até 200 caracteres."""
+    return ("THA-CAT-" + "/".join(_slug(c) for c in caminho))[:200]
+
+
+def caminho_do_produto(d: dict) -> list[str]:
+    """Caminho do produto na árvore: pára no primeiro nível vazio (um nível vazio no meio não cria nó)."""
+    caminho: list[str] = []
+    for col in NIVEIS_CATALOGO:
+        v = " ".join(str(d.get(col) or "").split())
+        if not _slug(v):
+            break
+        caminho.append(v)
+    return caminho
+
+
+def montar_nos(caminhos: list[list[str]]) -> list[dict]:
+    """Árvore a partir dos caminhos dos produtos: um nó por prefixo, o pai sempre antes do filho, irmãos em ordem alfabética (ordem 0, 1, 2...)."""
+    nos: dict[str, dict] = {}
+    for caminho in caminhos:
+        for n in range(1, len(caminho) + 1):
+            ext = id_no(caminho[:n])
+            if ext not in nos:
+                nos[ext] = {"external_id": ext, "ativo": "1", "codigo": _slug(caminho[n - 1])[:60], "nome": caminho[n - 1][:120],
+                            "pai_external_id": id_no(caminho[:n - 1]) if n > 1 else "", "nivel": str(n), "ordem": ""}
+    irmaos: dict[str, list[dict]] = {}
+    for no in nos.values():
+        irmaos.setdefault(no["pai_external_id"], []).append(no)
+    for lista in irmaos.values():
+        for i, no in enumerate(sorted(lista, key=lambda x: (x["nome"], x["external_id"]))):
+            no["ordem"] = str(i)
+    return sorted(nos.values(), key=lambda no: no["external_id"])  # o pai é prefixo do filho, então vem antes
+
+
+PREFIXO_REFERENCIAS = "REFERENCIAS CRUZADAS -"
+
+
+def parse_referencias(texto) -> list[tuple[str, str]]:
+    """REFERENCIAS_CRUZADAS ('REFERENCIAS CRUZADAS - AMPRI: 24125, TRW: 16900255S; INDISA: CX450255') → até 3 pares (marca, código).
+
+    Tira o prefixo, separa por ',' e ';' em 'MARCA: CÓDIGO'; no 'CÓD. ORIGINAL' com vários códigos separados por ' / ' fica o 1º.
+    Pula par sem marca ou sem código e código acima de 30 caracteres.
+    """
+    t = " ".join(str(texto or "").split())
+    if t.upper().startswith(PREFIXO_REFERENCIAS):
+        t = t[len(PREFIXO_REFERENCIAS):]
+    pares: list[tuple[str, str]] = []
+    for item in re.split(r"[,;]", t):
+        marca, sep, codigo = item.partition(":")
+        marca, codigo = marca.strip(), codigo.split(" / ")[0].strip()
+        if sep and marca and codigo and len(codigo) <= 30 and len(marca) <= 60 and (marca, codigo) not in pares:
+            pares.append((marca, codigo))
+    return pares[:k.MAX_REFERENCIAS]
+
+
+def parse_oferece_junto(texto, existentes: set[str], proprio: str) -> list[str]:
+    """OFERECA_JUNTO (códigos BAP separados por ',', '/', ';' ou espaço) → até 3 external_id THA-PRO-<código> de produtos que existem na massa (nunca o próprio)."""
+    ids: list[str] = []
+    for cod in re.split(r"[,/;\s]+", str(texto or "")):
+        ext = f"THA-PRO-{cod}"
+        if cod and ext in existentes and ext != proprio and ext not in ids:
+            ids.append(ext)
+    return ids[:k.MAX_OFERECE_JUNTO]
+
+
+CATALOGO_PADRAO = RAIZ / "ferramentas" / "dados" / "base_bap_catalogo.csv"
+COLUNAS_CATALOGO = {"CODIGO_BAP", "DESCRICAO", "STATUS_CADASTRO", "CATEGORIA", "SISTEMA", "FAMILIA", "LINHA", "APLICACAO", "REFERENCIAS_CRUZADAS", "OFERECA_JUNTO"}
+
+
+def ler_catalogo(catalogo: Path) -> list[dict]:
+    """Lê o extrato CSV (`;`) da base BAP ou, se for .xlsx, a aba PRODUTOS da base unificada. Só as colunas do cadastro (nunca preço ou estoque) são mantidas."""
+    if Path(catalogo).suffix.lower() != ".xlsx":
+        with open(catalogo, encoding="utf-8-sig", newline="") as f:
+            return [{c: v for c, v in d.items() if c in COLUNAS_CATALOGO} for d in csv.DictReader(f, delimiter=";")]
+    import openpyxl  # só para gerar a massa; o programa não depende dele
+    wb = openpyxl.load_workbook(catalogo, read_only=True)
+    linhas = wb["PRODUTOS"].iter_rows(values_only=True)
+    cab = [str(c) for c in next(linhas)]
+    return [{c: v for c, v in zip(cab, ln) if c in COLUNAS_CATALOGO} for ln in linhas]
+
+
+def montar_produtos_e_nos(base: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Produtos (com o nó folha, a categoria, a aplicação, as referências e o oferece junto) e nós do catálogo."""
+    base = [d for d in base if str(d.get("CODIGO_BAP") or "").strip()]
+    caminhos = {cod: caminho_do_produto(d) for d in base for cod in [str(d["CODIGO_BAP"]).strip()]}
+    nos = montar_nos([c for c in caminhos.values() if c])
+    existentes = {f"THA-PRO-{str(d['CODIGO_BAP']).strip()}" for d in base}
+    produtos = []
+    for d in base:
+        cod = str(d["CODIGO_BAP"]).strip()
+        caminho = caminhos[cod]
+        ncm = NCM_CATEGORIA.get(str(d.get("CATEGORIA")), "87089990")
+        p = {"external_id": f"THA-PRO-{cod}", "ativo": "0" if str(d.get("STATUS_CADASTRO")) == "INATIVO" else "1", "sku": cod,
+             "nome": str(d.get("DESCRICAO") or cod)[:120], "unidade": "UN", "marca": "BAP", "ncm": ncm, "cest": CEST_POR_NCM.get(ncm, ""),
+             "catalogo_no_external_id": id_no(caminho) if caminho else "", "categoria": (caminho[0] if caminho else "")[:80],
+             "aplicacao": " ".join(str(d.get("APLICACAO") or "").split())[:LIMITE_APLICACAO],
+             "oferece_junto": "|".join(parse_oferece_junto(d.get("OFERECA_JUNTO"), existentes, f"THA-PRO-{cod}"))}
+        for i, (marca, codigo) in enumerate(parse_referencias(d.get("REFERENCIAS_CRUZADAS")), start=1):
+            p[f"referencia_{i}"], p[f"marca_referencia_{i}"] = codigo, marca
+        produtos.append(p)
+    return produtos, nos
+
+
 def dv(base: str, pesos: list[int]) -> str:
     s = sum(int(a) * b for a, b in zip(base, pesos)) % 11
     return "0" if s < 2 else str(11 - s)
@@ -123,19 +241,8 @@ def cadastros_base(seco: bool, catalogo: Path | None) -> None:
         prazos.append({"external_id": f"THA-PRZ-{cod}", "ativo": "1", "forma_external_id": f"THA-FOR-{forma}", "codigo": cod, "parcelas_dias": parc, "descricao": desc})
     gravar("prazo_pagamento", prazos, seco)
     if catalogo:
-        import openpyxl  # só para gerar a massa; o programa não depende dele
-        wb = openpyxl.load_workbook(catalogo, read_only=True)
-        linhas = wb["PRODUTOS"].iter_rows(values_only=True)
-        cab = [str(c) for c in next(linhas)]
-        produtos = []
-        for ln in linhas:
-            d = dict(zip(cab, ln))
-            cod = str(d.get("CODIGO_BAP") or "").strip()
-            if not cod:
-                continue
-            produtos.append({"external_id": f"THA-PRO-{cod}", "ativo": "0" if str(d.get("STATUS_CADASTRO")) == "INATIVO" else "1", "sku": cod,
-                             "nome": str(d.get("DESCRICAO") or cod)[:120], "unidade": "UN", "marca": "BAP",
-                             "ncm": (ncm := NCM_CATEGORIA.get(str(d.get("CATEGORIA")), "87089990")), "cest": CEST_POR_NCM.get(ncm, "")})
+        produtos, nos = montar_produtos_e_nos(ler_catalogo(catalogo))
+        gravar("catalogo_no", nos, seco)
         gravar("produto", produtos, seco)
 
 
@@ -201,5 +308,7 @@ def main(seco: bool) -> None:
 if __name__ == "__main__":
     seco = "--seco" in sys.argv
     cat = Path(sys.argv[sys.argv.index("--catalogo") + 1]) if "--catalogo" in sys.argv else None
+    if cat is None and "--sem-catalogo" not in sys.argv and CATALOGO_PADRAO.exists():
+        cat = CATALOGO_PADRAO
     cadastros_base(seco, cat)
     main(seco)

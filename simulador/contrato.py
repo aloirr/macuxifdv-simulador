@@ -16,12 +16,12 @@ LIMITE_REGISTROS_LOTE = 5000
 
 # Ordem de envio: cada cadastro só referencia os anteriores.
 ORDEM = [
-    "filial", "vendedor", "forma_pagamento", "prazo_pagamento", "produto",
+    "filial", "vendedor", "forma_pagamento", "prazo_pagamento", "catalogo_no", "produto",
     "produto_unidade", "preco", "estoque", "cliente", "cliente_endereco",
 ]
 ROTULOS = {
     "filial": "Filiais", "vendedor": "Vendedores", "forma_pagamento": "Formas de pagamento",
-    "prazo_pagamento": "Prazos de pagamento", "produto": "Produtos", "produto_unidade": "Unidades",
+    "prazo_pagamento": "Prazos de pagamento", "catalogo_no": "Catálogo (árvore)", "produto": "Produtos", "produto_unidade": "Unidades",
     "preco": "Preços", "estoque": "Estoque", "cliente": "Clientes", "cliente_endereco": "Endereços de clientes",
 }
 DEPENDE = {
@@ -29,6 +29,10 @@ DEPENDE = {
     "preco": ["filial", "produto"], "estoque": ["filial", "produto"], "cliente": ["filial", "vendedor"],
     "cliente_endereco": ["cliente"],
 }
+# Catálogo de produtos: teto de referências cruzadas e de "oferece junto" (o ERP corta acima de 3, com aviso).
+MAX_REFERENCIAS = 3
+MAX_OFERECE_JUNTO = 3
+NIVEL_MAXIMO_CATALOGO = 8
 # RN-CAD-09: códigos de forma aceitos (dicionário do tPag do ERP).
 FORMAS_ACEITAS = {"DINHEIRO", "PIX", "CARTAO", "CARTAO_CREDITO", "CARTAO_DEBITO", "BOLETO"}
 
@@ -42,6 +46,7 @@ class Campo:
     padrao: str | None = None  # regex
     minimo_num: float | None = None
     opcoes: tuple[str, ...] | None = None
+    maximo_num: float | None = None
 
 
 def _t(nome, obrig=False, maximo=None, padrao=None, opcoes=None):
@@ -60,8 +65,15 @@ CAMPOS: dict[str, list[Campo]] = {
     "vendedor": [_t("nome", True, 80), _t("filial_external_id", False, 200)],
     "forma_pagamento": [_t("codigo", True, 30), _t("nome", True, 60)],
     "prazo_pagamento": [_t("forma_external_id", True, 200), _t("codigo", True, 20), _t("parcelas_dias", True, None, r"^\d{1,3}(/\d{1,3})*$"), _t("descricao", False, 60)],
+    # Nó do catálogo (CATEGORIA › SISTEMA › FAMILIA › LINHA): o pai vem antes do filho; a raiz tem pai_external_id vazio.
+    "catalogo_no": [_t("codigo", True, 60), _t("nome", True, 120), _t("pai_external_id", False, 200),
+                    Campo("nivel", "inteiro", True, minimo_num=1, maximo_num=NIVEL_MAXIMO_CATALOGO), Campo("ordem", "inteiro", True, minimo_num=0)],
     "produto": [_t("sku", True, 60), _t("nome", True, 120), _t("unidade", True, None, SIGLA), _t("ean"), _t("marca", False, 60),
-                _t("ncm", False, None, r"^\d{8}$"), _t("cest", padrao=r"^[0-9]{7}$")],
+                _t("ncm", False, None, r"^\d{8}$"), _t("cest", padrao=r"^[0-9]{7}$"),
+                _t("catalogo_no_external_id", False, 200), _t("categoria", False, 80), _t("marca_codigo", False, 30), _t("aplicacao"),
+                *[_t(f"referencia_{i}", False, 30) for i in range(1, MAX_REFERENCIAS + 1)],
+                *[_t(f"marca_referencia_{i}", False, 60) for i in range(1, MAX_REFERENCIAS + 1)],
+                Campo("oferece_junto", "lista")],
     "produto_unidade": [_t("produto_external_id", True, 200), _t("unidade", True, None, SIGLA), Campo("fator", "numero", True, minimo_num=1e-9), _t("ean"), Campo("padrao", "booleano", True)],
     "preco": [_t("tabela_external_id", True, 200), _t("tabela_nome", True, 120), Campo("vigencia_inicio", "data", True), Campo("vigencia_fim", "data"),
               _t("produto_external_id", True, 200), Campo("preco_cents", "inteiro", True, minimo_num=0), _t("filial_external_id", False, 200)],
@@ -174,12 +186,25 @@ def para_registro(cadastro: str, linha: dict[str, str]) -> tuple[dict, list[str]
                 erros.append(f"{c.nome}: use {', '.join(c.opcoes)}")
         if c.minimo_num is not None and isinstance(valor, (int, float)) and valor < c.minimo_num:
             erros.append(f"{c.nome}: abaixo do mínimo")
+        if c.maximo_num is not None and isinstance(valor, (int, float)) and valor > c.maximo_num:
+            erros.append(f"{c.nome}: acima do máximo")
         if c.nome.startswith("endereco_"):
             endereco[c.nome[9:]] = valor
+        elif c.nome.startswith(("referencia_", "marca_referencia_")):
+            continue  # viram o array `referencias` logo abaixo
         else:
             reg[c.nome] = valor
     if endereco:
         reg["endereco"] = endereco
+    if cadastro == "produto":
+        referencias = []
+        for i in range(1, MAX_REFERENCIAS + 1):
+            codigo = (linha.get(f"referencia_{i}") or "").strip()
+            marca = (linha.get(f"marca_referencia_{i}") or "").strip()
+            if codigo or marca:
+                referencias.append({"marca_nome": marca, "codigo": codigo})
+        if referencias:
+            reg["referencias"] = referencias
     # regras de dígito e dicionário que o ERP também confere
     if cadastro == "filial" and reg.get("cnpj") and not cnpj_valido(reg["cnpj"]):
         erros.append("cnpj: dígito verificador inválido")

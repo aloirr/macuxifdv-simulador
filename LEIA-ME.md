@@ -37,7 +37,8 @@ Um CSV por cadastro, com o nome que a API usa, separado por `;`, em UTF-8 (abre 
 | `vendedor.csv` | Vendedores |
 | `forma_pagamento.csv` | Formas de pagamento (`DINHEIRO`, `PIX`, `BOLETO`, `CARTAO_CREDITO`, `CARTAO_DEBITO`) |
 | `prazo_pagamento.csv` | Prazos (parcelas em dias: `30/60/90`; à vista = `0`) |
-| `produto.csv` | Produtos (unidade de 1 a 4 letras maiúsculas; NCM com 8 dígitos) |
+| `catalogo_no.csv` | Árvore do catálogo (CATEGORIA › SISTEMA › FAMILIA › LINHA): `pai_external_id` vazio na raiz, `nivel` de 1 a 8; o pai vem antes do filho |
+| `produto.csv` | Produtos (unidade de 1 a 4 letras maiúsculas; NCM com 8 dígitos); catálogo: `catalogo_no_external_id` (nó folha), `categoria`, `aplicacao`, `referencia_1..3` + `marca_referencia_1..3` e `oferece_junto` (até 3 códigos de produto separados por `\|`) |
 | `produto_unidade.csv` | Embalagens (caixa com 10 etc.) |
 | `preco.csv` | Preços (em centavos: `2899` = R$ 28,99) |
 | `estoque.csv` | Saldos por depósito |
@@ -46,7 +47,7 @@ Um CSV por cadastro, com o nome que a API usa, separado por `;`, em UTF-8 (abre 
 
 As três primeiras colunas são sempre `external_id` (o código do registro, estável), `ativo` (1 ou 0) e `alterado_em` (pode ficar vazio: o programa preenche).
 
-A massa que vem pronta é a de uma **autopeças simulada**: o catálogo de produtos do BAP, com **preço e estoque fictícios**, 65 condições de pagamento e 4.466 clientes com nome, CPF/CNPJ e endereço **inventados**. Não há dado pessoal real. Para refazer a massa: `python ferramentas/gerar_mockup.py --catalogo <BASE_BAP_UNIFICADA_PRODUTOS_BAP.xlsx>`.
+A massa que vem pronta é a de uma **autopeças simulada**: o catálogo de produtos do BAP, com **preço e estoque fictícios**, 65 condições de pagamento e 4.466 clientes com nome, CPF/CNPJ e endereço **inventados**. Não há dado pessoal real. Para refazer a massa: `python ferramentas/gerar_mockup.py` (lê `ferramentas/dados/base_bap_catalogo.csv`; também aceita `--catalogo <BASE_BAP_UNIFICADA_PRODUTOS_BAP.xlsx>`).
 
 ## Onde ficam os dados
 - Banco: `%APPDATA%\MacuxiFDV-Simulador\banco_cliente.sqlite3`. Para começar do zero, feche o programa e apague esse arquivo.

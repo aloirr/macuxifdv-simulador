@@ -16,7 +16,12 @@ from pathlib import Path
 from . import contrato as k
 
 
-CAMPOS_FISCAIS = {"filial": "regime_pis_cofins", "produto": "cest"}
+# Colunas que bases e CSV antigos podem não ter: entram por ALTER TABLE, e o CSV sem o cabeçalho delas não apaga o que já está gravado.
+CAMPOS_OPCIONAIS = {
+    "filial": ["regime_pis_cofins"],
+    "produto": ["cest", "catalogo_no_external_id", "categoria", "marca_codigo", "aplicacao", "oferece_junto",
+                *[f"referencia_{i}" for i in range(1, k.MAX_REFERENCIAS + 1)], *[f"marca_referencia_{i}" for i in range(1, k.MAX_REFERENCIAS + 1)]],
+}
 
 
 def _q(nome: str) -> str:
@@ -47,10 +52,11 @@ class Banco:
                 cols = ", ".join(f"{_q(c)} TEXT" for c in k.colunas(cad) if c != "external_id")
                 self.con.execute(f"CREATE TABLE IF NOT EXISTS {cad} (external_id TEXT PRIMARY KEY, {cols})")
                 self.con.execute(f"CREATE INDEX IF NOT EXISTS ix_{cad}_delta ON {cad}(alterado_em, external_id)")
-            for cad, campo in CAMPOS_FISCAIS.items():
+            for cad, campos in CAMPOS_OPCIONAIS.items():
                 colunas = {r["name"] for r in self.con.execute(f"PRAGMA table_info({_q(cad)})")}
-                if campo not in colunas:
-                    self.con.execute(f"ALTER TABLE {_q(cad)} ADD COLUMN {_q(campo)} TEXT")
+                for campo in campos:
+                    if campo not in colunas:
+                        self.con.execute(f"ALTER TABLE {_q(cad)} ADD COLUMN {_q(campo)} TEXT")
             self.con.execute("CREATE TABLE IF NOT EXISTS historico (em TEXT, cadastro TEXT, lote_id TEXT, status TEXT, recebidas INT, novas INT,"
                              " atualizadas INT, inalteradas INT, obsoletas INT, com_erro INT, detalhe TEXT)")
             self.con.execute("CREATE TABLE IF NOT EXISTS erros_linha (lote_id TEXT, cadastro TEXT, external_id TEXT, campo TEXT, codigo TEXT, mensagem TEXT)")
@@ -100,10 +106,9 @@ class Banco:
         sep = ";" if texto.split("\n", 1)[0].count(";") >= texto.split("\n", 1)[0].count(",") else ","
         leitor = csv.DictReader(io.StringIO(texto), delimiter=sep)
         cols = k.colunas(cad)
-        campo_fiscal = CAMPOS_FISCAIS.get(cad)
-        # Sem o cabeçalho fiscal, o upsert mantém o campo já gravado.
-        if campo_fiscal and campo_fiscal not in {c.strip() for c in leitor.fieldnames or ()}:
-            cols.remove(campo_fiscal)
+        # Sem o cabeçalho de um campo opcional, o upsert mantém o que já está gravado.
+        cabecalho = {c.strip() for c in leitor.fieldnames or ()}
+        cols = [c for c in cols if c not in CAMPOS_OPCIONAIS.get(cad, []) or c in cabecalho]
         c = {"novas": 0, "alteradas": 0, "iguais": 0, "ignoradas": 0}
         atuais = {r["external_id"]: dict(r) for r in self.con.execute(f"SELECT * FROM {cad}")}
         agora = k.agora_utc()
