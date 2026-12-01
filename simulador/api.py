@@ -16,7 +16,7 @@ from uuid import uuid4
 from . import contrato as k
 from .banco import Banco, EnvioLote
 
-VERSAO_SIMULADOR = "1.0.6"
+VERSAO_SIMULADOR = "1.0.7"
 
 
 @dataclass

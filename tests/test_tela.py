@@ -89,3 +89,65 @@ def test_formulario_fiscal_mostra_e_grava_texto(app, monkeypatch, cadastro, rotu
     finally:
         if janela.winfo_exists():
             janela.destroy()
+
+
+def _esperar(app, condicao, segundos=10):
+    import time
+    fim = time.time() + segundos
+    while not condicao() and time.time() < fim:
+        app.update()
+        time.sleep(0.02)
+    assert condicao()
+
+
+@pytest.mark.parametrize("confirma", [True, False])
+def test_botao_atualizar_banco_mostra_resumo_e_so_grava_com_ok(app, monkeypatch, confirma):
+    from tkinter import messagebox, ttk
+    from simulador import atualizar
+
+    perguntas = []
+
+    def responder():
+        jan = app._janela_resumo
+        textos = [str(w.cget("text")) for w in jan.winfo_children()[0].winfo_children() if isinstance(w, ttk.Label)]
+        perguntas.append("\n".join(textos))
+        botao = next(w for w in jan.winfo_children()[0].winfo_children()[-1].winfo_children() if str(w.cget("text")) == ("Gravar" if confirma else "Cancelar"))
+        botao.invoke()
+    perguntas_grade = []
+    original = app._perguntar_atualizacao
+
+    def perguntar(planos, avisos):
+        perguntas_grade.append({c: (len(p.novos), len(p.inativar)) for c, p in planos.items()})
+        app.after(200, responder)
+        return original(planos, avisos)
+    monkeypatch.setattr(app, "_perguntar_atualizacao", perguntar)
+    monkeypatch.setattr(messagebox, "showinfo", lambda *a, **k: None)
+    monkeypatch.setattr(messagebox, "showwarning", lambda *a, **k: None)
+    ext = f"THA-VEN-TELA-{int(confirma)}"
+    conv = atualizar.Convertido(linhas={"vendedor": [{"external_id": ext, "ativo": "1", "nome": "Vendedor 999999"}]})
+    monkeypatch.setattr(atualizar, "preparar", lambda banco, aviso=None, **_k: ({"vendedor": atualizar.planejar(banco, conv)["vendedor"]}, conv))
+    assert str(app.bt_atualizar.cget("text")) == "Atualizar banco de dados"
+    app._atualizar_banco()
+    _esperar(app, lambda: not app.atualizando)
+    [grade] = perguntas_grade
+    assert list(grade) == ["vendedor"] and grade["vendedor"][0] == 1
+    assert "A gravar: " in perguntas[0] and "Nada foi gravado ainda" in perguntas[0]
+    assert any(r["external_id"] == ext for r in app.banco.linhas("vendedor")) is confirma
+    assert not app.bt_atualizar.instate(("disabled",))
+
+
+def test_botao_atualizar_banco_sem_internet_avisa_e_nao_quebra(app, monkeypatch):
+    from tkinter import messagebox
+    from simulador import atualizar
+
+    avisos = []
+    monkeypatch.setattr(messagebox, "showwarning", lambda _t, texto, **_k: avisos.append(texto))
+
+    def sem_rede(banco, aviso=None, **_k):
+        raise atualizar.FonteIndisponivel("Não deu para baixar: ftPedidos.csv.gz (sem conexão: URLError). O banco ficou como estava.")
+    monkeypatch.setattr(atualizar, "preparar", sem_rede)
+    antes = app.banco.contar("cliente")
+    app._atualizar_banco()
+    _esperar(app, lambda: not app.atualizando)
+    assert avisos and "ftPedidos.csv.gz" in avisos[0]
+    assert app.banco.contar("cliente") == antes

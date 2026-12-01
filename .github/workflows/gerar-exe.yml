@@ -26,7 +26,7 @@ jobs:
       - name: Testes
         run: python -m pytest -q tests
       - name: Gerar o .exe
-        run: pyinstaller --noconfirm --onefile --windowed --name MacuxiSimulador --hidden-import keyring.backends.Windows iniciar.py
+        run: pyinstaller --noconfirm --onefile --windowed --name MacuxiSimulador --hidden-import keyring.backends.Windows --hidden-import openpyxl iniciar.py
       - name: Montar o pacote
         shell: pwsh
         run: |

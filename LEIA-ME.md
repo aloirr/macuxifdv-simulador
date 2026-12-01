@@ -17,12 +17,27 @@ Na primeira abertura, o programa carrega sozinho os CSV da pasta `mockup-data`.
   - **Importar pasta CSV** relê a `mockup-data`; só o que mudou entra no próximo envio.
   - **Exportar CSV** grava o banco atual em CSV.
 - **Integração**:
+  - **Atualizar banco de dados** traz os dados de verdade da BAP para o banco do Simulador (veja abaixo);
   - **Testar conexão** manda o sinal ao ERP;
   - **Ver pendências** mostra quantos registros de cada cadastro ainda não foram ao ERP;
   - **Enviar agora** manda só o que mudou desde o último envio, em ordem e em lotes de até 5.000;
   - **Ligar envio automático** repete a cada N minutos (aba Empresa);
   - **Parar** interrompe depois do lote em andamento.
 - **Histórico**: cada lote com situação e contagens. Dois cliques mostram os erros por linha que o ERP devolveu.
+
+## Atualizar banco de dados
+Na aba **Integração**, o botão **Atualizar banco de dados** baixa da internet (GitHub, sem senha) as bases mais recentes:
+- o **catálogo de produtos** (`aloirr/bapajudacatalogo`, a base unificada): produtos e a árvore do catálogo;
+- a **BAP Central** (`aloirr/bapcentral`): clientes, tabelas de preço, estoque e, dos pedidos, só os vendedores, as filiais e as condições de pagamento usados.
+
+Depois ele mostra uma janela com o que muda em cada cadastro (**novos**, **alterados** e **inativados**) e **só grava se você clicar em Gravar**. Quando passa de 10 mil registros, a janela avisa. Em seguida, **Enviar agora** manda ao ERP só a diferença. Se nada mudou desde a última vez, ele diz isso e não grava nada.
+
+O que você precisa saber:
+- **Sem dado pessoal real.** Clientes e vendedores recebem nomes **fictícios**, sempre os mesmos para o mesmo código: o cliente 004512 vira "Cliente 004512 Ltda", com um CNPJ (ou CPF) inventado e válido, e o vendedor 000015 vira "Vendedor 000015". Rua, número e bairro também são fictícios; telefone, e-mail e inscrição estadual não vêm. Ficam de verdade: produtos, preços, estoque, cidade, UF, o CEP geral da cidade, a filial e qual vendedor atende qual cliente.
+- **Preço e estoque vêm da BAP Central**, nunca das colunas da base do catálogo.
+- **O que sumiu da fonte fica inativo** (ativo = 0), para sumir também no ERP. As embalagens (**Unidades**) não têm fonte ainda e ficam como estão.
+- **Sem internet ou com arquivo faltando**, nada é gravado: o banco fica como estava e a tela diz qual arquivo faltou.
+- A primeira atualização troca a massa simulada pela da BAP e passa de 75 mil registros; o envio ao ERP vai em vários lotes. Pedidos, notas, títulos e treinamentos ainda não vêm (próximas versões).
 
 **Excluir × Inativar**: excluir tira só do banco simulado. Para o registro sumir no ERP, use **Inativar** (o ERP recebe `ativo = 0`).
 

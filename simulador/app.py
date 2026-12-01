@@ -10,7 +10,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from . import config
+from . import atualizar, config
 from . import contrato as k
 from .api import ClienteEntrada, ErroRede, Sincronizador, VERSAO_SIMULADOR, explicar
 from .banco import Banco
@@ -27,6 +27,8 @@ class App(tk.Tk):
         self.empresa = config.carregar()
         self.banco = Banco(config.pasta_dados() / "banco_cliente.sqlite3")
         self.fila: queue.Queue[str] = queue.Queue()
+        self.acoes: queue.Queue = queue.Queue()  # o que a tarefa em fundo pede para a tela fazer
+        self.atualizando = False
         self.sinc: Sincronizador | None = None
         self.rodando = False
         self.automatico = False
@@ -259,6 +261,12 @@ class App(tk.Tk):
     def _montar_integracao(self) -> None:
         f = self.aba_integ
         ttk.Label(f, text="Integração com o Macuxi ERP (/v1/entrada)", style="Titulo.TLabel").pack(anchor="w")
+        a = ttk.Frame(f)
+        a.pack(anchor="w", pady=(8, 0))
+        self.bt_atualizar = ttk.Button(a, text="Atualizar banco de dados", command=self._atualizar_banco)
+        self.bt_atualizar.pack(side="left")
+        ttk.Label(a, text="Baixa o catálogo e a BAP Central, mostra o que mudou e só grava depois do seu OK (clientes e vendedores com nomes fictícios).",
+                  foreground="#555").pack(side="left", padx=8)
         b = ttk.Frame(f)
         b.pack(anchor="w", pady=8)
         ttk.Button(b, text="Testar conexão", command=self._testar).pack(side="left")
@@ -316,7 +324,7 @@ class App(tk.Tk):
         self._em_fundo(rodar)
 
     def _enviar(self) -> None:
-        if self.rodando:
+        if self.rodando or self.atualizando:
             return
         cli = self._cliente()
         if not cli:
@@ -334,6 +342,104 @@ class App(tk.Tk):
             finally:
                 self.rodando = False
         self._em_fundo(rodar)
+
+    def _atualizar_banco(self) -> None:
+        """Baixa e compara em fundo; mostra o resumo e só grava depois da confirmação."""
+        if self.atualizando or self.rodando:
+            messagebox.showinfo("Atualizar banco de dados", "Espere terminar o que está em andamento (atualização ou envio).")
+            return
+        self.atualizando = True
+        self.bt_atualizar.state(["disabled"])
+        banco = Banco(self.banco.caminho)
+
+        def rodar() -> None:
+            try:
+                self.fila.put("Atualização do banco: baixando as bases…")
+                planos, conv = atualizar.preparar(banco, aviso=self.fila.put)
+                self.acoes.put(lambda: self._confirmar_atualizacao(banco, planos, conv))
+            except atualizar.FonteIndisponivel as e:
+                self.acoes.put(lambda msg=str(e): self._fim_atualizacao(banco, msg, erro=True))
+            except Exception as e:  # noqa: BLE001 - a tela não pode quebrar
+                self.acoes.put(lambda msg=f"Atualização interrompida ({type(e).__name__}). O banco ficou como estava.": self._fim_atualizacao(banco, msg, erro=True))
+        self._em_fundo(rodar)
+
+    def _confirmar_atualizacao(self, banco: Banco, planos: dict, conv) -> None:
+        total = sum(p.mudancas for p in planos.values())
+        texto = atualizar.resumo(planos, conv.avisos)
+        if total == 0:
+            self._fim_atualizacao(banco, "Atualização do banco: nada mudou desde a última vez.")
+            messagebox.showinfo("Atualizar banco de dados", "Nada mudou desde a última atualização.\n\n" + texto)
+            return
+        if not self._perguntar_atualizacao(planos, conv.avisos):
+            self._fim_atualizacao(banco, "Atualização do banco cancelada: nada foi gravado.")
+            return
+
+        def gravar() -> None:
+            try:
+                n = atualizar.aplicar(banco, planos)
+                msg = f"Banco atualizado: {n} registro(s) gravado(s). Clique em Enviar agora para mandar só a diferença ao ERP."
+                self.acoes.put(lambda: self._fim_atualizacao(banco, msg))
+            except Exception as e:  # noqa: BLE001
+                self.acoes.put(lambda msg=f"Não deu para gravar ({type(e).__name__}). O banco ficou como estava.": self._fim_atualizacao(banco, msg, erro=True))
+        self._em_fundo(gravar)
+
+    def _perguntar_atualizacao(self, planos: dict, avisos: list[str]) -> bool:
+        """Janela com o resumo por cadastro (só números) e os botões Gravar e Cancelar."""
+        jan = tk.Toplevel(self)
+        self._janela_resumo = jan
+        jan.title("Atualizar banco de dados")
+        jan.transient(self)
+        corpo = ttk.Frame(jan, padding=12)
+        corpo.pack(fill="both", expand=True)
+        ttk.Label(corpo, text="O que muda no banco do Simulador", style="Titulo.TLabel").pack(anchor="w")
+        ttk.Label(corpo, text="Nada foi gravado ainda. Confira e clique em Gravar.", foreground="#555").pack(anchor="w", pady=(0, 8))
+        cols = ["cadastro", "novos", "alterados", "inativados", "iguais", "ignoradas"]
+        rot = {"cadastro": "Cadastro", "novos": "Novos", "alterados": "Alterados", "inativados": "Inativados", "iguais": "Iguais",
+               "ignoradas": "Ignoradas na fonte"}
+        grade = ttk.Treeview(corpo, columns=cols, show="headings", height=len(planos) + 1, selectmode="none")
+        for c in cols:
+            grade.heading(c, text=rot[c], anchor="w" if c == "cadastro" else "e")
+            grade.column(c, width=190 if c == "cadastro" else (150 if c == "ignoradas" else 95), anchor="w" if c == "cadastro" else "e", stretch=False)
+        soma = [0, 0, 0, 0, 0]
+        for cad, pl in planos.items():
+            nums = [len(pl.novos), len(pl.alterados), len(pl.inativar), pl.iguais, pl.descartadas]
+            soma = [a + b for a, b in zip(soma, nums)]
+            grade.insert("", "end", values=[k.ROTULOS[cad], *[f"{n:,}".replace(",", ".") for n in nums]])
+        grade.insert("", "end", values=["Total", *[f"{n:,}".replace(",", ".") for n in soma]], tags=("total",))
+        grade.tag_configure("total", font=("Segoe UI", 9, "bold"))
+        grade.pack(fill="x")
+        total = sum(pl.mudancas for pl in planos.values())
+        ttk.Label(corpo, text=f"A gravar: {total:,} registro(s).".replace(",", "."), font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(8, 0))
+        if total > atualizar.AVISO_ACIMA_DE:
+            ttk.Label(corpo, text=f"Atenção: passa de {atualizar.AVISO_ACIMA_DE:,} registros; o envio ao ERP vai em vários lotes de até 5.000.".replace(",", "."),
+                      foreground="#B00020").pack(anchor="w")
+        for av in avisos:
+            ttk.Label(corpo, text=av + ".", foreground="#555").pack(anchor="w")
+        ttk.Label(corpo, text="Depois de gravar, clique em Enviar agora: vai ao ERP só o que mudou. O que sumiu da fonte fica inativo (ativo = 0).",
+                  foreground="#555", wraplength=760).pack(anchor="w", pady=(6, 0))
+        resposta = {"ok": False}
+
+        def fechar(ok: bool) -> None:
+            resposta["ok"] = ok
+            jan.destroy()
+        botoes = ttk.Frame(corpo)
+        botoes.pack(anchor="e", pady=(12, 0))
+        ttk.Button(botoes, text="Gravar", command=lambda: fechar(True)).pack(side="left", padx=4)
+        ttk.Button(botoes, text="Cancelar", command=lambda: fechar(False)).pack(side="left")
+        jan.protocol("WM_DELETE_WINDOW", lambda: fechar(False))
+        jan.grab_set()
+        self.wait_window(jan)
+        return resposta["ok"]
+
+    def _fim_atualizacao(self, banco: Banco, msg: str, erro: bool = False) -> None:
+        banco.con.close()
+        self.atualizando = False
+        self.bt_atualizar.state(["!disabled"])
+        self._log(msg)
+        if erro:
+            messagebox.showwarning("Atualizar banco de dados", msg)
+        else:
+            self._listar()
 
     def _alternar_auto(self) -> None:
         self.automatico = not self.automatico
@@ -406,6 +512,8 @@ class App(tk.Tk):
             mudou = True
         if mudou:
             self._listar_hist()
+        while not self.acoes.empty():
+            self.acoes.get()()
         self.after(300, self._ler_fila)
 
 

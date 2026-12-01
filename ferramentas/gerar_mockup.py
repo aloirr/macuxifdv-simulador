@@ -40,30 +40,10 @@ BAIRROS = ["Centro", "Distrito Industrial", "Cidade Nova", "Aleixo", "Flores", "
 RUAS = ["Rua Ficticia", "Avenida Ficticia", "Travessa Ficticia", "Alameda Ficticia", "Estrada Ficticia"]
 LIMITES = [300000, 500000, 800000, 1000000, 1500000, 2000000]
 
-# Condições de pagamento da autopeças (código | forma | parcelas em dias | descrição)
-PRAZOS = """001|DINHEIRO|0|P/ A Vista;002|PIX|0|Deposito;003|BOLETO|2|P/ 02 Dias;004|BOLETO|4|P/ 04 Dias;005|BOLETO|7|P/ 07 Dias;006|BOLETO|7/15|P/ 07/15 Dias;
-007|BOLETO|5/10/15|P/ 5/10/15;008|BOLETO|14|P/ 14 Dias;009|BOLETO|7/14/21|P/ 7/14/21;010|BOLETO|15|P/ 15 Dias;011|BOLETO|7/14/21/28|P/ 7/14/21/28 Dias;
-012|BOLETO|21|P/ 21 Dias;013|BOLETO|7/14/21/28/35/42/49|P/ 7/14/21/28/35/42/49;014|BOLETO|10/20/30/40|P/ 10/20/30/40 Dias;015|BOLETO|10/20/30/40/50|P/ 10/20/30/40/50 Dias;
-016|BOLETO|30|P/ 30 Dias;017|BOLETO|20/40|P/ 20/40 Dias;018|BOLETO|30/45|P/ 30/45 Dias;019|BOLETO|20/30/40/50/60/70|P/ 20/30/40/50/60/70;020|BOLETO|45|P/ 45 Dias;
-021|BOLETO|15/30/45/60/75|P/ 15/30/45/60/75;022|BOLETO|30/60|P/ 30/60 Dias;023|BOLETO|30/45/60|P/ 30/45/60 Dias;024|BOLETO|60|P/ 60 Dias;025|BOLETO|30/45/60/75|P/ 30/45/60/75;
-026|BOLETO|30/45/60/75/90|P/ 30/45/60/75/90;027|BOLETO|30/60/90|P/ 30/60/90 Dias;028|BOLETO|30/60/90/120|P/ 30/60/90/120;029|BOLETO|30/60/90/120/150|P/ 30/60/90/120/150;
-032|BOLETO|120|P/ 120 Dias;033|DEBITO|0|Link P/ Cartao Debito;034|CREDITO|30|Link P/ Cartao Credito 1x;035|CREDITO|30/60|Link P/ Cartao Credito 2x;
-036|CREDITO|30/60/90|Link P/ Cartao Credito 3x;037|CREDITO|30/60/90/120|Link P/ Cartao Credito 4x;038|CREDITO|30/60/90/120/150|Link P/ Cartao Credito 5x;
-039|CREDITO|30/60/90/120/150/180|Link P/ Cartao Credito 6x;040|CREDITO|30/60/90/120/150/180/210|Link P/ Cartao Credito 7x;041|CREDITO|30/60/90/120/150/180/210/240|Link P/ Cartao Credito 8x;
-042|CREDITO|30/60/90/120/150/180/210/240/270|Link P/ Cartao Credito 9x;043|CREDITO|30/60/90/120/150/180/210/240/270/300|Link P/ Cartao Credito 10x;
-044|CREDITO|30/60/90/120/150/180/210/240/270/300/330|Link P/ Cartao Credito 11x;045|BOLETO|90|P/ 90;047|BOLETO|0/30/60/90|Faturamento C/ Entrada 30/60/90;
-048|BOLETO|0/30/60/90/120|Faturamento C/ Entrada 30/60/90/120;049|CREDITO|30/60/90/120/150/180/210/240/270/300/330/360|Link P/ Cartao De Credito 12x;
-051|BOLETO|0/14/21/28|Faturamento C/ Entrada 14/21/28;052|BOLETO|15/30/45|P/ 15/30/45 Dias;053|BOLETO|180|P/ 180;054|BOLETO|20/30/40|P/ 20/30/40;
-055|BOLETO|15/30/45/60/75/90|P/ 15/30/45/60/75/90 Dias;057|BOLETO|20/40/60/80/100|P/ 20,40,60,80,100 Dias;059|CREDITO|0/30|Entrada P/ Cartao Credito 1x;061|BOLETO|60/90|P/ 60/90;
-064|BOLETO|15/30|P/ 15/30 Dias;065|BOLETO|15/30/45|P/ 15/30/45 Dias;101|BOLETO|20/40/60|P/ 20/40/60;102|BOLETO|20/40/60/80|P/ 20/40/60/80;103|BOLETO|10/20/30|P/ 10/20/30 Dias;
-104|BOLETO|20/40/50/70|P / 20/40/50/70;105|BOLETO|15/30/45/60|P/ 15/30/45/60;110|BOLETO|20/30/40/50|P/ 20/30/40/50 Dias;111|BOLETO|40/50/60|P/ 40/50/60 Dias;
-Z21|BOLETO|21|P/ 21 Dias;Z60|BOLETO|60|P/ 60 Dias"""
-FORMAS = [("BOLETO", "BOLETO", "Boleto"), ("CREDITO", "CARTAO_CREDITO", "Cartão de crédito"), ("DEBITO", "CARTAO_DEBITO", "Cartão de débito"),
-          ("DINHEIRO", "DINHEIRO", "Dinheiro"), ("PIX", "PIX", "PIX")]
-NCM_CATEGORIA = {"BATERIAS": "85071090", "LUBRIFICANTES": "27101932", "PNEUS": "40111000", "QUÍMICOS": "38190000"}
-# CEST de cada NCM, pela tabela oficial do ERP (db/tabelas-fiscais/cest_ncm): o ERP recusa NCM de ST sem CEST (RN-CAD-04).
-# 38190000 (fluido de freio) não está em segmento de ST e vai sem CEST.
-CEST_POR_NCM = {"87089990": "0107500", "85071090": "0105300", "27101932": "0600700", "40111000": "1600100"}
+from simulador.catalogo import (  # noqa: E402,F401  (o catálogo mora no pacote; o .exe também usa)
+    CEST_POR_NCM, COLUNAS_CATALOGO, FORMAS, LIMITE_APLICACAO, NCM_CATEGORIA, NIVEIS_CATALOGO, PRAZOS, PREFIXO_REFERENCIAS,
+    _slug, caminho_do_produto, id_no, ler_catalogo, montar_nos, montar_produtos_e_nos, parse_oferece_junto, parse_referencias,
+)
 
 
 def ler(nome: str) -> list[dict]:
@@ -86,118 +66,7 @@ def gravar(nome: str, linhas: list[dict], seco: bool) -> None:
         w.writerows({c: ln.get(c, "") for c in k.colunas(nome)} for ln in linhas)
 
 
-# ------------------------------------------------------------------------------------------------------------ catálogo
-LIMITE_APLICACAO = 2000  # o ERP corta a aplicação aqui, com aviso; a massa já vai no limite
-NIVEIS_CATALOGO = ["CATEGORIA", "SISTEMA", "FAMILIA", "LINHA"]  # colunas da base, da raiz à folha
-
-
-def _slug(texto: str) -> str:
-    """Normaliza um trecho do caminho: sem acento, maiúsculo, só A-Z, 0-9 e hífen (a barra é o separador do caminho)."""
-    t = unicodedata.normalize("NFKD", str(texto or "")).encode("ascii", "ignore").decode().upper()
-    return re.sub(r"[^A-Z0-9]+", "-", t).strip("-")
-
-
-def id_no(caminho: list[str]) -> str:
-    """external_id determinístico do nó: THA-CAT-<CAT>/<SIS>/<FAM>/<LIN>, normalizado e com até 200 caracteres."""
-    return ("THA-CAT-" + "/".join(_slug(c) for c in caminho))[:200]
-
-
-def caminho_do_produto(d: dict) -> list[str]:
-    """Caminho do produto na árvore: pára no primeiro nível vazio (um nível vazio no meio não cria nó)."""
-    caminho: list[str] = []
-    for col in NIVEIS_CATALOGO:
-        v = " ".join(str(d.get(col) or "").split())
-        if not _slug(v):
-            break
-        caminho.append(v)
-    return caminho
-
-
-def montar_nos(caminhos: list[list[str]]) -> list[dict]:
-    """Árvore a partir dos caminhos dos produtos: um nó por prefixo, o pai sempre antes do filho, irmãos em ordem alfabética (ordem 0, 1, 2...)."""
-    nos: dict[str, dict] = {}
-    for caminho in caminhos:
-        for n in range(1, len(caminho) + 1):
-            ext = id_no(caminho[:n])
-            if ext not in nos:
-                nos[ext] = {"external_id": ext, "ativo": "1", "codigo": _slug(caminho[n - 1])[:60], "nome": caminho[n - 1][:120],
-                            "pai_external_id": id_no(caminho[:n - 1]) if n > 1 else "", "nivel": str(n), "ordem": ""}
-    irmaos: dict[str, list[dict]] = {}
-    for no in nos.values():
-        irmaos.setdefault(no["pai_external_id"], []).append(no)
-    for lista in irmaos.values():
-        for i, no in enumerate(sorted(lista, key=lambda x: (x["nome"], x["external_id"]))):
-            no["ordem"] = str(i)
-    return sorted(nos.values(), key=lambda no: no["external_id"])  # o pai é prefixo do filho, então vem antes
-
-
-PREFIXO_REFERENCIAS = "REFERENCIAS CRUZADAS -"
-
-
-def parse_referencias(texto) -> list[tuple[str, str]]:
-    """REFERENCIAS_CRUZADAS ('REFERENCIAS CRUZADAS - AMPRI: 24125, TRW: 16900255S; INDISA: CX450255') → até 3 pares (marca, código).
-
-    Tira o prefixo, separa por ',' e ';' em 'MARCA: CÓDIGO'; no 'CÓD. ORIGINAL' com vários códigos separados por ' / ' fica o 1º.
-    Pula par sem marca ou sem código e código acima de 30 caracteres.
-    """
-    t = " ".join(str(texto or "").split())
-    if t.upper().startswith(PREFIXO_REFERENCIAS):
-        t = t[len(PREFIXO_REFERENCIAS):]
-    pares: list[tuple[str, str]] = []
-    for item in re.split(r"[,;]", t):
-        marca, sep, codigo = item.partition(":")
-        marca, codigo = marca.strip(), codigo.split(" / ")[0].strip()
-        if sep and marca and codigo and len(codigo) <= 30 and len(marca) <= 60 and (marca, codigo) not in pares:
-            pares.append((marca, codigo))
-    return pares[:k.MAX_REFERENCIAS]
-
-
-def parse_oferece_junto(texto, existentes: set[str], proprio: str) -> list[str]:
-    """OFERECA_JUNTO (códigos BAP separados por ',', '/', ';' ou espaço) → até 3 external_id THA-PRO-<código> de produtos que existem na massa (nunca o próprio)."""
-    ids: list[str] = []
-    for cod in re.split(r"[,/;\s]+", str(texto or "")):
-        ext = f"THA-PRO-{cod}"
-        if cod and ext in existentes and ext != proprio and ext not in ids:
-            ids.append(ext)
-    return ids[:k.MAX_OFERECE_JUNTO]
-
-
 CATALOGO_PADRAO = RAIZ / "ferramentas" / "dados" / "base_bap_catalogo.csv"
-COLUNAS_CATALOGO = {"CODIGO_BAP", "DESCRICAO", "STATUS_CADASTRO", "CATEGORIA", "SISTEMA", "FAMILIA", "LINHA", "APLICACAO", "REFERENCIAS_CRUZADAS", "OFERECA_JUNTO"}
-
-
-def ler_catalogo(catalogo: Path) -> list[dict]:
-    """Lê o extrato CSV (`;`) da base BAP ou, se for .xlsx, a aba PRODUTOS da base unificada. Só as colunas do cadastro (nunca preço ou estoque) são mantidas."""
-    if Path(catalogo).suffix.lower() != ".xlsx":
-        with open(catalogo, encoding="utf-8-sig", newline="") as f:
-            return [{c: v for c, v in d.items() if c in COLUNAS_CATALOGO} for d in csv.DictReader(f, delimiter=";")]
-    import openpyxl  # só para gerar a massa; o programa não depende dele
-    wb = openpyxl.load_workbook(catalogo, read_only=True)
-    linhas = wb["PRODUTOS"].iter_rows(values_only=True)
-    cab = [str(c) for c in next(linhas)]
-    return [{c: v for c, v in zip(cab, ln) if c in COLUNAS_CATALOGO} for ln in linhas]
-
-
-def montar_produtos_e_nos(base: list[dict]) -> tuple[list[dict], list[dict]]:
-    """Produtos (com o nó folha, a categoria, a aplicação, as referências e o oferece junto) e nós do catálogo."""
-    base = [d for d in base if str(d.get("CODIGO_BAP") or "").strip()]
-    caminhos = {cod: caminho_do_produto(d) for d in base for cod in [str(d["CODIGO_BAP"]).strip()]}
-    nos = montar_nos([c for c in caminhos.values() if c])
-    existentes = {f"THA-PRO-{str(d['CODIGO_BAP']).strip()}" for d in base}
-    produtos = []
-    for d in base:
-        cod = str(d["CODIGO_BAP"]).strip()
-        caminho = caminhos[cod]
-        ncm = NCM_CATEGORIA.get(str(d.get("CATEGORIA")), "87089990")
-        p = {"external_id": f"THA-PRO-{cod}", "ativo": "0" if str(d.get("STATUS_CADASTRO")) == "INATIVO" else "1", "sku": cod,
-             "nome": str(d.get("DESCRICAO") or cod)[:120], "unidade": "UN", "marca": "BAP", "ncm": ncm, "cest": CEST_POR_NCM.get(ncm, ""),
-             "catalogo_no_external_id": id_no(caminho) if caminho else "", "categoria": (caminho[0] if caminho else "")[:80],
-             "aplicacao": " ".join(str(d.get("APLICACAO") or "").split())[:LIMITE_APLICACAO],
-             "oferece_junto": "|".join(parse_oferece_junto(d.get("OFERECA_JUNTO"), existentes, f"THA-PRO-{cod}"))}
-        for i, (marca, codigo) in enumerate(parse_referencias(d.get("REFERENCIAS_CRUZADAS")), start=1):
-            p[f"referencia_{i}"], p[f"marca_referencia_{i}"] = codigo, marca
-        produtos.append(p)
-    return produtos, nos
 
 
 def dv(base: str, pesos: list[int]) -> str:

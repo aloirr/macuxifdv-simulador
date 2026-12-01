@@ -12,6 +12,8 @@ Tudo em **português do Brasil**: respostas, commits, docs e textos de tela. Hor
   - `config.py`: a configuração da empresa (`empresa.json`, sem a chave);
   - `contrato.py`: o contrato da `/v1/entrada`, espelhado do Macuxi ERP (`packages/platform-sdk/src/hub-v1.ts` e `entrada.ts`);
   - `api.py`: o cliente HTTP e o sincronizador (envio por delta, um lote por vez, até 5.000 registros), com `VERSAO_SIMULADOR`.
+  - `catalogo.py`: leitura da base unificada do catálogo (aba PRODUTOS) → `catalogo_no` e `produto` (também usado pelo gerador da massa);
+  - `atualizar.py`: o botão "Atualizar banco de dados" (baixa catálogo e BAP Central pelo raw do GitHub, pseudonimiza clientes e vendedores, grava só o que mudou).
 - `mockup-data/`: um CSV por cadastro (`;`, UTF-8), com a massa de uma autopeças simulada.
 - `ferramentas/gerar_mockup.py`: refaz a massa a partir do catálogo do BAP.
 - `tests/`: `test_simulador.py` e `test_tela.py` (pytest).
