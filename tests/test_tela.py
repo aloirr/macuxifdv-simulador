@@ -226,3 +226,75 @@ def test_polimento_r2_produto_unidade_e_textos_enxutos(app):
     assert "RN-INF-19" in str(app.lbl_contexto.cget("text"))
     app._selecionar_grupo("locais")
 
+
+def test_aba_endpoints_101_e_titulos_na_aba_dados(app):
+    from simulador import endpoints as ep
+    from simulador.api import Resposta, ResultadoSimulacaoEndpoint
+
+    # 101 endpoints carregados na nova aba Endpoints
+    assert len(app.grade_ep.get_children()) == 101
+    assert "101" in str(app.lbl_ep_cont.cget("text"))
+
+    # Filtro por recurso: titulos = 6, notas-fiscais = 5
+    app.var_ep_recurso.set(app._rotulo_combo_ep_recurso("titulos"))
+    app._listar_endpoints()
+    assert len(app.grade_ep.get_children()) == 6
+
+    app.var_ep_recurso.set(app._rotulo_combo_ep_recurso("notas-fiscais"))
+    app._listar_endpoints()
+    assert len(app.grade_ep.get_children()) == 5
+
+    # Filtro por método GET em todos os recursos = 36
+    app.var_ep_recurso.set(app._rotulo_combo_ep_recurso("todos"))
+    app.var_ep_metodo.set("GET")
+    app._listar_endpoints()
+    assert len(app.grade_ep.get_children()) == 36
+
+    # Busca livre por baixas
+    app.var_ep_metodo.set("Todos")
+    app.var_ep_busca.set("baixas")
+    app._listar_endpoints()
+    assert list(app.grade_ep.get_children()) == ["POST /v1/titulos/{id}/baixas"]
+    assert "valor_cents" in app.txt_ep_corpo.get("1.0", "end")
+
+    # Simula chegada de resposta XML NF-e habilitando botão Salvar XML / DANFE
+    app.var_ep_busca.set("")
+    app._listar_endpoints()
+    spec_xml = ep.buscar_endpoint("GET", "/v1/notas-fiscais/{id}/xml")
+    app.grade_ep.selection_set(spec_xml.id)
+    app._ao_selecionar_endpoint()
+    res_xml = ResultadoSimulacaoEndpoint(
+        spec=spec_xml,
+        caminho_resolvido="/v1/notas-fiscais/nf-ui-1/xml",
+        url_final="https://erp.macuxifdv.com.br/v1/notas-fiscais/nf-ui-1/xml",
+        resposta=Resposta(200, None, {"Content-Type": "application/xml"}, texto="<nfeProc/>", conteudo_bytes=b"<nfeProc/>", content_type="application/xml", latencia_ms=33),
+        ok=True,
+        latencia_ms=33,
+        request_id="req_xml_ui",
+    )
+    app._registrar_resultado_ep_ui(res_xml)
+    assert "<nfeProc/>" in app.txt_ep_resp.get("1.0", "end")
+    assert not app.bt_ep_salvar_arq.instate(("disabled",))
+    app._limpar_resultados_endpoints()
+    assert app.bt_ep_salvar_arq.instate(("disabled",))
+
+    # Grupo Títulos na aba Dados + atalho para Endpoints
+    app.banco.gravar_recebidos("titulos_erp", [
+        {
+            "id": "tit-ui-1", "external_id": "TIT-UI-1", "nota_id": "nf-ui-1",
+            "parcela": 1, "total_parcelas": 1, "vencimento": "2026-12-30",
+            "valor_cents": 12500, "saldo_cents": 12500, "status": "aberto",
+            "ambiente": "homologacao", "conta_como_real": 0, "updated_at": "2026-12-04T10:00:00.000Z",
+        }
+    ])
+    app._selecionar_grupo("titulos_erp")
+    assert len(app.grade.get_children()) >= 1
+    assert "Títulos (1)" in str(app.rb_titulos.cget("text"))
+    assert not app.bt_inativar.instate(("disabled",))
+    app.grade.selection_set("tit-ui-1")
+    app._abrir_na_aba_endpoints()
+    assert app._endpoint_atual is not None and app._endpoint_atual.id == "POST /v1/titulos/{id}/baixas"
+    assert app.var_ep_param1.get() == "tit-ui-1"
+    app._selecionar_grupo("locais")
+
+

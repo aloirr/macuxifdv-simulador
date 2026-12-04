@@ -2,12 +2,14 @@
 
 Abas:
 - Empresa: dados da empresa simulada, seletor API REST (/v1) vs. Legado (/v1/entrada) e chave no keyring (8 chars).
-- Dados: cadastros locais (11) + recebidos do ERP (Pedidos, Pré-cadastros, Notas fiscais somente leitura) e ações unitárias REST.
-- Integração: quadro de permissões da chave, caixa amigável de HTTP 403, envio em lote e recebimento mão dupla.
-- Histórico: lotes REST/legado, operações unitárias (POST/PATCH/PUT/DELETE), recebimentos (GET), erros por linha e trava 30%.
+- Dados: cadastros locais (11) + recebidos do ERP (Pedidos, Pré-cadastros, Notas fiscais somente leitura, Títulos) e ações unitárias REST.
+- Integração: quadro de permissões da chave (14 recursos), caixa amigável de HTTP 403, envio em lote e recebimento mão dupla.
+- Endpoints (101): catálogo completo e executor de todos os 101 endpoints do OpenAPI v1 do Macuxi ERP (JSON, XML, PDF DANFE e bateria completa).
+- Histórico: lotes REST/legado, operações unitárias (POST/PATCH/PUT/DELETE), recebimentos (GET), simulações de endpoints, erros por linha e trava 30%.
 """
 from __future__ import annotations
 
+import json
 import queue
 import threading
 import tkinter as tk
@@ -17,12 +19,15 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from . import config
 from . import contrato as k
+from . import endpoints as ep
 from .api import (
     ClienteApi,
     ErroAmigavel,
     ErroModoApi,
     ErroRede,
     OperadorUnitario,
+    ResultadoSimulacaoEndpoint,
+    SimuladorEndpoints,
     Sincronizador,
     SincronizadorRecebimento,
     VERSAO_SIMULADOR,
@@ -45,13 +50,19 @@ ROTULO_OPERACAO = {
     "unitario_put": "Unitário PUT",
     "unitario_delete": "Unitário DELETE",
     "recebimento_get": "Recebimento GET",
+    "simulacao_get": "Simulação GET",
+    "simulacao_post": "Simulação POST",
+    "simulacao_patch": "Simulação PATCH",
+    "simulacao_put": "Simulação PUT",
+    "simulacao_delete": "Simulação DELETE",
 }
 
 FILTRO_OPERACAO = {
-    "Todas (Lote, Unitário e Recebimento)": "todas",
+    "Todas (Lote, Unitário, Recebimento e Simulação)": "todas",
     "Lote": "lote",
     "Unitário": "unitario",
     "Recebimento": "recebimento",
+    "Simulação endpoint": "simulacao",
 }
 
 
@@ -66,23 +77,30 @@ class App(tk.Tk):
         self.fila: queue.Queue[object] = queue.Queue()
         self.sinc: Sincronizador | None = None
         self.sinc_receb: SincronizadorRecebimento | None = None
+        self.sim_ep: SimuladorEndpoints | None = None
         self.rodando = False
         self.automatico = False
         self._historico_atual: list[dict] = []
+        self._endpoints_filtrados: list[ep.EspecificacaoEndpoint] = []
+        self._resultados_endpoints: dict[str, ResultadoSimulacaoEndpoint] = {}
+        self._endpoint_atual: ep.EspecificacaoEndpoint | None = None
         self._estilo()
-        abas = ttk.Notebook(self)
-        abas.pack(fill="both", expand=True, padx=8, pady=8)
-        self.aba_empresa = ttk.Frame(abas, padding=12)
-        self.aba_dados = ttk.Frame(abas, padding=8)
-        self.aba_integ = ttk.Frame(abas, padding=12)
-        self.aba_hist = ttk.Frame(abas, padding=8)
-        abas.add(self.aba_empresa, text="Empresa")
-        abas.add(self.aba_dados, text="Dados")
-        abas.add(self.aba_integ, text="Integração")
-        abas.add(self.aba_hist, text="Histórico")
+        self.abas = ttk.Notebook(self)
+        self.abas.pack(fill="both", expand=True, padx=8, pady=8)
+        self.aba_empresa = ttk.Frame(self.abas, padding=12)
+        self.aba_dados = ttk.Frame(self.abas, padding=8)
+        self.aba_integ = ttk.Frame(self.abas, padding=12)
+        self.aba_endpoints = ttk.Frame(self.abas, padding=8)
+        self.aba_hist = ttk.Frame(self.abas, padding=8)
+        self.abas.add(self.aba_empresa, text="Empresa")
+        self.abas.add(self.aba_dados, text="Dados")
+        self.abas.add(self.aba_integ, text="Integração")
+        self.abas.add(self.aba_endpoints, text=f"Endpoints ({len(ep.CATALOGO_ENDPOINTS_REST)})")
+        self.abas.add(self.aba_hist, text="Histórico")
         self._montar_empresa()
         self._montar_dados()
         self._montar_integracao()
+        self._montar_endpoints()
         self._montar_historico()
         self._atualizar_cabecalhos_modo()
         self.after(300, self._ler_fila)
@@ -141,8 +159,8 @@ class App(tk.Tk):
         info_db.grid(row=len(campos_emp) + 1, column=0, columnspan=2, sticky="ew", pady=(16, 0))
         ttk.Label(
             info_db,
-            text=f"{self.banco.caminho}\n11 cadastros locais (mockup-data) + 3 tabelas de retorno do ERP "
-                 "(pedidos_erp, pre_cadastros_erp, notas_fiscais_erp).",
+            text=f"{self.banco.caminho}\n11 cadastros locais (mockup-data) + 4 tabelas de retorno do ERP "
+                 "(pedidos_erp, pre_cadastros_erp, notas_fiscais_erp, titulos_erp).",
             foreground=CINZA_TXT,
             justify="left",
             wraplength=500,
@@ -290,7 +308,7 @@ class App(tk.Tk):
         )
         self.rb_locais.pack(side="left", padx=(0, 8))
         ttk.Separator(barra_grupo, orient="vertical").pack(side="left", fill="y", padx=6, pady=2)
-        ttk.Label(barra_grupo, text="Recebidos do ERP (mão dupla):", foreground=AZUL).pack(side="left", padx=(0, 6))
+        ttk.Label(barra_grupo, text="Recebidos do ERP:", foreground=AZUL).pack(side="left", padx=(0, 6))
         self.rb_pedidos = ttk.Radiobutton(
             barra_grupo, text="Pedidos (0)", value="pedidos_erp", variable=self.var_grupo,
             command=self._ao_trocar_grupo,
@@ -306,7 +324,12 @@ class App(tk.Tk):
             command=self._ao_trocar_grupo,
         )
         self.rb_notas.pack(side="left", padx=4)
-        ttk.Label(barra_grupo, text="Duplo clique na linha abre edição/detalhe", foreground=CINZA_TXT).pack(side="right")
+        self.rb_titulos = ttk.Radiobutton(
+            barra_grupo, text="Títulos (0)", value="titulos_erp", variable=self.var_grupo,
+            command=self._ao_trocar_grupo,
+        )
+        self.rb_titulos.pack(side="left", padx=4)
+        ttk.Label(barra_grupo, text="Duplo clique abre edição/detalhe", foreground=CINZA_TXT).pack(side="right")
 
         topo = ttk.Frame(f)
         topo.pack(fill="x", pady=(0, 6))
@@ -365,6 +388,8 @@ class App(tk.Tk):
         self.bt_importar.pack(side="left", padx=4)
         self.bt_exportar = ttk.Button(rodape, text="Exportar CSV", command=self._exportar)
         self.bt_exportar.pack(side="left", padx=4)
+        self.bt_abrir_ep = ttk.Button(rodape, text="Simular endpoints", command=self._abrir_na_aba_endpoints)
+        self.bt_abrir_ep.pack(side="left", padx=4)
 
         self.bt_excluir = ttk.Button(rodape, text="Excluir local", command=self._excluir)
         self.bt_excluir.pack(side="right", padx=(4, 0))
@@ -389,9 +414,11 @@ class App(tk.Tk):
         n_ped = self.banco.contar_recebidos("pedidos_erp")
         n_pre = self.banco.contar_recebidos("pre_cadastros_erp")
         n_nf = self.banco.contar_recebidos("notas_fiscais_erp")
+        n_tit = self.banco.contar_recebidos("titulos_erp")
         self.rb_pedidos.config(text=f"Pedidos ({n_ped})")
         self.rb_precad.config(text=f"Pré-cadastros ({n_pre})")
         self.rb_notas.config(text=f"Notas fiscais ({n_nf})")
+        self.rb_titulos.config(text=f"Títulos ({n_tit})")
 
     def _atualizar_estado_botoes_dados(self) -> None:
         if not hasattr(self, "bt_novo"):
@@ -400,31 +427,42 @@ class App(tk.Tk):
         eh_local = grupo == "locais"
         eh_notas = grupo == "notas_fiscais_erp"
         eh_pedidos = grupo == "pedidos_erp"
+        eh_titulos = grupo == "titulos_erp"
         self.cb_cad.state(["!disabled"] if eh_local else ["disabled"])
 
         if eh_local:
             for bt in (self.bt_novo, self.bt_editar, self.bt_enviar_unitario, self.bt_conferir,
-                       self.bt_importar, self.bt_exportar, self.bt_inativar, self.bt_excluir):
+                       self.bt_importar, self.bt_exportar, self.bt_inativar, self.bt_excluir, self.bt_abrir_ep):
                 bt.state(["!disabled"])
             self.bt_editar.config(text="Editar (PATCH)")
             self.bt_inativar.config(text="Inativar (DELETE)")
+            self.bt_abrir_ep.config(text="Simular endpoints")
         elif eh_notas:
             # RN-INF-19: Notas fiscais são estritamente somente leitura
             for bt in (self.bt_novo, self.bt_editar, self.bt_enviar_unitario, self.bt_conferir,
                        self.bt_importar, self.bt_exportar, self.bt_inativar, self.bt_excluir):
                 bt.state(["disabled"])
+            self.bt_abrir_ep.state(["!disabled"])
+            self.bt_abrir_ep.config(text="Consultar XML / DANFE / Eventos")
         else:
             for bt in (self.bt_novo, self.bt_enviar_unitario, self.bt_conferir,
                        self.bt_importar, self.bt_exportar, self.bt_excluir):
                 bt.state(["disabled"])
             self.bt_editar.state(["!disabled"])
             self.bt_editar.config(text="Ver detalhe")
+            self.bt_abrir_ep.state(["!disabled"])
             if eh_pedidos:
                 self.bt_inativar.state(["!disabled"])
                 self.bt_inativar.config(text="Cancelar pedido")
+                self.bt_abrir_ep.config(text="Endpoints de Pedidos")
+            elif eh_titulos:
+                self.bt_inativar.state(["!disabled"])
+                self.bt_inativar.config(text="Cancelar título (DELETE)")
+                self.bt_abrir_ep.config(text="Endpoints de Títulos / Baixas")
             else:
                 self.bt_inativar.state(["disabled"])
                 self.bt_inativar.config(text="Inativar (DELETE)")
+                self.bt_abrir_ep.config(text="Endpoints de Pré-cadastros")
 
     def _cad(self) -> str:
         val = self.var_cad.get()
@@ -672,6 +710,27 @@ class App(tk.Tk):
                     self.fila.put(("log_erro", str(e)))
             self._em_fundo(rodar_cancel)
             return
+        if grupo == "titulos_erp":
+            ref_tit = ln.get("external_id") or ln["id"]
+            if not messagebox.askyesno("Cancelar título", f"Cancelar logicamente o título {ref_tit} no ERP (DELETE /v1/titulos/{{id}})?"):
+                return
+            cli = self._cliente(exigir_rest=True)
+            if not cli:
+                return
+
+            def rodar_cancel_tit() -> None:
+                try:
+                    spec = ep.buscar_endpoint("DELETE", "/v1/titulos/{id}")
+                    sim = SimuladorEndpoints(Banco(self.banco.caminho), cli, ao_erro_403=self._enfileirar_403)
+                    res = sim.executar(spec, params={"id": str(ln["id"])})
+                    if res.ok:
+                        self.fila.put(f"Título {ref_tit} cancelado no ERP (HTTP {res.resposta.status}).")
+                    elif res.erro:
+                        self.fila.put(("log_erro", f"Cancelar título: {res.erro.mensagem}"))
+                except (ErroRede, ErroModoApi, ValueError) as e:
+                    self.fila.put(("log_erro", str(e)))
+            self._em_fundo(rodar_cancel_tit)
+            return
         if grupo != "locais":
             return
         cad = self._cad()
@@ -694,6 +753,38 @@ class App(tk.Tk):
                         except (ErroRede, ErroModoApi, ValueError) as e:
                             self.fila.put(("log_erro", str(e)))
                     self._em_fundo(rodar_del)
+
+    def _abrir_na_aba_endpoints(self) -> None:
+        grupo = self.var_grupo.get()
+        if grupo == "locais":
+            rec = k.RECURSO_REST[self._cad()]
+        else:
+            rec = k.TABELA_PARA_RECURSO_RETORNO.get(grupo, "pedidos")
+        self.var_ep_recurso.set(self._rotulo_combo_ep_recurso(rec))
+        self.var_ep_metodo.set("Todos")
+        self.var_ep_busca.set("")
+        self._listar_endpoints()
+        sel = self.grade.selection()
+        if sel and self._endpoints_filtrados:
+            if grupo == "notas_fiscais_erp":
+                alvo = ep.buscar_endpoint("GET", "/v1/notas-fiscais/{id}/xml")
+            elif grupo == "titulos_erp":
+                alvo = ep.buscar_endpoint("POST", "/v1/titulos/{id}/baixas")
+            elif grupo == "pedidos_erp":
+                alvo = ep.buscar_endpoint("GET", "/v1/pedidos/{id}/retorno")
+            elif grupo == "pre_cadastros_erp":
+                alvo = ep.buscar_endpoint("PATCH", "/v1/pre-cadastros/{id}")
+            else:
+                alvo = next((e for e in self._endpoints_filtrados if "{id}" in e.caminho), self._endpoints_filtrados[0])
+            if alvo.id in self.grade_ep.get_children():
+                self.grade_ep.selection_set(alvo.id)
+                self.grade_ep.see(alvo.id)
+                self._ao_selecionar_endpoint()
+                if "id" in alvo.parametros_caminho:
+                    val_id = k.url_external_id(sel[0]) if grupo == "locais" else sel[0]
+                    self.var_ep_param1.set(val_id)
+                    self._atualizar_url_endpoint()
+        self.abas.select(self.aba_endpoints)
 
     def _excluir(self) -> None:
         if self.var_grupo.get() != "locais":
@@ -762,7 +853,7 @@ class App(tk.Tk):
 
         q_perm = ttk.LabelFrame(superior, text="Quadro de permissões da chave", padding=8)
         q_perm.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
-        self.lbl_resumo_perm = ttk.Label(q_perm, text="Clique em 'Testar conexão e permissões' para consultar os 13 recursos.", foreground=CINZA_TXT)
+        self.lbl_resumo_perm = ttk.Label(q_perm, text="Clique em 'Testar conexão e permissões' para consultar os 14 recursos.", foreground=CINZA_TXT)
         self.lbl_resumo_perm.pack(anchor="w", pady=(0, 4))
 
         wrap_perm = ttk.Frame(q_perm)
@@ -824,7 +915,7 @@ class App(tk.Tk):
         rodape.pack(fill="x")
         self.bt_enviar = ttk.Button(rodape, text="Sincronizar cadastros (Enviar)", command=self._enviar)
         self.bt_enviar.pack(side="left")
-        self.bt_receber = ttk.Button(rodape, text="Buscar pedidos e notas (Receber)", command=self._receber)
+        self.bt_receber = ttk.Button(rodape, text="Buscar pedidos, notas e títulos (Receber)", command=self._receber)
         self.bt_receber.pack(side="left", padx=6)
         self.bt_testar = ttk.Button(rodape, text="Testar conexão e permissões", command=self._testar)
         self.bt_testar.pack(side="left", padx=6)
@@ -1002,7 +1093,468 @@ class App(tk.Tk):
             self.sinc.cancelado = True
         if self.sinc_receb:
             self.sinc_receb.cancelado = True
+        if self.sim_ep:
+            self.sim_ep.cancelado = True
         self._log("Parada pedida: a operação em andamento termina no ERP; nada novo é enviado.")
+
+    # ------------------------------------------------------------------------------------------------------- Endpoints (101)
+    def _rotulo_combo_ep_recurso(self, rec: str) -> str:
+        if rec == "todos":
+            return f"Todos os recursos ({len(ep.CATALOGO_ENDPOINTS_REST)})"
+        qtd = sum(1 for e in ep.CATALOGO_ENDPOINTS_REST if e.recurso == rec)
+        rot = ep.ROTULOS_GRUPOS_ENDPOINTS.get(rec, rec)
+        return f"{rot} ({qtd})"
+
+    def _recurso_combo_ep(self) -> str:
+        val = self.var_ep_recurso.get() if hasattr(self, "var_ep_recurso") else ""
+        if not val or val.startswith("Todos"):
+            return "todos"
+        for rec in ep.GRUPOS_ENDPOINTS:
+            if val == rec or val == self._rotulo_combo_ep_recurso(rec):
+                return rec
+        return "todos"
+
+    def _montar_endpoints(self) -> None:
+        f = self.aba_endpoints
+        topo = ttk.Frame(f)
+        topo.pack(fill="x", pady=(0, 6))
+        ttk.Label(topo, text="Simulador de Endpoints da API REST Central (/v1)", style="Titulo.TLabel").pack(side="left")
+        self.lbl_ep_placar = ttk.Label(
+            topo,
+            text=f"OpenAPI 3.1.0 · {len({e.caminho for e in ep.CATALOGO_ENDPOINTS_REST})} caminhos · {len(ep.CATALOGO_ENDPOINTS_REST)} operações",
+            style="Badge.TLabel",
+        )
+        self.lbl_ep_placar.pack(side="right")
+
+        # Filtros no topo (sem botões de ação no topo)
+        filtros = ttk.Frame(f)
+        filtros.pack(fill="x", pady=(0, 6))
+        ttk.Label(filtros, text="Recurso:").pack(side="left")
+        opcoes_rec = [self._rotulo_combo_ep_recurso("todos")] + [
+            self._rotulo_combo_ep_recurso(r) for r in ep.GRUPOS_ENDPOINTS
+        ]
+        self.var_ep_recurso = tk.StringVar(value=opcoes_rec[0])
+        cb_rec = ttk.Combobox(filtros, textvariable=self.var_ep_recurso, values=opcoes_rec, state="readonly", width=32)
+        cb_rec.pack(side="left", padx=6)
+        cb_rec.bind("<<ComboboxSelected>>", lambda _e: self._listar_endpoints())
+
+        ttk.Label(filtros, text="Método:").pack(side="left", padx=(8, 0))
+        self.var_ep_metodo = tk.StringVar(value="Todos")
+        cb_met = ttk.Combobox(
+            filtros, textvariable=self.var_ep_metodo, values=["Todos", "GET", "POST", "PATCH", "PUT", "DELETE"],
+            state="readonly", width=10,
+        )
+        cb_met.pack(side="left", padx=6)
+        cb_met.bind("<<ComboboxSelected>>", lambda _e: self._listar_endpoints())
+
+        ttk.Label(filtros, text="Buscar:").pack(side="left", padx=(8, 0))
+        self.var_ep_busca = tk.StringVar()
+        ent_ep = ttk.Entry(filtros, textvariable=self.var_ep_busca, width=34)
+        ent_ep.pack(side="left", padx=6, fill="x", expand=True)
+        ent_ep.bind("<KeyRelease>", lambda _e: self._listar_endpoints())
+        self.lbl_ep_cont = ttk.Label(filtros, text="", foreground=CINZA_TXT)
+        self.lbl_ep_cont.pack(side="right", padx=(8, 0))
+
+        # Corpo dividido horizontalmente (catálogo à esquerda, executor à direita)
+        corpo = ttk.Frame(f)
+        corpo.pack(fill="both", expand=True)
+        corpo.columnconfigure(0, weight=1, uniform="ep_split")
+        corpo.columnconfigure(1, weight=1, uniform="ep_split")
+        corpo.rowconfigure(0, weight=1)
+
+        esq = ttk.LabelFrame(corpo, text="Catálogo oficial de endpoints (Macuxi ERP /v1)", padding=6)
+        esq.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        esq.rowconfigure(0, weight=1)
+        esq.columnconfigure(0, weight=1)
+
+        cols_ep = ("metodo", "caminho", "escopo", "http", "tempo")
+        self.grade_ep = ttk.Treeview(esq, columns=cols_ep, show="headings", selectmode="browse")
+        for col, tit, larg in [
+            ("metodo", "Método", 58),
+            ("caminho", "Endpoint", 230),
+            ("escopo", "Escopo", 130),
+            ("http", "HTTP", 64),
+            ("tempo", "Tempo", 58),
+        ]:
+            self.grade_ep.heading(col, text=tit)
+            self.grade_ep.column(col, width=larg, stretch=(col == "caminho"))
+        self.grade_ep.tag_configure("ok", foreground=VERDE)
+        self.grade_ep.tag_configure("erro", foreground=VERMELHO)
+        self.grade_ep.tag_configure("alerta", foreground=AMBAR)
+        sy_ep = ttk.Scrollbar(esq, orient="vertical", command=self.grade_ep.yview)
+        sx_ep = ttk.Scrollbar(esq, orient="horizontal", command=self.grade_ep.xview)
+        self.grade_ep.configure(yscrollcommand=sy_ep.set, xscrollcommand=sx_ep.set)
+        self.grade_ep.grid(row=0, column=0, sticky="nsew")
+        sy_ep.grid(row=0, column=1, sticky="ns")
+        sx_ep.grid(row=1, column=0, sticky="ew")
+        self.grade_ep.bind("<<TreeviewSelect>>", lambda _e: self._ao_selecionar_endpoint())
+
+        dir_ = ttk.LabelFrame(corpo, text="Executor do endpoint selecionado", padding=8)
+        dir_.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        dir_.columnconfigure(1, weight=1)
+        dir_.rowconfigure(6, weight=1)
+        dir_.rowconfigure(8, weight=1)
+
+        self.lbl_ep_titulo = ttk.Label(dir_, text="Selecione um endpoint na lista.", style="Subtitulo.TLabel")
+        self.lbl_ep_titulo.grid(row=0, column=0, columnspan=2, sticky="w")
+        self.lbl_ep_meta = ttk.Label(dir_, text="", foreground=CINZA_TXT, wraplength=540, justify="left")
+        self.lbl_ep_meta.grid(row=1, column=0, columnspan=2, sticky="w", pady=(2, 6))
+
+        self.lbl_ep_p1 = ttk.Label(dir_, text="Parâmetro {id}:")
+        self.lbl_ep_p1.grid(row=2, column=0, sticky="w", pady=2, padx=(0, 8))
+        self.var_ep_param1 = tk.StringVar()
+        self.ent_ep_param1 = ttk.Entry(dir_, textvariable=self.var_ep_param1)
+        self.ent_ep_param1.grid(row=2, column=1, sticky="ew", pady=2)
+        self.ent_ep_param1.bind("<KeyRelease>", lambda _e: self._atualizar_url_endpoint())
+
+        self.lbl_ep_p2 = ttk.Label(dir_, text="Parâmetro {unidade_id}:")
+        self.lbl_ep_p2.grid(row=3, column=0, sticky="w", pady=2, padx=(0, 8))
+        self.var_ep_param2 = tk.StringVar()
+        self.ent_ep_param2 = ttk.Entry(dir_, textvariable=self.var_ep_param2)
+        self.ent_ep_param2.grid(row=3, column=1, sticky="ew", pady=2)
+        self.ent_ep_param2.bind("<KeyRelease>", lambda _e: self._atualizar_url_endpoint())
+
+        ttk.Label(dir_, text="Query string:").grid(row=4, column=0, sticky="w", pady=2, padx=(0, 8))
+        self.var_ep_query = tk.StringVar()
+        self.ent_ep_query = ttk.Entry(dir_, textvariable=self.var_ep_query)
+        self.ent_ep_query.grid(row=4, column=1, sticky="ew", pady=2)
+        self.ent_ep_query.bind("<KeyRelease>", lambda _e: self._atualizar_url_endpoint())
+
+        ttk.Label(dir_, text="URL final:").grid(row=5, column=0, sticky="w", pady=2, padx=(0, 8))
+        self.lbl_ep_url = ttk.Label(dir_, text="", foreground=AZUL, font=("Consolas", 9), wraplength=440)
+        self.lbl_ep_url.grid(row=5, column=1, sticky="w", pady=2)
+
+        q_req = ttk.Frame(dir_)
+        q_req.grid(row=6, column=0, columnspan=2, sticky="nsew", pady=(6, 4))
+        q_req.rowconfigure(1, weight=1)
+        q_req.columnconfigure(0, weight=1)
+        self.lbl_ep_corpo = ttk.Label(q_req, text="Corpo JSON da requisição:")
+        self.lbl_ep_corpo.grid(row=0, column=0, sticky="w")
+        self.txt_ep_corpo = tk.Text(q_req, height=7, wrap="none", font=("Consolas", 9))
+        s_req = ttk.Scrollbar(q_req, orient="vertical", command=self.txt_ep_corpo.yview)
+        self.txt_ep_corpo.configure(yscrollcommand=s_req.set)
+        self.txt_ep_corpo.grid(row=1, column=0, sticky="nsew")
+        s_req.grid(row=1, column=1, sticky="ns")
+
+        self.lbl_ep_resp_status = ttk.Label(dir_, text="Resposta: ainda não executado.", foreground=CINZA_TXT)
+        self.lbl_ep_resp_status.grid(row=7, column=0, columnspan=2, sticky="w", pady=(4, 2))
+
+        q_resp = ttk.Frame(dir_)
+        q_resp.grid(row=8, column=0, columnspan=2, sticky="nsew")
+        q_resp.rowconfigure(0, weight=1)
+        q_resp.columnconfigure(0, weight=1)
+        self.txt_ep_resp = tk.Text(q_resp, height=8, wrap="word", state="disabled", font=("Consolas", 9))
+        s_resp = ttk.Scrollbar(q_resp, orient="vertical", command=self.txt_ep_resp.yview)
+        self.txt_ep_resp.configure(yscrollcommand=s_resp.set)
+        self.txt_ep_resp.grid(row=0, column=0, sticky="nsew")
+        s_resp.grid(row=0, column=1, sticky="ns")
+
+        # Barra única no rodapé (ações à esquerda, limpar à direita)
+        qtd_leitura = sum(1 for e in ep.CATALOGO_ENDPOINTS_REST if e.eh_leitura)
+        rodape = ttk.Frame(f)
+        rodape.pack(fill="x", pady=(6, 0))
+        self.bt_ep_exec = ttk.Button(rodape, text="Executar endpoint", command=self._executar_endpoint_selecionado)
+        self.bt_ep_exec.pack(side="left")
+        ttk.Button(rodape, text="Preencher exemplo", command=self._preencher_exemplo_endpoint).pack(side="left", padx=6)
+        self.bt_ep_todos_get = ttk.Button(
+            rodape, text=f"Simular todos · Leitura ({qtd_leitura})", command=lambda: self._simular_todos_endpoints(True)
+        )
+        self.bt_ep_todos_get.pack(side="left", padx=6)
+        self.bt_ep_todos_full = ttk.Button(
+            rodape, text=f"Simular todos · Ciclo completo ({len(ep.CATALOGO_ENDPOINTS_REST)})",
+            command=lambda: self._simular_todos_endpoints(False),
+        )
+        self.bt_ep_todos_full.pack(side="left", padx=6)
+        self.bt_ep_salvar_arq = ttk.Button(rodape, text="Salvar XML / DANFE…", command=self._salvar_resposta_binaria_endpoint)
+        self.bt_ep_salvar_arq.pack(side="left", padx=6)
+        self.bt_ep_salvar_arq.state(["disabled"])
+        ttk.Button(rodape, text="Limpar resultados", command=self._limpar_resultados_endpoints).pack(side="right")
+
+        self._listar_endpoints()
+
+    def _listar_endpoints(self) -> None:
+        rec = self._recurso_combo_ep()
+        met = self.var_ep_metodo.get() if hasattr(self, "var_ep_metodo") else "Todos"
+        busca = self.var_ep_busca.get().strip().lower() if hasattr(self, "var_ep_busca") else ""
+        sel_anterior = self.grade_ep.selection()[0] if self.grade_ep.selection() else None
+
+        self._endpoints_filtrados = []
+        self.grade_ep.delete(*self.grade_ep.get_children())
+        for spec in ep.CATALOGO_ENDPOINTS_REST:
+            if rec != "todos" and spec.recurso != rec:
+                continue
+            if met != "Todos" and spec.metodo != met:
+                continue
+            if busca and busca not in spec.caminho_completo.lower() and busca not in spec.escopo.lower() and busca not in spec.resumo.lower():
+                continue
+            self._endpoints_filtrados.append(spec)
+            res = self._resultados_endpoints.get(spec.id)
+            http_txt, tempo_txt, tag = self._formatar_status_ep(res)
+            esc_txt = spec.escopo or ("público" if spec.publico else "autenticado")
+            self.grade_ep.insert(
+                "", "end", iid=spec.id,
+                values=(spec.metodo, spec.caminho_completo, esc_txt, http_txt, tempo_txt),
+                tags=(tag,) if tag else (),
+            )
+        self.lbl_ep_cont.config(text=f"Mostrando {len(self._endpoints_filtrados)} de {len(ep.CATALOGO_ENDPOINTS_REST)}")
+        if sel_anterior and sel_anterior in self.grade_ep.get_children():
+            self.grade_ep.selection_set(sel_anterior)
+        elif self._endpoints_filtrados:
+            primeiro_id = self._endpoints_filtrados[0].id
+            self.grade_ep.selection_set(primeiro_id)
+            self._ao_selecionar_endpoint()
+
+    def _formatar_status_ep(self, res: ResultadoSimulacaoEndpoint | None) -> tuple[str, str, str]:
+        if res is None:
+            return "—", "—", ""
+        st = res.resposta.status
+        tempo = f"{res.latencia_ms} ms"
+        if res.ok:
+            if res.spec.tipo_resposta == "xml":
+                return f"{st} XML", tempo, "ok"
+            if res.spec.tipo_resposta == "pdf":
+                return f"{st} PDF", tempo, "ok"
+            return f"{st} OK" if st == 200 else str(st), tempo, "ok"
+        if st in (404, 409, 412, 422):
+            return str(st), tempo, "alerta"
+        return str(st), tempo, "erro"
+
+    def _ao_selecionar_endpoint(self) -> None:
+        sel = self.grade_ep.selection()
+        if not sel:
+            return
+        spec = ep.ENDPOINTS_POR_ID.get(sel[0])
+        if not spec:
+            return
+        self._endpoint_atual = spec
+        esc = spec.escopo or ("público" if spec.publico else "autenticado")
+        badge_ro = " · Somente leitura (RN-INF-19)" if spec.somente_leitura else ""
+        badge_idem = " · Idempotency-Key automática" if spec.idempotencia == "obrigatoria" else ""
+        self.lbl_ep_titulo.config(text=f"{spec.metodo}  {spec.caminho_completo}")
+        self.lbl_ep_meta.config(text=f"{spec.resumo}\nEscopo: {esc} · Módulo: {spec.modulo or 'público'}{badge_ro}{badge_idem}")
+
+        self._preencher_exemplo_endpoint()
+        res = self._resultados_endpoints.get(spec.id)
+        self._exibir_resultado_endpoint(res)
+
+    def _preencher_exemplo_endpoint(self) -> None:
+        spec = self._endpoint_atual
+        if not spec:
+            return
+        params, query, corpo = ep.gerar_exemplo_endpoint(
+            spec, banco=self.banco, conector_id=self.empresa.conector_id, versao_simulador=VERSAO_SIMULADOR,
+        )
+        p_nomes = spec.parametros_caminho
+        if len(p_nomes) >= 1:
+            self.lbl_ep_p1.config(text=f"Parâmetro {{{p_nomes[0]}}}:")
+            self.ent_ep_param1.state(["!disabled"])
+            self.var_ep_param1.set(params.get(p_nomes[0], ""))
+        else:
+            self.lbl_ep_p1.config(text="Parâmetro 1:")
+            self.var_ep_param1.set("")
+            self.ent_ep_param1.state(["disabled"])
+
+        if len(p_nomes) >= 2:
+            self.lbl_ep_p2.config(text=f"Parâmetro {{{p_nomes[1]}}}:")
+            self.ent_ep_param2.state(["!disabled"])
+            self.var_ep_param2.set(params.get(p_nomes[1], ""))
+        else:
+            self.lbl_ep_p2.config(text="Parâmetro 2:")
+            self.var_ep_param2.set("")
+            self.ent_ep_param2.state(["disabled"])
+
+        self.var_ep_query.set(query)
+        self.txt_ep_corpo.config(state="normal")
+        self.txt_ep_corpo.delete("1.0", "end")
+        if spec.tem_corpo and corpo is not None:
+            self.lbl_ep_corpo.config(text="Corpo JSON da requisição (editável):")
+            self.txt_ep_corpo.insert("1.0", json.dumps(corpo, ensure_ascii=False, indent=2))
+        else:
+            self.lbl_ep_corpo.config(text="Corpo JSON da requisição (não utilizado neste método):")
+            self.txt_ep_corpo.config(state="disabled")
+        self._atualizar_url_endpoint()
+
+    def _coletar_params_endpoint(self, spec: ep.EspecificacaoEndpoint) -> dict[str, str]:
+        p_nomes = spec.parametros_caminho
+        params: dict[str, str] = {}
+        if len(p_nomes) >= 1:
+            params[p_nomes[0]] = self.var_ep_param1.get().strip()
+        if len(p_nomes) >= 2:
+            params[p_nomes[1]] = self.var_ep_param2.get().strip()
+        return params
+
+    def _atualizar_url_endpoint(self) -> None:
+        spec = self._endpoint_atual
+        if not spec:
+            self.lbl_ep_url.config(text="")
+            return
+        try:
+            cam = ep.montar_caminho_endpoint(spec, self._coletar_params_endpoint(spec), self.var_ep_query.get().strip())
+            self.lbl_ep_url.config(text=f"{self.empresa.erp_url.rstrip('/')}{k.PREFIXO_REST}{cam}")
+        except ValueError as e:
+            self.lbl_ep_url.config(text=f"Parâmetro pendente: {e}")
+
+    def _exibir_resultado_endpoint(self, res: ResultadoSimulacaoEndpoint | None) -> None:
+        self.txt_ep_resp.config(state="normal")
+        self.txt_ep_resp.delete("1.0", "end")
+        if res is None:
+            self.lbl_ep_resp_status.config(text="Resposta: ainda não executado.", foreground=CINZA_TXT)
+            self.bt_ep_salvar_arq.state(["disabled"])
+            self.txt_ep_resp.config(state="disabled")
+            return
+
+        ct = res.resposta.content_type or ("application/json" if res.resposta.json is not None else "texto")
+        req_txt = f" · {res.request_id}" if res.request_id else ""
+        if res.ok:
+            self.lbl_ep_resp_status.config(
+                text=f"✔ HTTP {res.resposta.status} · {res.latencia_ms} ms · {ct}{req_txt}",
+                foreground=VERDE,
+            )
+        else:
+            self.lbl_ep_resp_status.config(
+                text=f"✖ HTTP {res.resposta.status} · {res.latencia_ms} ms · {res.erro.codigo if res.erro else 'ERRO'}{req_txt}",
+                foreground=VERMELHO,
+            )
+
+        if res.spec.tipo_resposta == "pdf" and res.ok:
+            self.txt_ep_resp.insert(
+                "1.0",
+                f"DANFE PDF recebido com sucesso ({len(res.resposta.conteudo_bytes)} bytes).\n"
+                "Use o botão 'Salvar XML / DANFE…' no rodapé para gravar o arquivo .pdf no computador.",
+            )
+            self.bt_ep_salvar_arq.state(["!disabled"])
+        elif res.spec.tipo_resposta == "xml" and res.ok:
+            self.txt_ep_resp.insert("1.0", res.resposta.texto or res.resposta.conteudo_bytes.decode("utf-8", errors="replace"))
+            self.bt_ep_salvar_arq.state(["!disabled"])
+        else:
+            self.bt_ep_salvar_arq.state(["disabled"])
+            if res.erro and res.resposta.status == 403:
+                bloco = [res.erro.mensagem]
+                if res.erro.passos:
+                    bloco.append("\nComo resolver:\n" + "\n".join(res.erro.passos))
+                self.txt_ep_resp.insert("1.0", "\n".join(bloco))
+            elif res.resposta.json is not None:
+                self.txt_ep_resp.insert("1.0", json.dumps(res.resposta.json, ensure_ascii=False, indent=2))
+            elif res.resposta.texto:
+                self.txt_ep_resp.insert("1.0", res.resposta.texto)
+            elif res.erro:
+                self.txt_ep_resp.insert("1.0", res.erro.mensagem)
+            else:
+                self.txt_ep_resp.insert("1.0", f"(sem corpo · HTTP {res.resposta.status})")
+        self.txt_ep_resp.config(state="disabled")
+
+    def _executar_endpoint_selecionado(self) -> None:
+        spec = self._endpoint_atual
+        if not spec:
+            return
+        if spec.publico:
+            chave = config.ler_chave(self.empresa.conector_id) or ""
+            cli = ClienteApi(self.empresa.erp_url, self.empresa.conector_id, chave, modo_api=config.MODO_REST_V1)
+        else:
+            cli = self._cliente(exigir_rest=True)
+            if not cli:
+                return
+        params = self._coletar_params_endpoint(spec)
+        query = self.var_ep_query.get().strip()
+        corpo: dict | None = None
+        if spec.tem_corpo:
+            bruto = self.txt_ep_corpo.get("1.0", "end").strip()
+            if bruto:
+                try:
+                    corpo = json.loads(bruto)
+                except ValueError as e:
+                    messagebox.showwarning("JSON inválido", f"Corrija o corpo JSON antes de executar:\n{e}")
+                    return
+
+        def rodar() -> None:
+            try:
+                sim = SimuladorEndpoints(Banco(self.banco.caminho), cli, ao_erro_403=self._enfileirar_403)
+                res = sim.executar(spec, params=params, query=query, corpo=corpo)
+                self.fila.put(("endpoint_res", res))
+                if res.ok:
+                    self.fila.put(f"Endpoint {res.spec.metodo} {res.caminho_resolvido} → HTTP {res.resposta.status} ({res.latencia_ms} ms).")
+                elif res.erro:
+                    self.fila.put(("log_erro", f"Endpoint {res.spec.id}: {res.erro.mensagem}"))
+            except (ErroRede, ErroModoApi, ValueError) as e:
+                self.fila.put(("log_erro", str(e)))
+        self._em_fundo(rodar)
+
+    def _simular_todos_endpoints(self, somente_leitura: bool) -> None:
+        if self.rodando:
+            return
+        cli = self._cliente(exigir_rest=True)
+        if not cli:
+            return
+        if not somente_leitura:
+            ok = messagebox.askyesno(
+                "Simular todos (ciclo completo · 101)",
+                "Esta bateria executará todos os 101 endpoints do OpenAPI v1 do Macuxi ERP, "
+                "criando registros fictícios temporários (prefixo SIM*) e inativando-os ao final.\n\nContinuar?",
+            )
+            if not ok:
+                return
+        self.rodando = True
+        self.sim_ep = SimuladorEndpoints(Banco(self.banco.caminho), cli, ao_erro_403=self._enfileirar_403)
+
+        def ao_prog(res: ResultadoSimulacaoEndpoint, idx: int, total: int) -> None:
+            self.fila.put(("endpoint_prog", (res, idx, total)))
+
+        def rodar() -> None:
+            try:
+                qtd_get = sum(1 for e in ep.CATALOGO_ENDPOINTS_REST if e.eh_leitura)
+                modo_txt = f"Leitura ({qtd_get} GETs)" if somente_leitura else f"Ciclo completo ({len(ep.CATALOGO_ENDPOINTS_REST)} endpoints)"
+                self.fila.put(f"Simulação em lote iniciada: {modo_txt}.")
+                resumo = self.sim_ep.simular_todos(somente_leitura=somente_leitura, ao_progresso=ao_prog)
+                self.fila.put(("endpoint_bateria", resumo))
+                self.fila.put(
+                    f"Bateria {modo_txt} concluída em {resumo['duracao_ms']} ms: "
+                    f"{resumo['sucesso_2xx']} OK · {resumo['bloqueado_403']} bloqueado(s) 403 · "
+                    f"{resumo['pre_condicao']} pré-condição · {resumo['erros']} erro(s)."
+                )
+            except (ErroRede, ErroModoApi, ValueError) as e:
+                self.fila.put(("log_erro", str(e)))
+            finally:
+                self.rodando = False
+        self._em_fundo(rodar)
+
+    def _salvar_resposta_binaria_endpoint(self) -> None:
+        if not self._endpoint_atual:
+            return
+        res = self._resultados_endpoints.get(self._endpoint_atual.id)
+        if not res or not res.ok:
+            return
+        ext = ".pdf" if res.spec.tipo_resposta == "pdf" else ".xml"
+        arq = filedialog.asksaveasfilename(
+            title="Salvar resposta da NF-e",
+            defaultextension=ext,
+            filetypes=[("PDF DANFE", "*.pdf")] if ext == ".pdf" else [("XML NF-e", "*.xml")],
+        )
+        if not arq:
+            return
+        dados = res.resposta.conteudo_bytes or res.resposta.texto.encode("utf-8")
+        Path(arq).write_bytes(dados)
+        self._log(f"Arquivo salvo em {arq} ({len(dados)} bytes).")
+
+    def _limpar_resultados_endpoints(self) -> None:
+        self._resultados_endpoints.clear()
+        self.lbl_ep_placar.config(
+            text=f"OpenAPI 3.1.0 · {len({e.caminho for e in ep.CATALOGO_ENDPOINTS_REST})} caminhos · {len(ep.CATALOGO_ENDPOINTS_REST)} operações"
+        )
+        self._listar_endpoints()
+        self._exibir_resultado_endpoint(None)
+
+    def _registrar_resultado_ep_ui(self, res: ResultadoSimulacaoEndpoint) -> None:
+        self._resultados_endpoints[res.spec.id] = res
+        if res.spec.id in self.grade_ep.get_children():
+            http_txt, tempo_txt, tag = self._formatar_status_ep(res)
+            esc_txt = res.spec.escopo or ("público" if res.spec.publico else "autenticado")
+            self.grade_ep.item(
+                res.spec.id,
+                values=(res.spec.metodo, res.spec.caminho_completo, esc_txt, http_txt, tempo_txt),
+                tags=(tag,) if tag else (),
+            )
+        if self._endpoint_atual and self._endpoint_atual.id == res.spec.id:
+            self._exibir_resultado_endpoint(res)
 
     # ------------------------------------------------------------------------------------------------------- Histórico
     def _montar_historico(self) -> None:
@@ -1011,13 +1563,13 @@ class App(tk.Tk):
         filtros = ttk.Frame(f)
         filtros.pack(fill="x", pady=(0, 6))
         ttk.Label(filtros, text="Operação:").pack(side="left")
-        self.var_filtro_op = tk.StringVar(value="Todas (Lote, Unitário e Recebimento)")
+        self.var_filtro_op = tk.StringVar(value=next(iter(FILTRO_OPERACAO.keys())))
         cb_op = ttk.Combobox(
             filtros,
             textvariable=self.var_filtro_op,
             values=list(FILTRO_OPERACAO.keys()),
             state="readonly",
-            width=34,
+            width=40,
         )
         cb_op.pack(side="left", padx=6)
         cb_op.bind("<<ComboboxSelected>>", lambda _e: self._listar_hist())
@@ -1094,7 +1646,7 @@ class App(tk.Tk):
         self._listar_hist()
 
     def _limpar_filtros_hist(self) -> None:
-        self.var_filtro_op.set("Todas (Lote, Unitário e Recebimento)")
+        self.var_filtro_op.set(next(iter(FILTRO_OPERACAO.keys())))
         self.var_busca_hist.set("")
         self._listar_hist()
 
@@ -1115,7 +1667,7 @@ class App(tk.Tk):
                 tag = "erro"
             elif status in ("concluido_com_erros", "aguardando_confirmacao"):
                 tag = "alerta"
-            elif status in ("concluido", "criado", "atualizado", "recebido", "inativado (lógico)", "inativacao_confirmada"):
+            elif status in ("ok", "concluido", "criado", "atualizado", "recebido", "inativado (lógico)", "inativacao_confirmada"):
                 tag = "ok"
             valores = [
                 k.data_hora_local(h.get("em") or ""),
@@ -1234,6 +1786,21 @@ class App(tk.Tk):
                 elif tipo == "recebidos":
                     mudou_hist = True
                     mudou_receb = True
+                elif tipo == "endpoint_res" and isinstance(dado, ResultadoSimulacaoEndpoint):
+                    self._registrar_resultado_ep_ui(dado)
+                    mudou_hist = True
+                elif tipo == "endpoint_prog" and isinstance(dado, tuple) and len(dado) == 3:
+                    res_p, idx_p, tot_p = dado
+                    if isinstance(res_p, ResultadoSimulacaoEndpoint):
+                        self._registrar_resultado_ep_ui(res_p)
+                        self.lbl_ep_placar.config(text=f"Executando simulação: {idx_p}/{tot_p} endpoints…")
+                elif tipo == "endpoint_bateria" and isinstance(dado, dict):
+                    self.lbl_ep_placar.config(
+                        text=f"Bateria ({dado['total']}/{dado['esperado']}): "
+                             f"{dado['sucesso_2xx']} OK · {dado['bloqueado_403']} 403 · "
+                             f"{dado['pre_condicao']} pré-cond · {dado['erros']} erro(s)"
+                    )
+                    mudou_hist = True
                 else:
                     self._log(str(dado))
                     mudou_hist = True

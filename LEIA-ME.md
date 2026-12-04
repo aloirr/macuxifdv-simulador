@@ -16,19 +16,20 @@ Na primeira abertura, o programa carrega sozinho os CSV da pasta `mockup-data`.
 ## Usar
 - **Empresa**: dados da empresa simulada (padrão: Thathyany Autopeças, AM2808) e da integração:
   endereço do ERP, código do conector (`bancocliente`), **Modo da API** (`API REST (/v1)` padrão ou `Legado (/v1/entrada)`) e a **chave da API**. Digite a chave e clique em **Salvar configurações**. Ela vai para o Gerenciador de Credenciais do Windows (`keyring`), nunca para um arquivo, e a tela mostra só os 8 primeiros caracteres.
-- **Dados**: escolha entre **Cadastros locais (11)** e **Recebidos do ERP (mão dupla: Pedidos, Pré-cadastros e Notas fiscais — somente leitura)**, busque e use a barra única no rodapé: **Novo (POST)**, **Editar (PATCH)** (ou dois cliques), **Enviar só este registro (PUT)**, **Conferir**, **Importar pasta CSV**, **Exportar CSV**, **Inativar (DELETE)** e **Excluir local**.
+- **Dados**: escolha entre **Cadastros locais (11)** e **Recebidos do ERP (mão dupla: Pedidos, Pré-cadastros, Notas fiscais — somente leitura — e Títulos)**, busque e use a barra única no rodapé: **Novo (POST)**, **Editar (PATCH)** (ou dois cliques), **Enviar só este registro (PUT)**, **Conferir**, **Importar pasta CSV**, **Exportar CSV**, **Simular endpoints**, **Inativar (DELETE)** e **Excluir local**.
   - **Conferir** aplica as mesmas regras de formato do ERP e mostra o que seria recusado.
   - **Importar pasta CSV** relê a `mockup-data`; só o que mudou entra no próximo envio.
   - **Exportar CSV** grava o banco atual em CSV.
   - **Notas fiscais (ERP)** é estritamente somente leitura (RN-INF-19).
 - **Integração**:
   - **Sincronizar cadastros (Enviar)** manda só o que mudou desde o último envio, em ordem e em lotes de até 5.000 (`POST /v1/<recurso>/lotes`);
-  - **Buscar pedidos e notas (Receber)** sincroniza Pedidos, Pré-cadastros e Notas fiscais do ERP por cursor delta (`GET /v1/...`);
-  - **Testar conexão e permissões** manda o sinal ao ERP e preenche o **Quadro de permissões da chave** (exibindo erro amigável de HTTP 403 quando faltar escopo, sem ecoar chave nem corpo);
+  - **Buscar pedidos, notas e títulos (Receber)** sincroniza Pedidos, Pré-cadastros, Notas fiscais e Títulos do ERP por cursor delta (`GET /v1/...`);
+  - **Testar conexão e permissões** manda o sinal ao ERP e preenche o **Quadro de permissões da chave** (14 recursos, exibindo erro amigável de HTTP 403 quando faltar escopo, sem ecoar chave nem corpo);
   - **Ver pendências** mostra quantos registros de cada cadastro ainda não foram ao ERP;
   - **Ligar envio automático** repete a cada N minutos (aba Empresa);
   - **Parar** interrompe depois da operação em andamento.
-- **Histórico**: mostra lotes REST/legado, operações unitárias (`POST`/`PATCH`/`PUT`/`DELETE`) e recebimentos (`GET`), com filtros, erros por linha e confirmação explícita da trava de 30% (`aguardando_confirmacao`).
+- **Endpoints (101)**: lista e executa todos os **101 endpoints oficiais** (51 caminhos) do OpenAPI v1 do Macuxi ERP, com filtros por recurso/método/busca, parâmetros e corpo JSON pré-preenchidos com dados fictícios válidos, suporte a resposta JSON, XML (NF-e) e PDF (DANFE), e baterias **Simular todos · Leitura (36)** e **Ciclo completo (101)**.
+- **Histórico**: mostra lotes REST/legado, operações unitárias (`POST`/`PATCH`/`PUT`/`DELETE`), recebimentos (`GET`) e simulações de endpoints, com filtros, erros por linha e confirmação explícita da trava de 30% (`aguardando_confirmacao`).
 
 **Excluir × Inativar**: **Excluir local** tira só do banco simulado. Para o registro ficar inativo no ERP, use **Inativar (DELETE)** (exclusão lógica).
 
