@@ -1,17 +1,20 @@
-"""Contrato da API de entrada do Macuxi ERP (/v1/entrada), espelhado do `packages/platform-sdk/src/hub-v1.ts` e `entrada.ts`.
+"""Contrato da API REST central (/v1) e do modo legado (/v1/entrada) do Macuxi ERP (ADR 0027).
 
-Cada cadastro é uma tabela (e um CSV em `mockup-data/<cadastro>.csv`). As regras aqui são as de formato que o ERP
-confere antes de aceitar a linha; as regras de negócio (referência, duplicidade, RN-CAD) o ERP confere depois e devolve
-por linha no resultado do lote.
+Cada cadastro local é uma tabela (e um CSV em `mockup-data/<cadastro>.csv`). As regras aqui são apenas as de formato
+que o ERP confere antes de aceitar a linha; as regras de negócio (referência, duplicidade, RN-CAD, RN-PED, RN-FAT) o
+ERP confere depois e devolve na resposta HTTP ou por linha no resultado do lote.
 """
 from __future__ import annotations
 
 import re
+import urllib.parse
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 
 VERSAO_CONTRATO = "v1"
-PREFIXO = "/v1/entrada"
+PREFIXO_REST = "/v1"
+PREFIXO_LEGADO = "/v1/entrada"
+PREFIXO = PREFIXO_REST
 LIMITE_REGISTROS_LOTE = 5000
 
 # Ordem de envio: cada cadastro só referencia os anteriores.
@@ -29,6 +32,88 @@ DEPENDE = {
     "preco": ["filial", "produto"], "estoque": ["filial", "produto"], "cliente": ["filial", "vendedor"],
     "cliente_endereco": ["cliente"],
 }
+
+# Mapeamento 1:1 das 11 tabelas locais para os 10 recursos de cadastros da API REST central (ADR 0027 §3.2).
+RECURSO_REST: dict[str, str] = {
+    "filial": "filiais",
+    "vendedor": "vendedores",
+    "catalogo_no": "catalogo",
+    "forma_pagamento": "formas-pagamento",
+    "prazo_pagamento": "prazos-pagamento",
+    "produto": "produtos",
+    "produto_unidade": "produtos",
+    "preco": "precos",
+    "estoque": "estoque",
+    "cliente": "clientes",
+    "cliente_endereco": "enderecos",
+}
+
+# Os 10 recursos REST de cadastros na ordem de dependência.
+RECURSOS_CADASTROS_REST: tuple[str, ...] = (
+    "filiais", "vendedores", "formas-pagamento", "prazos-pagamento", "catalogo",
+    "produtos", "precos", "estoque", "clientes", "enderecos",
+)
+
+# Os 3 recursos de retorno do ERP (mão dupla, ADR 0027 §3.2 e §3.3.1).
+RECURSOS_RETORNO_ERP: dict[str, dict[str, object]] = {
+    "pedidos": {
+        "tabela": "pedidos_erp",
+        "rotulo": "Pedidos (ERP)",
+        "rotulo_curto": "Pedidos",
+        "somente_leitura": False,
+        "escopos": ("pedidos:ler", "pedidos:escrever"),
+    },
+    "pre-cadastros": {
+        "tabela": "pre_cadastros_erp",
+        "rotulo": "Pré-cadastros (ERP)",
+        "rotulo_curto": "Pré-cadastros",
+        "somente_leitura": False,
+        "escopos": ("pre-cadastros:ler", "pre-cadastros:escrever"),
+    },
+    "notas-fiscais": {
+        "tabela": "notas_fiscais_erp",
+        "rotulo": "Notas fiscais (ERP)",
+        "rotulo_curto": "Notas fiscais",
+        "somente_leitura": True,  # RN-INF-19: imutabilidade fiscal absoluta
+        "escopos": ("notas-fiscais:ler",),
+    },
+}
+
+TABELA_PARA_RECURSO_RETORNO: dict[str, str] = {
+    str(info["tabela"]): recurso for recurso, info in RECURSOS_RETORNO_ERP.items()
+}
+
+ROTULOS_RECURSOS_REST: dict[str, str] = {
+    "filiais": "Filiais",
+    "vendedores": "Vendedores",
+    "catalogo": "Catálogo (árvore)",
+    "formas-pagamento": "Formas de pagamento",
+    "prazos-pagamento": "Prazos de pagamento",
+    "produtos": "Produtos",
+    "precos": "Preços",
+    "estoque": "Estoque",
+    "clientes": "Clientes",
+    "enderecos": "Endereços de clientes",
+    "pedidos": "Pedidos (ERP)",
+    "pre-cadastros": "Pré-cadastros (ERP)",
+    "notas-fiscais": "Notas fiscais (ERP)",
+}
+
+COLUNAS_RETORNO: dict[str, list[str]] = {
+    "pedidos_erp": [
+        "id", "external_id", "numero_erp", "cliente_external_id", "filial_external_id",
+        "status", "total_cents", "ambiente", "atualizado_em", "deletado_em",
+    ],
+    "pre_cadastros_erp": [
+        "id", "external_id", "razao_social", "documento_mascarado", "vendedor_external_id",
+        "status", "motivo_codigo", "atualizado_em", "deletado_em",
+    ],
+    "notas_fiscais_erp": [
+        "id", "pedido_id", "numero", "serie", "chave", "status", "ambiente",
+        "conta_como_real", "valor_total_cents", "emitida_em", "atualizado_em",
+    ],
+}
+
 # Catálogo de produtos: teto de referências cruzadas e de "oferece junto" (o ERP corta acima de 3, com aviso).
 MAX_REFERENCIAS = 3
 MAX_OFERECE_JUNTO = 3
@@ -86,11 +171,47 @@ CAMPOS: dict[str, list[Campo]] = {
                          _t("bairro"), _t("cep"), _t("tipo", True, None, None, ("principal", "entrega", "cobranca")), Campo("principal", "booleano", True)],
 }
 COMUNS = ["external_id", "ativo", "alterado_em"]
+COLUNAS_DATA_HORA = {"alterado_em", "atualizado_em", "emitida_em", "deletado_em"}
 
 
 def colunas(cadastro: str) -> list[str]:
     """Colunas do CSV/tabela, na ordem: external_id, ativo, alterado_em e os campos do cadastro."""
     return COMUNS + [c.nome for c in CAMPOS[cadastro]]
+
+
+def recurso_rest(cadastro: str) -> str:
+    """Devolve o recurso REST oficial da ADR 0027 para uma tabela local ou recurso já normalizado."""
+    if cadastro in RECURSO_REST:
+        return RECURSO_REST[cadastro]
+    if cadastro in ROTULOS_RECURSOS_REST:
+        return cadastro
+    raise KeyError(f"Cadastro/recurso desconhecido: {cadastro}")
+
+
+def recurso_cursor(cadastro: str) -> str:
+    """Nome da entidade/recurso usado em GET /v1/cursores/:entidade sem colisão entre produto e produto_unidade."""
+    if cadastro == "produto_unidade":
+        return "produto_unidade"
+    return recurso_rest(cadastro)
+
+
+def url_external_id(external_id: str) -> str:
+    """Formata external_id com prefixo explícito `ext:` e URL-encoding seguro (RN-INF-24)."""
+    ext = (external_id or "").strip()
+    if not (1 <= len(ext) <= 200):
+        raise ValueError("external_id deve ter entre 1 e 200 caracteres")
+    return "ext:" + urllib.parse.quote(ext, safe="")
+
+
+def caminho_unitario(cadastro: str, external_id: str | None = None, produto_external_id: str | None = None) -> str:
+    """Monta o caminho relativo sob `/v1` para operação unitária REST."""
+    if cadastro == "produto_unidade":
+        if not produto_external_id:
+            raise ValueError("produto_external_id é obrigatório para unidade de produto")
+        base = f"/produtos/{url_external_id(produto_external_id)}/unidades"
+        return f"{base}/{url_external_id(external_id)}" if external_id else base
+    rec = recurso_rest(cadastro)
+    return f"/{rec}/{url_external_id(external_id)}" if external_id else f"/{rec}"
 
 
 # ---------------------------------------------------------------------------------------------------------------- DV
@@ -122,7 +243,8 @@ FALSO = {"0", "false", "nao", "não", "n", "falso", "f", "no", ""}
 
 
 def agora_utc() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + f"{datetime.now(timezone.utc).microsecond // 1000:03d}Z"
+    agora = datetime.now(timezone.utc)
+    return agora.strftime("%Y-%m-%dT%H:%M:%S.") + f"{agora.microsecond // 1000:03d}Z"
 
 
 def data_hora_local(carimbo: str) -> str:
@@ -134,10 +256,10 @@ def data_hora_local(carimbo: str) -> str:
 
 
 def valor_exibido(coluna: str, valor: object) -> str:
-    """Valor de uma célula da aba Dados: o carimbo `alterado_em` aparece na hora do computador (30/11/2026 09:54:01); o resto, igual."""
+    """Valor de uma célula da aba Dados: carimbos UTC aparecem na hora do computador; o resto, igual."""
     if valor is None or valor == "":
         return ""
-    return data_hora_local(str(valor)) if coluna == "alterado_em" else str(valor)
+    return data_hora_local(str(valor)) if coluna in COLUNAS_DATA_HORA else str(valor)
 
 
 def _numero(s: str) -> float:
@@ -230,8 +352,89 @@ def para_registro(cadastro: str, linha: dict[str, str]) -> tuple[dict, list[str]
     return reg, erros
 
 
-def envelope(cadastro: str, registros: list[dict], cursor: dict | None) -> dict:
-    return {
-        "versao_contrato": VERSAO_CONTRATO, "entidade": cadastro, "modo": "delta", "enviado_em": agora_utc(),
-        "cursor": cursor, "registros": registros, "linhas_invalidas": [], "linhas_invalidas_omitidas": 0,
+def para_payload_unitario(
+    cadastro: str,
+    linha: dict[str, str],
+    campos_alterados: set[str] | list[str] | tuple[str, ...] | None = None,
+    unidades: list[dict[str, str]] | None = None,
+) -> tuple[dict, list[str]]:
+    """Monta o payload JSON limpo para POST/PUT (completo) ou PATCH (somente `campos_alterados`).
+
+    Reaproveita `para_registro()` sem inventar campos nem regras de negócio, remove `alterado_em` e
+    anexa `unidades[]` em `produto` quando fornecidas.
+    """
+    reg, erros = para_registro(cadastro, linha)
+    reg.pop("alterado_em", None)
+
+    if cadastro == "produto" and unidades:
+        lista_unidades = []
+        for idx, u in enumerate(unidades):
+            u_linha = dict(u)
+            if not u_linha.get("produto_external_id") and linha.get("external_id"):
+                u_linha["produto_external_id"] = linha["external_id"]
+            u_reg, u_erros = para_registro("produto_unidade", u_linha)
+            u_reg.pop("alterado_em", None)
+            u_reg.pop("produto_external_id", None)
+            if u_erros:
+                erros.extend(f"unidades[{idx}].{e}" for e in u_erros)
+            else:
+                lista_unidades.append(u_reg)
+        if lista_unidades:
+            reg["unidades"] = lista_unidades
+
+    if campos_alterados is not None:
+        alterados = {c for c in campos_alterados if c != "alterado_em"}
+        # Em PATCH, campos obrigatórios não incluídos em campos_alterados podem não ter sido informados na linha parcial.
+        erros = [
+            e for e in erros
+            if not (e.endswith(": obrigatório") or e.startswith("external_id: obrigatório"))
+            or e.split(":", 1)[0] in alterados
+        ]
+        parcial: dict = {}
+        endereco_alterado = {c[9:] for c in alterados if c.startswith("endereco_")}
+        ref_alterada = any(c.startswith(("referencia_", "marca_referencia_")) for c in alterados)
+        for chave, valor in reg.items():
+            if chave == "endereco" and endereco_alterado:
+                parcial["endereco"] = {k_e: v_e for k_e, v_e in valor.items() if k_e in endereco_alterado}
+            elif chave == "referencias" and ref_alterada:
+                parcial["referencias"] = valor
+            elif chave == "unidades" and ("unidades" in alterados or unidades):
+                parcial["unidades"] = valor
+            elif chave in alterados:
+                parcial[chave] = valor
+        return parcial, erros
+
+    return reg, erros
+
+
+def envelope(
+    cadastro: str,
+    registros: list[dict],
+    cursor: dict | None,
+    modo: str = "delta",
+    sessao: dict | None = None,
+) -> dict:
+    """Monta o envelope oficial de lote REST/legado, com suporte a carga completa (`sessao`, RN-INF-22)."""
+    if modo not in ("delta", "completo"):
+        raise ValueError("modo deve ser 'delta' ou 'completo'")
+    corpo: dict = {
+        "versao_contrato": VERSAO_CONTRATO,
+        "entidade": cadastro,
+        "modo": modo,
+        "enviado_em": agora_utc(),
+        "cursor": cursor,
+        "registros": registros,
+        "linhas_invalidas": [],
+        "linhas_invalidas_omitidas": 0,
     }
+    if modo == "delta" and sessao is not None:
+        raise ValueError("sessao não é permitida no modo delta")
+    if modo == "completo":
+        if not isinstance(sessao, dict) or not {"id", "parte", "ultimo"} <= set(sessao):
+            raise ValueError("sessao deve conter id, parte e ultimo no modo completo")
+        corpo["sessao"] = {
+            "id": str(sessao["id"]),
+            "parte": int(sessao["parte"]),
+            "ultimo": bool(sessao["ultimo"]),
+        }
+    return corpo
