@@ -3,9 +3,13 @@
 Programa para Windows que faz o papel do **banco de dados do cliente** numa demonstração do Macuxi ERP. Ele guarda os cadastros num banco de verdade (SQLite, um arquivo só), mostra e edita tudo numa tela e envia ao ERP pela API de entrada (`/v1/entrada`), do mesmo jeito que o sistema de um cliente real faria. Roda no notebook, sem nuvem.
 
 ## Instalar
-1. No GitHub, abra **Releases** (ou **Actions → gerar-exe → a execução mais recente → Artifacts**) e baixe `MacuxiSimulador-windows.zip`.
-2. Descompacte numa pasta, por exemplo `C:\MacuxiSimulador`. Ficam lá o `MacuxiSimulador.exe`, a pasta `mockup-data` e este LEIA-ME.
-3. Dê dois cliques no `MacuxiSimulador.exe`. Não precisa instalar Python nem banco. Na primeira vez o Windows pode avisar "editor desconhecido": clique em **Mais informações → Executar assim mesmo**.
+**Pacote em Python (sem .exe), para o PC que bloqueia executável:**
+1. Baixe `MacuxiSimulador-python.zip` em **Releases** (link direto: https://github.com/aloirr/macuxifdv-simulador/releases/latest/download/MacuxiSimulador-python.zip).
+2. Descompacte numa pasta, por exemplo `C:\MacuxiSimulador`. Ficam lá o `Iniciar Simulador.bat`, o `iniciar.py`, as pastas `simulador`, `bibliotecas` e `mockup-data` e este LEIA-ME.
+3. Dê dois cliques no `Iniciar Simulador.bat`. Precisa do **Python 3.12** instalado (python.org, com a opção "tcl/tk" marcada, que já vem marcada). As bibliotecas já estão na pasta `bibliotecas`: não precisa de `pip` nem de internet para instalar nada.
+   - Sem o .bat: abra um prompt na pasta e rode `python iniciar.py`.
+
+**Alternativa com .exe** (só no PC que permite executável): baixe `MacuxiSimulador-windows.zip`, descompacte e dê dois cliques no `MacuxiSimulador.exe`. Na primeira vez o Windows pode avisar "editor desconhecido": clique em **Mais informações → Executar assim mesmo**.
 
 Na primeira abertura, o programa carrega sozinho os CSV da pasta `mockup-data`.
 

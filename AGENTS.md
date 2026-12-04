@@ -5,7 +5,8 @@ Programa para Windows que faz o papel do **banco de dados do cliente** numa demo
 Tudo em **português do Brasil**: respostas, commits, docs e textos de tela. Horário para pessoas: **Manaus (UTC−4)**; confira com `TZ=America/Manaus date`.
 
 ## Estrutura
-- `iniciar.py`: ponto de entrada (é o que vira o `.exe`).
+- `iniciar.py`: ponto de entrada (roda pelo Python no pacote sem `.exe` e é o que vira o `.exe`).
+- `Iniciar Simulador.bat`: abre o `iniciar.py` pelo Python instalado (`pyw`/`pythonw`), no pacote sem `.exe`.
 - `simulador/`
   - `app.py`: a tela (abas Empresa, Dados, Integração e Histórico);
   - `banco.py`: o SQLite (`%APPDATA%\MacuxiFDV-Simulador\banco_cliente.sqlite3`);
@@ -15,7 +16,7 @@ Tudo em **português do Brasil**: respostas, commits, docs e textos de tela. Hor
 - `mockup-data/`: um CSV por cadastro (`;`, UTF-8), com a massa de uma autopeças simulada.
 - `ferramentas/gerar_mockup.py`: refaz a massa a partir do catálogo do BAP.
 - `tests/`: `test_simulador.py` e `test_tela.py` (pytest).
-- `.github/workflows/gerar-exe.yml`: testes, `.exe` (PyInstaller) e Release.
+- `.github/workflows/gerar-exe.yml`: testes, os dois pacotes e a Release: `MacuxiSimulador-python.zip` (principal, sem `.exe`, com as bibliotecas na pasta `bibliotecas`, para o PC que bloqueia executável) e `MacuxiSimulador-windows.zip` (`.exe` do PyInstaller, alternativa).
 
 ## Comandos
 ```bash
