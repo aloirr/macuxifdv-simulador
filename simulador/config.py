@@ -12,6 +12,9 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 SERVICO_COFRE = "MacuxiFDV-Simulador"
+MODO_REST_V1 = "rest_v1"
+MODO_ENTRADA_LEGADO = "entrada_legado"
+MODOS_API = (MODO_REST_V1, MODO_ENTRADA_LEGADO)
 
 try:  # pragma: no cover - depende do sistema
     import keyring  # type: ignore
@@ -45,8 +48,13 @@ class Empresa:
     # integração
     erp_url: str = "https://erp.macuxifdv.com.br"
     conector_id: str = "bancocliente"
+    modo_api: str = MODO_REST_V1
     intervalo_min: int = 15
     pasta_mockup: str = ""
+
+    def __post_init__(self) -> None:
+        if self.modo_api not in MODOS_API:
+            self.modo_api = MODO_REST_V1
 
     @property
     def pasta_csv(self) -> Path:
@@ -58,11 +66,16 @@ def carregar() -> Empresa:
     if arq.exists():
         dados = json.loads(arq.read_text(encoding="utf-8"))
         campos = Empresa.__dataclass_fields__
-        return Empresa(**{a: b for a, b in dados.items() if a in campos})
+        filtrados = {a: b for a, b in dados.items() if a in campos}
+        if filtrados.get("modo_api") not in MODOS_API:
+            filtrados["modo_api"] = MODO_REST_V1
+        return Empresa(**filtrados)
     return Empresa()
 
 
 def salvar(e: Empresa) -> None:
+    if e.modo_api not in MODOS_API:
+        e.modo_api = MODO_REST_V1
     (pasta_dados() / "empresa.json").write_text(json.dumps(asdict(e), ensure_ascii=False, indent=2), encoding="utf-8")
 
 
@@ -72,7 +85,9 @@ _chave_memoria: dict[str, str] = {}
 def ler_chave(conector_id: str) -> str:
     if keyring:
         try:
-            return keyring.get_password(SERVICO_COFRE, conector_id) or ""
+            valor = keyring.get_password(SERVICO_COFRE, conector_id)
+            if valor:
+                return valor
         except Exception:  # noqa: BLE001
             pass
     return _chave_memoria.get(conector_id, "")
@@ -90,5 +105,18 @@ def gravar_chave(conector_id: str, chave: str) -> bool:
     return False
 
 
+def remover_chave(conector_id: str) -> bool:
+    """Remove a chave do cofre do Windows (keyring) e da memória."""
+    _chave_memoria.pop(conector_id, None)
+    if keyring:
+        try:
+            keyring.delete_password(SERVICO_COFRE, conector_id)
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+    return True
+
+
 def prefixo(chave: str) -> str:
-    return (chave[:8] + "…") if chave else "(sem chave)"
+    """Exibe apenas os 8 primeiros caracteres da chave (Regra 1)."""
+    return (chave[:8] + "••••••••") if chave else "(sem chave)"

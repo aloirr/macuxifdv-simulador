@@ -89,3 +89,107 @@ def test_formulario_fiscal_mostra_e_grava_texto(app, monkeypatch, cadastro, rotu
     finally:
         if janela.winfo_exists():
             janela.destroy()
+
+
+def test_aba_empresa_alterna_modo_api_e_exibe_so_8_caracteres_da_chave(app, monkeypatch):
+    from tkinter import messagebox
+    from simulador import config
+
+    monkeypatch.setattr(messagebox, "showinfo", lambda *a, **kw: None)
+    monkeypatch.setattr(messagebox, "showwarning", lambda *a, **kw: None)
+    monkeypatch.setattr(config, "keyring", None)
+
+    chave_secreta = "mk_live_SEGREDO_TELA_NAO_EXIBIR_INTEIRO_999"
+    app.var_modo_api.set(config.MODO_ENTRADA_LEGADO)
+    app.var_chave.set(chave_secreta)
+    app._salvar_empresa()
+    app.update_idletasks()
+
+    assert app.empresa.modo_api == config.MODO_ENTRADA_LEGADO
+    assert config.carregar().modo_api == config.MODO_ENTRADA_LEGADO
+    conteudo_json = (config.pasta_dados() / "empresa.json").read_text(encoding="utf-8")
+    assert "mk_live_" not in conteudo_json and "SEGREDO_TELA" not in conteudo_json
+    texto_chave = str(app.lbl_chave.cget("text"))
+    assert "mk_live_••••••••" in texto_chave
+    assert chave_secreta not in texto_chave
+
+    # Volta para o padrão REST v1 e limpa a chave de teste
+    app.var_modo_api.set(config.MODO_REST_V1)
+    app._salvar_empresa()
+    config.remover_chave(app.empresa.conector_id)
+    assert app.empresa.modo_api == config.MODO_REST_V1
+
+
+def test_aba_dados_troca_grupo_recebidos_e_bloqueia_escrita_em_notas_fiscais(app):
+    app.banco.gravar_recebidos("pedidos_erp", [
+        {"id": "ped-ui-1", "external_id": "EXT-P1", "numero_erp": "PED-101", "status": "aprovado", "total_cents": 12500, "updated_at": "2026-12-04T10:00:00.000Z"},
+    ])
+    app.banco.gravar_recebidos("pre_cadastros_erp", [
+        {"id": "pre-ui-1", "external_id": "EXT-PRE-1", "razao_social": "Oficina UI", "documento": "52998224725", "status": "pendente", "updated_at": "2026-12-04T10:00:00.000Z"},
+    ])
+    app.banco.gravar_recebidos("notas_fiscais_erp", [
+        {"id": "nf-ui-1", "pedido_id": "ped-ui-1", "numero": "412", "serie": "1", "chave": "13261211222333000181550010000004121000000412",
+         "status": "autorizada", "ambiente": "homologacao", "conta_como_real": 0, "valor_total_cents": 12500, "emitida_em": "2026-12-04T10:02:00.000Z"},
+    ])
+
+    app._selecionar_grupo("pedidos_erp")
+    assert len(app.grade.get_children()) >= 1
+    assert app.bt_novo.instate(("disabled",))
+
+    app._selecionar_grupo("pre_cadastros_erp")
+    assert len(app.grade.get_children()) >= 1
+
+    # Notas fiscais: todas as ações de escrita rigorosamente desabilitadas (RN-INF-19)
+    app._selecionar_grupo("notas_fiscais_erp")
+    assert len(app.grade.get_children()) >= 1
+    for bt in (app.bt_novo, app.bt_editar, app.bt_enviar_unitario, app.bt_inativar, app.bt_excluir):
+        assert bt.instate(("disabled",))
+
+    # Volta aos cadastros locais e reabilita escrita
+    app._selecionar_grupo("locais")
+    for bt in (app.bt_novo, app.bt_editar, app.bt_enviar_unitario, app.bt_inativar, app.bt_excluir):
+        assert not bt.instate(("disabled",))
+
+
+def test_aba_integracao_exibe_quadro_permissoes_e_erro_403_amigavel(app):
+    from simulador.api import Resposta, explicar_resposta
+
+    erro_403 = explicar_resposta(
+        Resposta(403, {"codigo": "ESCOPO_INSUFICIENTE", "detalhes": {"escopo_requerido": "notas-fiscais:ler"}, "request_id": "req_ui_403"}),
+        recurso="notas-fiscais", acao="ler", endpoint="GET /v1/notas-fiscais", conector_id="bancocliente", chave_prefixo="mk_live_••••••••",
+    )
+    app._atualizar_quadro_permissoes({
+        "permissoes": [
+            {"endpoint": "/v1/produtos", "tipo": "Cadastro", "liberado": True, "situacao": "200 OK · Liberado"},
+            {"endpoint": "/v1/notas-fiscais", "tipo": "Retorno ERP", "liberado": False, "situacao": "403 · Falta notas-fiscais:ler"},
+        ],
+        "erros_403": [erro_403],
+    })
+    assert len(app.grade_perm.get_children()) == 2
+    assert "ESCOPO_INSUFICIENTE" in str(app.lbl_403_titulo.cget("text"))
+    assert "notas-fiscais:ler" in str(app.lbl_403_escopo.cget("text"))
+    assert "req_ui_403" in str(app.lbl_403_reqid.cget("text"))
+
+
+def test_aba_historico_filtra_operacoes_e_habilita_trava_30(app):
+    app.banco.registrar_operacao_rest("produto", "lote", "POST /v1/produtos/lotes", "concluido", 200, "lote-ui-1", recebidas=10, novas=10)
+    app.banco.registrar_operacao_rest("produto", "unitario_patch", "PATCH /v1/produtos/ext:P1", "atualizado", 200, "id-ui-1", recebidas=1, atualizadas=1)
+    app.banco.registrar_operacao_rest("pedidos", "recebimento_get", "GET /v1/pedidos", "recebido", 200, "delta-ui-1", recebidas=3, novas=3)
+    app.banco.registrar_operacao_rest("estoque", "lote_completo", "POST /v1/estoque/lotes", "aguardando_confirmacao", 200, "lote-trava-ui", recebidas=50)
+
+    app.var_filtro_op.set("Unitário")
+    app._listar_hist()
+    assert all("Unitário" in app.hist.item(i, "values")[1] for i in app.hist.get_children())
+    assert len(app.hist.get_children()) >= 1
+
+    app.var_filtro_op.set("Recebimento")
+    app._listar_hist()
+    assert all("Recebimento" in app.hist.item(i, "values")[1] for i in app.hist.get_children())
+    assert len(app.hist.get_children()) >= 1
+
+    app._limpar_filtros_hist()
+    item_trava = next(i for i in app.hist.get_children() if app.hist.item(i, "values")[6] == "aguardando_confirmacao")
+    app.hist.selection_set(item_trava)
+    app._atualizar_detalhe_hist()
+    assert not app.bt_confirmar_inativacao.instate(("disabled",))
+

@@ -3,12 +3,15 @@
 - Importar a pasta `mockup-data/`: cada `<cadastro>.csv` entra na tabela do mesmo nome. Linha nova ou alterada ganha
   `alterado_em` de agora (é o que faz ela entrar no próximo delta); linha igual não muda.
 - O delta para o ERP é tudo com (`alterado_em`, `external_id`) depois do cursor que o próprio ERP devolveu.
+- Mão dupla (ADR 0027): tabelas `pedidos_erp`, `pre_cadastros_erp`, `notas_fiscais_erp` e `cursores_recebimento`
+  guardam os registros recebidos da API REST `/v1/...` do Macuxi ERP.
 """
 from __future__ import annotations
 
 import csv
 import io
 import json
+import re
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,9 +26,51 @@ CAMPOS_OPCIONAIS = {
                 *[f"referencia_{i}" for i in range(1, k.MAX_REFERENCIAS + 1)], *[f"marca_referencia_{i}" for i in range(1, k.MAX_REFERENCIAS + 1)]],
 }
 
+COLUNAS_HISTORICO_EXTRAS: tuple[tuple[str, str], ...] = (
+    ("operacao", "TEXT DEFAULT 'lote'"),
+    ("recurso_rest", "TEXT DEFAULT ''"),
+    ("http_status", "INTEGER"),
+)
+
+TABELAS_RECEBIDOS = ("pedidos_erp", "pre_cadastros_erp", "notas_fiscais_erp")
+CAMPOS_SENSIVEIS_RESUMO = {"documento", "cpf", "cnpj", "cpf_cnpj", "telefone", "celular", "email", "chave_api", "authorization"}
+
 
 def _q(nome: str) -> str:
     return '"' + nome.replace('"', '""') + '"'
+
+
+def _mascarar_documento(valor: str | None) -> str:
+    """Mascara CPF/CNPJ preservando apenas os 4 dígitos finais quando um documento cru vier no retorno."""
+    texto = (valor or "").strip()
+    if not texto:
+        return ""
+    if "*" in texto or "•" in texto:
+        return texto
+    digitos = re.sub(r"\D", "", texto)
+    if len(digitos) >= 4:
+        return "***" + digitos[-4:]
+    return "***"
+
+
+def _resumo_seguro(item: dict) -> str:
+    limpo = {
+        chave: valor
+        for chave, valor in item.items()
+        if str(chave).lower() not in CAMPOS_SENSIVEIS_RESUMO
+    }
+    return json.dumps(limpo, ensure_ascii=False)
+
+
+def _int_ou_none(valor: object) -> int | None:
+    if valor is None or valor == "":
+        return None
+    if isinstance(valor, bool):
+        return 1 if valor else 0
+    try:
+        return int(valor)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
 
 
 @dataclass(frozen=True)
@@ -57,12 +102,40 @@ class Banco:
                 for campo in campos:
                     if campo not in colunas:
                         self.con.execute(f"ALTER TABLE {_q(cad)} ADD COLUMN {_q(campo)} TEXT")
-            self.con.execute("CREATE TABLE IF NOT EXISTS historico (em TEXT, cadastro TEXT, lote_id TEXT, status TEXT, recebidas INT, novas INT,"
-                             " atualizadas INT, inalteradas INT, obsoletas INT, com_erro INT, detalhe TEXT)")
+            self.con.execute(
+                "CREATE TABLE IF NOT EXISTS historico (em TEXT, cadastro TEXT, lote_id TEXT, status TEXT, recebidas INT, novas INT,"
+                " atualizadas INT, inalteradas INT, obsoletas INT, com_erro INT, detalhe TEXT,"
+                " operacao TEXT DEFAULT 'lote', recurso_rest TEXT DEFAULT '', http_status INTEGER)"
+            )
+            colunas_hist = {r["name"] for r in self.con.execute("PRAGMA table_info(historico)")}
+            for nome_col, definicao in COLUNAS_HISTORICO_EXTRAS:
+                if nome_col not in colunas_hist:
+                    self.con.execute(f"ALTER TABLE historico ADD COLUMN {_q(nome_col)} {definicao}")
             self.con.execute("CREATE TABLE IF NOT EXISTS erros_linha (lote_id TEXT, cadastro TEXT, external_id TEXT, campo TEXT, codigo TEXT, mensagem TEXT)")
             self.con.execute("""CREATE TABLE IF NOT EXISTS envios_lotes (
                 destino TEXT NOT NULL, cadastro TEXT NOT NULL, chave TEXT NOT NULL, impressao TEXT NOT NULL,
                 corpo TEXT, lote_id TEXT, recusado INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (destino, cadastro)
+            )""")
+            # Tabelas aditivas de retorno do ERP (ADR 0027 — mão dupla)
+            self.con.execute("""CREATE TABLE IF NOT EXISTS pedidos_erp (
+                id TEXT PRIMARY KEY, external_id TEXT, numero_erp TEXT, cliente_external_id TEXT,
+                filial_external_id TEXT, status TEXT, total_cents INTEGER, ambiente TEXT,
+                atualizado_em TEXT, deletado_em TEXT, resumo_json TEXT
+            )""")
+            self.con.execute("""CREATE TABLE IF NOT EXISTS pre_cadastros_erp (
+                id TEXT PRIMARY KEY, external_id TEXT, razao_social TEXT, documento_mascarado TEXT,
+                vendedor_external_id TEXT, status TEXT, motivo_codigo TEXT,
+                atualizado_em TEXT, deletado_em TEXT, resumo_json TEXT
+            )""")
+            self.con.execute("""CREATE TABLE IF NOT EXISTS notas_fiscais_erp (
+                id TEXT PRIMARY KEY, pedido_id TEXT, numero TEXT, serie TEXT, chave TEXT, status TEXT,
+                ambiente TEXT, conta_como_real INTEGER, valor_total_cents INTEGER,
+                emitida_em TEXT, atualizado_em TEXT, resumo_json TEXT
+            )""")
+            self.con.execute("""CREATE TABLE IF NOT EXISTS cursores_recebimento (
+                destino TEXT NOT NULL, recurso TEXT NOT NULL, watermark TEXT, ultimo_cursor TEXT,
+                atualizado_em TEXT, total_recebidos INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (destino, recurso)
             )""")
 
     # ------------------------------------------------------------------------------------------------ leitura e edição
@@ -171,6 +244,155 @@ class Banco:
                                     (cursor["alterado_em"], cursor["alterado_em"], cursor["external_id"])).fetchone()[0]
         return self.contar(cad)
 
+    # ------------------------------------------------------------------------------------------------- recebidos do ERP
+    def _validar_tabela_recebidos(self, tabela: str) -> None:
+        if tabela not in TABELAS_RECEBIDOS:
+            raise ValueError(f"Tabela de recebimento inválida: {tabela}")
+
+    def gravar_recebidos(self, tabela: str, itens: list[dict]) -> dict[str, int]:
+        """Faz upsert dos registros recebidos do ERP (mão dupla) preservando `deletado_em` quando inativo."""
+        self._validar_tabela_recebidos(tabela)
+        cont = {"novas": 0, "atualizadas": 0}
+        if not itens:
+            return cont
+        existentes = {r["id"] for r in self.con.execute(f"SELECT id FROM {tabela}")}
+        with self.con:
+            for item in itens:
+                item_id = str(item.get("id") or "").strip()
+                if not item_id:
+                    continue
+                if item_id in existentes:
+                    cont["atualizadas"] += 1
+                else:
+                    cont["novas"] += 1
+                    existentes.add(item_id)
+                atualizado = str(item.get("updated_at") or item.get("atualizado_em") or "")
+                deletado = item.get("deleted_at") or item.get("deletado_em")
+                if not deletado and item.get("ativo") is False:
+                    deletado = atualizado or k.agora_utc()
+                deletado_txt = str(deletado) if deletado else None
+                resumo = _resumo_seguro(item)
+
+                if tabela == "pedidos_erp":
+                    self.con.execute(
+                        """INSERT INTO pedidos_erp
+                           (id, external_id, numero_erp, cliente_external_id, filial_external_id, status,
+                            total_cents, ambiente, atualizado_em, deletado_em, resumo_json)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                           ON CONFLICT(id) DO UPDATE SET
+                            external_id=excluded.external_id, numero_erp=excluded.numero_erp,
+                            cliente_external_id=excluded.cliente_external_id, filial_external_id=excluded.filial_external_id,
+                            status=excluded.status, total_cents=excluded.total_cents, ambiente=excluded.ambiente,
+                            atualizado_em=excluded.atualizado_em, deletado_em=excluded.deletado_em, resumo_json=excluded.resumo_json""",
+                        (
+                            item_id,
+                            item.get("external_id") or "",
+                            item.get("numero_erp") or item.get("numero") or "",
+                            item.get("cliente_external_id") or item.get("cliente_id") or "",
+                            item.get("filial_external_id") or item.get("filial_id") or "",
+                            item.get("status") or "",
+                            _int_ou_none(item.get("total_cents")),
+                            item.get("ambiente") or "",
+                            atualizado,
+                            deletado_txt,
+                            resumo,
+                        ),
+                    )
+                elif tabela == "pre_cadastros_erp":
+                    doc_masc = item.get("documento_mascarado") or _mascarar_documento(item.get("documento"))
+                    self.con.execute(
+                        """INSERT INTO pre_cadastros_erp
+                           (id, external_id, razao_social, documento_mascarado, vendedor_external_id,
+                            status, motivo_codigo, atualizado_em, deletado_em, resumo_json)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                           ON CONFLICT(id) DO UPDATE SET
+                            external_id=excluded.external_id, razao_social=excluded.razao_social,
+                            documento_mascarado=excluded.documento_mascarado, vendedor_external_id=excluded.vendedor_external_id,
+                            status=excluded.status, motivo_codigo=excluded.motivo_codigo,
+                            atualizado_em=excluded.atualizado_em, deletado_em=excluded.deletado_em, resumo_json=excluded.resumo_json""",
+                        (
+                            item_id,
+                            item.get("external_id") or "",
+                            item.get("razao_social") or "",
+                            doc_masc,
+                            item.get("vendedor_external_id") or item.get("vendedor_id") or "",
+                            item.get("status") or "",
+                            item.get("motivo_codigo") or "",
+                            atualizado,
+                            deletado_txt,
+                            resumo,
+                        ),
+                    )
+                elif tabela == "notas_fiscais_erp":
+                    self.con.execute(
+                        """INSERT INTO notas_fiscais_erp
+                           (id, pedido_id, numero, serie, chave, status, ambiente,
+                            conta_como_real, valor_total_cents, emitida_em, atualizado_em, resumo_json)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                           ON CONFLICT(id) DO UPDATE SET
+                            pedido_id=excluded.pedido_id, numero=excluded.numero, serie=excluded.serie,
+                            chave=excluded.chave, status=excluded.status, ambiente=excluded.ambiente,
+                            conta_como_real=excluded.conta_como_real, valor_total_cents=excluded.valor_total_cents,
+                            emitida_em=excluded.emitida_em, atualizado_em=excluded.atualizado_em, resumo_json=excluded.resumo_json""",
+                        (
+                            item_id,
+                            item.get("pedido_id") or "",
+                            str(item.get("numero") or ""),
+                            str(item.get("serie") or ""),
+                            item.get("chave") or "",
+                            item.get("status") or "",
+                            item.get("ambiente") or "",
+                            _int_ou_none(item.get("conta_como_real")),
+                            _int_ou_none(item.get("valor_total_cents") if item.get("valor_total_cents") is not None else item.get("total_cents")),
+                            item.get("emitida_em") or "",
+                            atualizado,
+                            resumo,
+                        ),
+                    )
+        return cont
+
+    def listar_recebidos(self, tabela: str, filtro: str = "", limite: int = 500) -> list[dict]:
+        self._validar_tabela_recebidos(tabela)
+        cols = k.COLUNAS_RETORNO[tabela]
+        if filtro:
+            cond = " OR ".join(f"CAST({_q(c)} AS TEXT) LIKE ?" for c in cols)
+            rs = self.con.execute(
+                f"SELECT * FROM {tabela} WHERE {cond} ORDER BY atualizado_em DESC, id DESC LIMIT ?",
+                [f"%{filtro}%"] * len(cols) + [limite],
+            )
+        else:
+            rs = self.con.execute(f"SELECT * FROM {tabela} ORDER BY atualizado_em DESC, id DESC LIMIT ?", (limite,))
+        return [dict(r) for r in rs]
+
+    def contar_recebidos(self, tabela: str) -> int:
+        self._validar_tabela_recebidos(tabela)
+        return self.con.execute(f"SELECT count(*) FROM {tabela}").fetchone()[0]
+
+    def ler_cursor_recebimento(self, destino: str, recurso: str) -> dict | None:
+        linha = self.con.execute(
+            "SELECT destino, recurso, watermark, ultimo_cursor, atualizado_em, total_recebidos FROM cursores_recebimento WHERE destino=? AND recurso=?",
+            (destino, recurso),
+        ).fetchone()
+        return dict(linha) if linha else None
+
+    def salvar_cursor_recebimento(
+        self,
+        destino: str,
+        recurso: str,
+        watermark: str | None,
+        ultimo_cursor: str | None = None,
+        total_recebidos: int = 0,
+    ) -> None:
+        with self.con:
+            self.con.execute(
+                """INSERT INTO cursores_recebimento (destino, recurso, watermark, ultimo_cursor, atualizado_em, total_recebidos)
+                   VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(destino, recurso) DO UPDATE SET
+                    watermark=excluded.watermark, ultimo_cursor=excluded.ultimo_cursor,
+                    atualizado_em=excluded.atualizado_em, total_recebidos=cursores_recebimento.total_recebidos + excluded.total_recebidos""",
+                (destino, recurso, watermark, ultimo_cursor, k.agora_utc(), int(total_recebidos)),
+            )
+
     # ------------------------------------------------------------------------------------------------- sincronização
     def ler_envio(self, destino: str, cad: str) -> EnvioLote | None:
         linha = self.con.execute("SELECT chave, impressao, corpo, lote_id, recusado FROM envios_lotes WHERE destino=? AND cadastro=?",
@@ -208,16 +430,76 @@ class Banco:
         with self.con:
             self._inserir_lote(cad, resultado)
 
+    def registrar_operacao_rest(
+        self,
+        cadastro: str,
+        operacao: str,
+        recurso_rest: str,
+        status: str,
+        http_status: int | None = None,
+        lote_id: str | None = None,
+        recebidas: int = 0,
+        novas: int = 0,
+        atualizadas: int = 0,
+        com_erro: int = 0,
+        detalhe: str = "",
+        erros: list[dict] | None = None,
+    ) -> None:
+        """Registra uma operação REST unitária, de lote ou de recebimento no histórico local."""
+        with self.con:
+            self.con.execute(
+                """INSERT INTO historico
+                   (em, cadastro, lote_id, status, recebidas, novas, atualizadas, inalteradas, obsoletas, com_erro, detalhe, operacao, recurso_rest, http_status)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    k.agora_utc(), cadastro, lote_id or "", status, recebidas, novas, atualizadas,
+                    0, 0, com_erro, detalhe, operacao, recurso_rest, http_status,
+                ),
+            )
+            for e in erros or []:
+                self.con.execute(
+                    "INSERT INTO erros_linha VALUES (?,?,?,?,?,?)",
+                    (lote_id or "", cadastro, e.get("external_id"), e.get("campo"), e.get("codigo"), e.get("mensagem")),
+                )
+
     def _inserir_lote(self, cad: str, resultado: dict) -> None:
         c = resultado.get("contagens") or {}
-        self.con.execute("INSERT INTO historico VALUES (?,?,?,?,?,?,?,?,?,?,?)", (
-            k.agora_utc(), cad, resultado.get("lote_id"), resultado.get("status"), c.get("recebidas"), c.get("novas"), c.get("atualizadas"),
-            c.get("inalteradas"), c.get("obsoletas"), c.get("com_erro"), resultado.get("detalhe", "")))
+        operacao = resultado.get("operacao") or "lote"
+        recurso_rest = resultado.get("recurso_rest") or ""
+        http_status = resultado.get("http_status")
+        self.con.execute(
+            """INSERT INTO historico
+               (em, cadastro, lote_id, status, recebidas, novas, atualizadas, inalteradas, obsoletas, com_erro, detalhe, operacao, recurso_rest, http_status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                k.agora_utc(), cad, resultado.get("lote_id"), resultado.get("status"), c.get("recebidas"), c.get("novas"), c.get("atualizadas"),
+                c.get("inalteradas"), c.get("obsoletas"), c.get("com_erro"), resultado.get("detalhe", ""),
+                operacao, recurso_rest, http_status,
+            ),
+        )
         for e in resultado.get("erros") or []:
             self.con.execute("INSERT INTO erros_linha VALUES (?,?,?,?,?,?)", (resultado.get("lote_id"), cad, e.get("external_id"), e.get("campo"), e.get("codigo"), e.get("mensagem")))
 
-    def historico(self, limite: int = 200) -> list[dict]:
-        return [dict(r) for r in self.con.execute("SELECT * FROM historico ORDER BY em DESC LIMIT ?", (limite,))]
+    def historico(self, limite: int = 200, operacao: str | None = None, filtro: str = "") -> list[dict]:
+        clausulas: list[str] = []
+        params: list[object] = []
+        if operacao and operacao != "todas":
+            if operacao == "lote":
+                clausulas.append("(operacao IS NULL OR operacao IN ('lote', 'lote_completo', 'lote_legado'))")
+            elif operacao == "unitario":
+                clausulas.append("operacao LIKE 'unitario_%'")
+            elif operacao == "recebimento":
+                clausulas.append("operacao = 'recebimento_get'")
+            else:
+                clausulas.append("operacao = ?")
+                params.append(operacao)
+        if filtro:
+            like = f"%{filtro}%"
+            clausulas.append("(cadastro LIKE ? OR lote_id LIKE ? OR status LIKE ? OR recurso_rest LIKE ? OR detalhe LIKE ?)")
+            params.extend([like, like, like, like, like])
+        where = (" WHERE " + " AND ".join(clausulas)) if clausulas else ""
+        params.append(limite)
+        return [dict(r) for r in self.con.execute(f"SELECT * FROM historico{where} ORDER BY em DESC, rowid DESC LIMIT ?", params)]
 
     def erros(self, lote_id: str) -> list[dict]:
         return [dict(r) for r in self.con.execute("SELECT * FROM erros_linha WHERE lote_id=?", (lote_id,))]

@@ -1,6 +1,6 @@
 # Macuxi FDV · Simulador do banco do cliente
 
-Programa para Windows que faz o papel do **banco de dados do cliente** numa demonstração do Macuxi ERP. Ele guarda os cadastros num banco de verdade (SQLite, um arquivo só), mostra e edita tudo numa tela e envia ao ERP pela API de entrada (`/v1/entrada`), do mesmo jeito que o sistema de um cliente real faria. Roda no notebook, sem nuvem.
+Programa para Windows que faz o papel do **banco de dados do cliente** numa demonstração do Macuxi ERP. Ele guarda os cadastros num banco de verdade (SQLite, um arquivo só), mostra e edita tudo numa tela, envia cadastros em lote ou de forma unitária pela **API REST central (`/v1/...`)** (ADR 0027) e recebe de volta pedidos, pré-cadastros e notas fiscais do ERP. Também mantém o modo legado (`/v1/entrada`) para transição. Roda no notebook, sem nuvem.
 
 ## Instalar
 **Pacote em Python (sem .exe), para o PC que bloqueia executável:**
@@ -15,22 +15,24 @@ Na primeira abertura, o programa carrega sozinho os CSV da pasta `mockup-data`.
 
 ## Usar
 - **Empresa**: dados da empresa simulada (padrão: Thathyany Autopeças, AM2808) e da integração:
-  endereço do ERP, código do conector (`bancocliente`) e a **chave da API**. Digite a chave e clique em **Salvar**. Ela vai para o Gerenciador de Credenciais do Windows, nunca para um arquivo, e a tela mostra só o começo dela.
-- **Dados**: escolha o cadastro, busque, e use **Novo**, **Editar** (ou dois cliques), **Inativar** e **Excluir**.
+  endereço do ERP, código do conector (`bancocliente`), **Modo da API** (`API REST (/v1)` padrão ou `Legado (/v1/entrada)`) e a **chave da API**. Digite a chave e clique em **Salvar configurações**. Ela vai para o Gerenciador de Credenciais do Windows (`keyring`), nunca para um arquivo, e a tela mostra só os 8 primeiros caracteres.
+- **Dados**: escolha entre **Cadastros locais (11)** e **Recebidos do ERP (mão dupla: Pedidos, Pré-cadastros e Notas fiscais — somente leitura)**, busque e use a barra única no rodapé: **Novo (POST)**, **Editar (PATCH)** (ou dois cliques), **Enviar só este registro (PUT)**, **Conferir**, **Importar pasta CSV**, **Exportar CSV**, **Inativar (DELETE)** e **Excluir local**.
   - **Conferir** aplica as mesmas regras de formato do ERP e mostra o que seria recusado.
   - **Importar pasta CSV** relê a `mockup-data`; só o que mudou entra no próximo envio.
   - **Exportar CSV** grava o banco atual em CSV.
+  - **Notas fiscais (ERP)** é estritamente somente leitura (RN-INF-19).
 - **Integração**:
-  - **Testar conexão** manda o sinal ao ERP;
+  - **Sincronizar cadastros (Enviar)** manda só o que mudou desde o último envio, em ordem e em lotes de até 5.000 (`POST /v1/<recurso>/lotes`);
+  - **Buscar pedidos e notas (Receber)** sincroniza Pedidos, Pré-cadastros e Notas fiscais do ERP por cursor delta (`GET /v1/...`);
+  - **Testar conexão e permissões** manda o sinal ao ERP e preenche o **Quadro de permissões da chave** (exibindo erro amigável de HTTP 403 quando faltar escopo, sem ecoar chave nem corpo);
   - **Ver pendências** mostra quantos registros de cada cadastro ainda não foram ao ERP;
-  - **Enviar agora** manda só o que mudou desde o último envio, em ordem e em lotes de até 5.000;
   - **Ligar envio automático** repete a cada N minutos (aba Empresa);
-  - **Parar** interrompe depois do lote em andamento.
-- **Histórico**: cada lote com situação e contagens. Dois cliques mostram os erros por linha que o ERP devolveu.
+  - **Parar** interrompe depois da operação em andamento.
+- **Histórico**: mostra lotes REST/legado, operações unitárias (`POST`/`PATCH`/`PUT`/`DELETE`) e recebimentos (`GET`), com filtros, erros por linha e confirmação explícita da trava de 30% (`aguardando_confirmacao`).
 
-**Excluir × Inativar**: excluir tira só do banco simulado. Para o registro sumir no ERP, use **Inativar** (o ERP recebe `ativo = 0`).
+**Excluir × Inativar**: **Excluir local** tira só do banco simulado. Para o registro ficar inativo no ERP, use **Inativar (DELETE)** (exclusão lógica).
 
-**Atenção**: a primeira vez que você clicar em **Enviar agora**, vão cerca de 56 mil registros. Se a empresa do ERP estiver ligada ao Macuxi FDV, eles aparecem também no app dos vendedores. Para demonstrar sem esse efeito, use uma empresa de teste sem FDV (troque o código, o conector e a chave na aba Empresa).
+**Atenção**: a primeira vez que você clicar em **Sincronizar cadastros (Enviar)**, vão cerca de 56 mil registros. Se a empresa do ERP estiver ligada ao Macuxi FDV, eles aparecem também no app dos vendedores. Para demonstrar sem esse efeito, use uma empresa de teste sem FDV (troque o código, o conector e a chave na aba Empresa).
 
 ## A pasta `mockup-data`
 Um CSV por cadastro, com o nome que a API usa, separado por `;`, em UTF-8 (abre no Excel):

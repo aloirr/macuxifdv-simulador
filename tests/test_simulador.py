@@ -741,3 +741,436 @@ def test_aba_dados_mostra_alterado_em_na_hora_local():
     assert exibido.startswith(("30/11/2026", "29/11/2026", "01/12/2026"))
     assert k.valor_exibido("codigo", "0101001") == "0101001"
     assert k.valor_exibido("alterado_em", None) == ""
+
+
+# ---------------------------------------------------------------------------------------------- API REST /v1 (ADR 0027)
+def test_versao_simulador_nao_sobe_antes_da_release():
+    from simulador.api import VERSAO_SIMULADOR
+    assert VERSAO_SIMULADOR == "1.0.7"
+
+
+def test_config_modo_api_retrocompativel_e_sem_chave_no_json(tmp_path, monkeypatch):
+    from simulador import config
+
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.setattr(config, "keyring", None)
+    pasta = config.pasta_dados()
+    # Arquivo empresa.json antigo (v1.0.7) sem `modo_api`
+    (pasta / "empresa.json").write_text(json.dumps({
+        "razao_social": "Autopecas Simulada",
+        "conector_id": "con-ficticio",
+        "erp_url": "https://erp.exemplo.invalid",
+    }), encoding="utf-8")
+
+    emp = config.carregar()
+    assert emp.modo_api == config.MODO_REST_V1
+    assert emp.conector_id == "con-ficticio"
+
+    emp.modo_api = config.MODO_ENTRADA_LEGADO
+    config.salvar(emp)
+    config.gravar_chave("con-ficticio", "mk_live_SEGREDO_TOTAL_NAO_GRAVAR_EM_JSON")
+
+    recarregada = config.carregar()
+    assert recarregada.modo_api == config.MODO_ENTRADA_LEGADO
+    conteudo = (pasta / "empresa.json").read_text(encoding="utf-8")
+    assert "mk_live_" not in conteudo and "SEGREDO_TOTAL" not in conteudo
+    assert config.prefixo("mk_live_SEGREDO_TOTAL_NAO_GRAVAR_EM_JSON") == "mk_live_••••••••"
+    assert config.remover_chave("con-ficticio") is True
+    assert config.ler_chave("con-ficticio") == ""
+
+
+def test_contrato_mapeamento_rest_url_external_id_e_envelope_completo():
+    assert len(k.RECURSO_REST) == 11
+    assert set(k.RECURSO_REST.keys()) == set(k.ORDEM)
+    assert set(k.RECURSO_REST.values()) == set(k.RECURSOS_CADASTROS_REST)
+    assert len(k.RECURSOS_CADASTROS_REST) == 10
+    assert set(k.RECURSOS_RETORNO_ERP.keys()) == {"pedidos", "pre-cadastros", "notas-fiscais"}
+    assert k.RECURSOS_RETORNO_ERP["notas-fiscais"]["somente_leitura"] is True
+
+    # RN-INF-24: prefixo ext: com URL-encoding seguro
+    assert k.url_external_id("THA-PRO-CXD13062") == "ext:THA-PRO-CXD13062"
+    assert k.url_external_id("SKU/10 20 ç") == "ext:SKU%2F10%2020%20%C3%A7"
+    assert k.caminho_unitario("produto", "SKU/10") == "/produtos/ext:SKU%2F10"
+    assert k.caminho_unitario("produto_unidade", produto_external_id="THA-PRO-1") == "/produtos/ext:THA-PRO-1/unidades"
+    with pytest.raises(ValueError):
+        k.url_external_id("")
+
+    # Envelope carga completa (RN-INF-22)
+    env = k.envelope("estoque", [{"external_id": "E1"}], None, modo="completo", sessao={"id": "sess-1", "parte": 1, "ultimo": True})
+    assert env["modo"] == "completo"
+    assert env["sessao"] == {"id": "sess-1", "parte": 1, "ultimo": True}
+    with pytest.raises(ValueError):
+        k.envelope("estoque", [], None, modo="completo")
+
+
+def test_contrato_payload_unitario_post_put_patch_e_unidades():
+    prod = {
+        "external_id": "THA-PRO-1", "ativo": "1", "alterado_em": "2026-12-04T10:00:00.000Z",
+        "sku": "CXD1", "nome": "Caixa Direção", "unidade": "UN", "ncm": "87089990", "cest": "0107500",
+        "referencia_1": "24125", "marca_referencia_1": "AMPRI",
+    }
+    unids = [{"external_id": "THA-UNI-1", "ativo": "1", "unidade": "CX", "fator": "10", "padrao": "0"}]
+
+    payload_put, erros = k.para_payload_unitario("produto", prod, unidades=unids)
+    assert erros == []
+    assert "alterado_em" not in payload_put
+    assert payload_put["sku"] == "CXD1"
+    assert payload_put["unidades"] == [{"external_id": "THA-UNI-1", "ativo": True, "unidade": "CX", "fator": 10.0, "padrao": False}]
+
+    payload_patch, erros_p = k.para_payload_unitario(
+        "cliente",
+        {"external_id": "C1", "razao_social": "Empresa Nova", "endereco_cidade": "Manaus"},
+        campos_alterados={"razao_social", "endereco_cidade"},
+    )
+    assert erros_p == []
+    assert payload_patch == {"razao_social": "Empresa Nova", "endereco": {"cidade": "Manaus"}}
+
+
+class ClienteRestGravador:
+    """Stub de ClienteApi que registra chamadas reais sem rede usando o próprio ClienteApi._chamar."""
+
+    @staticmethod
+    def criar(monkeypatch, manipulador, modo_api="rest_v1", chave="mk_live_CHAVE_SECRETA_TESTE_1234567890"):
+        from simulador.api import ClienteApi
+
+        chamadas = []
+        cli = ClienteApi("https://erp.exemplo.invalid", "bancocliente", chave, modo_api=modo_api)
+
+        def fake_chamar(metodo, caminho, corpo=None, idem=None, cabecalhos_extras=None):
+            chamadas.append({
+                "metodo": metodo,
+                "url": cli.base + caminho,
+                "caminho": caminho,
+                "corpo": corpo,
+                "idem": idem,
+                "cabecalhos_extras": cabecalhos_extras or {},
+            })
+            return manipulador(metodo, caminho, corpo, idem, cabecalhos_extras or {})
+
+        monkeypatch.setattr(cli, "_chamar", fake_chamar)
+        return cli, chamadas
+
+
+def test_fluxo1_rotas_rest_e_compatibilidade_entrada_legado(monkeypatch):
+    from simulador import config
+    from simulador.api import ErroModoApi
+
+    # Modo REST v1 (padrão)
+    def criar_handler():
+        estado = {"cursor": None}
+
+        def ok_rest(metodo, caminho, corpo, idem, _extras):
+            if caminho.startswith("/cursores/"):
+                return Resposta(200, {"cursor": estado["cursor"]})
+            if metodo == "POST" and caminho.endswith("/lotes"):
+                ult = corpo["registros"][-1]
+                estado["prox"] = {"alterado_em": ult["alterado_em"], "external_id": ult["external_id"]}
+                return Resposta(202, {"lote_id": "lote-rest-1", "status": "recebido"})
+            if caminho.startswith("/lotes/"):
+                estado["cursor"] = estado["prox"]
+                return Resposta(200, {"lote_id": "lote-rest-1", "status": "concluido", "cursor": estado["cursor"], "contagens": {"recebidas": 1, "novas": 1, "com_erro": 0}, "erros": []})
+            return Resposta(200, {"ok": True})
+
+        return ok_rest
+
+    cli_rest, calls_rest = ClienteRestGravador.criar(monkeypatch, criar_handler(), modo_api=config.MODO_REST_V1)
+    banco = Banco(":memory:")
+    _salvar_vendedor(banco, "Vendedor REST", "2026-12-04T10:00:00.000Z")
+    res = Sincronizador(banco, cli_rest, aviso=lambda _m: None, espera_lote_s=0).rodada(["vendedor"])
+    assert res["parados"] == []
+    assert [c["url"] for c in calls_rest] == [
+        "https://erp.exemplo.invalid/v1/cursores/vendedores",
+        "https://erp.exemplo.invalid/v1/vendedores/lotes",
+        "https://erp.exemplo.invalid/v1/lotes/lote-rest-1?limite_erros=100",
+        "https://erp.exemplo.invalid/v1/cursores/vendedores",
+    ]
+    assert calls_rest[1]["idem"].startswith("sim-vendedor-")
+    hist = banco.historico()[0]
+    assert hist["operacao"] == "lote" and hist["recurso_rest"] == "POST /v1/vendedores/lotes" and hist["http_status"] == 200
+
+    # Modo legado (/v1/entrada)
+    cli_leg, calls_leg = ClienteRestGravador.criar(monkeypatch, criar_handler(), modo_api=config.MODO_ENTRADA_LEGADO)
+    assert cli_leg.destino != cli_rest.destino
+    banco_leg = Banco(":memory:")
+    _salvar_vendedor(banco_leg, "Vendedor Legado", "2026-12-04T10:00:00.000Z")
+    res_leg = Sincronizador(banco_leg, cli_leg, aviso=lambda _m: None, espera_lote_s=0).rodada(["vendedor"])
+    assert res_leg["parados"] == []
+    assert calls_leg[0]["url"] == "https://erp.exemplo.invalid/v1/entrada/cursores/vendedor"
+    assert calls_leg[1]["url"] == "https://erp.exemplo.invalid/v1/entrada/lotes"
+    assert banco_leg.historico()[0]["operacao"] == "lote_legado"
+    assert banco_leg.historico()[0]["recurso_rest"] == "POST /v1/entrada/lotes"
+
+    # Operações exclusivas REST bloqueadas com aviso claro no modo legado
+    with pytest.raises(ErroModoApi):
+        cli_leg.criar_unitario("vendedor", {"external_id": "V1", "nome": "Ana"})
+    with pytest.raises(ErroModoApi):
+        cli_leg.listar_delta("pedidos")
+    with pytest.raises(ErroModoApi):
+        cli_leg.confirmar_inativacao("lote-1", "tok-1")
+
+
+def test_fluxo1_trava_30pct_aguardando_confirmacao_e_confirmar_inativacao(monkeypatch):
+    def handler(metodo, caminho, corpo, idem, extras):
+        if metodo == "POST" and caminho == "/vendedores/lotes":
+            assert corpo["modo"] == "completo"
+            assert corpo["sessao"]["ultimo"] is True
+            return Resposta(202, {"lote_id": "lote-trava-30"})
+        if metodo == "GET" and caminho.startswith("/lotes/lote-trava-30"):
+            return Resposta(200, {
+                "lote_id": "lote-trava-30",
+                "status": "aguardando_confirmacao",
+                "contagens": {"recebidas": 1, "novas": 0, "atualizadas": 1, "com_erro": 0},
+                "inativacao": {"situacao": "aguardando_confirmacao", "candidatos": 45, "percentual": 45.0, "expira_em": "2026-12-11T10:00:00.000Z"},
+                "cursor": None,
+                "erros": [],
+            })
+        if metodo == "POST" and caminho == "/lotes/lote-trava-30/confirmar-inativacao":
+            if extras.get("X-Macuxi-Confirmar-Inativacao") == "tok-expirado":
+                return Resposta(412, {"codigo": "PRECONDICAO_FALHOU", "mensagem": "Token expirado", "request_id": "req_412"})
+            return Resposta(200, {"lote_id": "lote-trava-30", "status": "concluido", "inativadas": 45})
+        return Resposta(200, {})
+
+    cli, calls = ClienteRestGravador.criar(monkeypatch, handler)
+    banco = Banco(":memory:")
+    _salvar_vendedor(banco, "Vendedor Trava")
+    avisos = []
+    sinc = Sincronizador(banco, cli, aviso=avisos.append, espera_lote_s=0)
+    res = sinc.rodada(["vendedor"], modo="completo", sessao_id="sess-trava-1")
+    assert res["parados"] == ["vendedor"]
+    assert any("aguardando_confirmacao" in a and "45" in a for a in avisos)
+    assert banco.historico()[0]["status"] == "aguardando_confirmacao"
+    assert banco.historico()[0]["operacao"] == "lote_completo"
+
+    # Falha 412 com token expirado
+    ok_exp, resp_exp, err_exp = sinc.confirmar_inativacao_lote("lote-trava-30", "vendedor", "tok-expirado")
+    assert not ok_exp and resp_exp.status == 412 and err_exp is not None and err_exp.codigo == "PRECONDICAO_FALHOU"
+
+    # Sucesso com token válido
+    ok_conf, resp_conf, err_conf = sinc.confirmar_inativacao_lote("lote-trava-30", "vendedor", "tok-valido-123")
+    assert ok_conf and resp_conf.status == 200 and err_conf is None
+    assert calls[-1]["cabecalhos_extras"]["X-Macuxi-Confirmar-Inativacao"] == "tok-valido-123"
+    assert calls[-1]["idem"]
+    assert banco.historico()[0]["status"] == "inativacao_confirmada"
+
+
+def test_fluxo2_unitario_post_patch_put_delete_erros_e_bloqueio_fiscal(monkeypatch):
+    from simulador.api import OperadorUnitario
+
+    respostas = {
+        ("POST", "/vendedores"): Resposta(201, {"id": "0193c9a4-1", "external_id": "VEN/01"}),
+        ("PATCH", "/vendedores/ext:VEN%2F01"): Resposta(200, {"id": "0193c9a4-1", "external_id": "VEN/01"}),
+        ("PUT", "/vendedores/ext:VEN%2F01"): Resposta(200, {"id": "0193c9a4-1", "external_id": "VEN/01", "ativo": True}),
+        ("DELETE", "/vendedores/ext:VEN%2F01"): Resposta(204, None),
+        ("POST", "/produtos/ext:THA-PRO-1/unidades"): Resposta(201, {"id": "0193c9a4-u1"}),
+        ("POST", "/pedidos/0193-ped-1/cancelar"): Resposta(200, {"id": "0193-ped-1", "status": "cancelado"}),
+        ("PUT", "/clientes/ext:CLI-CONFLITO"): Resposta(422, {"codigo": "RN-CAD-01", "mensagem": "Documento inválido", "request_id": "req_422"}),
+    }
+
+    def handler(metodo, caminho, corpo, idem, _extras):
+        return respostas[(metodo, caminho)]
+
+    cli, calls = ClienteRestGravador.criar(monkeypatch, handler)
+    banco = Banco(":memory:")
+    op = OperadorUnitario(banco, cli)
+
+    # POST (201)
+    ok, r, err, fmts = op.criar("vendedor", {"external_id": "VEN/01", "ativo": "1", "nome": "Ana"})
+    assert ok and r.status == 201 and err is None and fmts == []
+    assert calls[-1]["idem"].startswith("sim-post-vendedores-")
+
+    # PATCH (200)
+    ok, r, err, fmts = op.atualizar_parcial("vendedor", "VEN/01", {"external_id": "VEN/01", "nome": "Ana Maria"}, {"nome"})
+    assert ok and r.status == 200 and calls[-1]["corpo"] == {"nome": "Ana Maria"}
+
+    # PUT (200, reativação)
+    ok, r, err, fmts = op.upsert("vendedor", {"external_id": "VEN/01", "ativo": "1", "nome": "Ana Maria"})
+    assert ok and r.status == 200 and calls[-1]["corpo"]["ativo"] is True
+
+    # DELETE (204)
+    ok, r, err = op.inativar("vendedor", "VEN/01")
+    assert ok and r.status == 204
+
+    # Sub-recurso produto_unidade
+    ok, r, err, fmts = op.criar("produto_unidade", {
+        "external_id": "UNI-1", "produto_external_id": "THA-PRO-1", "unidade": "CX", "fator": "12", "padrao": "0",
+    })
+    assert ok and r.status == 201
+
+    # Cancelar pedido (POST /v1/pedidos/:id/cancelar)
+    ok, r, err = op.cancelar_pedido("0193-ped-1", "Desistência simulada")
+    assert ok and r.status == 200 and calls[-1]["idem"]
+
+    # Erro 422 preserva dado local e grava histórico sem vazar payload
+    cli_linha = {"external_id": "CLI-CONFLITO", "ativo": "1", "razao_social": "Cliente Teste", "filial_external_id": "F1", "limite_credito_cents": "1000"}
+    banco.gravar("cliente", cli_linha)
+    ok, r, err, fmts = op.upsert("cliente", cli_linha)
+    assert not ok and r.status == 422 and err is not None and err.codigo == "RN-CAD-01"
+    assert banco.contar("cliente") == 1  # registro preservado no SQLite
+
+    # Bloqueio absoluto de escrita fiscal (RN-INF-19)
+    with pytest.raises(ValueError, match="RN-INF-19"):
+        cli.criar_unitario("notas-fiscais", {"numero": "1"})
+    with pytest.raises(ValueError, match="RN-INF-19"):
+        cli.inativar_unitario("notas-fiscais", "NF-1")
+
+    ops = {h["operacao"] for h in banco.historico()}
+    assert {"unitario_post", "unitario_patch", "unitario_put", "unitario_delete"} <= ops
+
+
+def test_fluxo3_recebimento_delta_multipage_watermark_inativos_e_403_isolado(tmp_path, monkeypatch):
+    from simulador.api import SincronizadorRecebimento
+
+    chave_secreta = "mk_live_CHAVE_ULTRASSECRETA_NAO_PODE_VAZAR_999"
+    paginas_pedidos = [
+        {
+            "itens": [
+                {"id": "ped-1", "external_id": "EXT-P1", "numero_erp": "PED-001", "cliente_external_id": "C1", "filial_external_id": "F1",
+                 "status": "aprovado", "total_cents": 15000, "ambiente": "homologacao", "updated_at": "2026-12-04T10:00:00.000Z", "deleted_at": None},
+            ],
+            "proximo_cursor": "cur-pag-2",
+            "tem_mais": True,
+            "servidor_em": "2026-12-04T10:05:00.000Z",
+        },
+        {
+            "itens": [
+                {"id": "ped-2", "external_id": "EXT-P2", "numero_erp": "PED-002", "cliente_external_id": "C2", "filial_external_id": "F1",
+                 "status": "cancelado", "total_cents": 8900, "ambiente": "homologacao", "ativo": False,
+                 "updated_at": "2026-12-04T10:02:00.000Z", "deleted_at": "2026-12-04T10:02:00.000Z"},
+            ],
+            "proximo_cursor": None,
+            "tem_mais": False,
+            "servidor_em": "2026-12-04T10:05:05.000Z",
+        },
+    ]
+
+    def handler(metodo, caminho, _corpo, _idem, _extras):
+        if caminho.startswith("/pedidos?"):
+            if "cursor=cur-pag-2" in caminho:
+                return Resposta(200, paginas_pedidos[1])
+            if "alterado_desde=2026-12-04T10%3A05%3A00.000Z" in caminho:
+                return Resposta(200, {"itens": [], "proximo_cursor": None, "tem_mais": False, "servidor_em": "2026-12-04T10:10:00.000Z"})
+            return Resposta(200, paginas_pedidos[0])
+        if caminho.startswith("/pre-cadastros?"):
+            return Resposta(200, {
+                "itens": [{
+                    "id": "pre-1", "external_id": "EXT-PRE-1", "razao_social": "Oficina Simulada Ltda",
+                    "documento": "52998224725", "vendedor_external_id": "V1", "status": "pendente",
+                    "updated_at": "2026-12-04T10:01:00.000Z",
+                }],
+                "proximo_cursor": None,
+                "tem_mais": False,
+                "servidor_em": "2026-12-04T10:05:00.000Z",
+            })
+        if caminho.startswith("/notas-fiscais?"):
+            return Resposta(403, {
+                "codigo": "ESCOPO_INSUFICIENTE",
+                "mensagem": "Escopo insuficiente",
+                "detalhes": {"escopo_requerido": "notas-fiscais:ler"},
+                "request_id": "req_nf_403",
+            })
+        return Resposta(404, {})
+
+    cli, calls = ClienteRestGravador.criar(monkeypatch, handler, chave=chave_secreta)
+    caminho_db = tmp_path / "recebimento.sqlite3"
+    banco = Banco(caminho_db)
+    erros_403 = []
+    avisos = []
+    sinc = SincronizadorRecebimento(banco, cli, aviso=avisos.append, ao_erro_403=erros_403.append)
+
+    res = sinc.rodada()
+    # Pedidos e pré-cadastros concluíram normalmente mesmo com 403 em notas-fiscais
+    assert res["resumo"]["pedidos"]["ok"] is True and res["resumo"]["pedidos"]["recebidos"] == 2
+    assert res["resumo"]["pre-cadastros"]["ok"] is True and res["resumo"]["pre-cadastros"]["recebidos"] == 1
+    assert res["resumo"]["notas-fiscais"]["ok"] is False and res["resumo"]["notas-fiscais"]["http_status"] == 403
+    assert res["bloqueados"] == ["notas-fiscais"]
+    assert len(erros_403) == 1 and erros_403[0].escopo_requerido == "notas-fiscais:ler"
+
+    # Verifica incluir_inativos=true e deletado_em preservado
+    assert all("incluir_inativos=true" in c["caminho"] for c in calls)
+    peds = {p["id"]: p for p in banco.listar_recebidos("pedidos_erp")}
+    assert peds["ped-2"]["deletado_em"] == "2026-12-04T10:02:00.000Z"
+
+    # Watermark da primeira página salvo e enviado na segunda rodada
+    cur = banco.ler_cursor_recebimento(cli.destino, "pedidos")
+    assert cur is not None and cur["watermark"] == "2026-12-04T10:05:00.000Z"
+    res2 = sinc.rodada(["pedidos"])
+    assert res2["resumo"]["pedidos"]["ok"] is True
+    assert "alterado_desde=2026-12-04T10%3A05%3A00.000Z" in calls[-1]["caminho"]
+
+    # Privacidade: CPF cru e chave secreta nunca gravados no SQLite nem nos avisos
+    pre = banco.listar_recebidos("pre_cadastros_erp")[0]
+    assert pre["documento_mascarado"] == "***4725"
+    banco.con.close()
+    bruto_db = caminho_db.read_bytes()
+    assert chave_secreta.encode() not in bruto_db
+    assert b"52998224725" not in bruto_db
+    assert all(chave_secreta not in a for a in avisos)
+
+
+def test_http_403_explicar_resposta_e_testar_permissoes_sem_vazamento(monkeypatch):
+    from simulador.api import explicar_resposta
+
+    chave_secreta = "mk_live_SEGREDO_ABSOLUTO_403_XYZ"
+    # ESCOPO_INSUFICIENTE
+    r_esc = Resposta(403, {
+        "codigo": "ESCOPO_INSUFICIENTE",
+        "mensagem": "Sem permissão",
+        "detalhes": {"escopo_requerido": "notas-fiscais:ler"},
+        "request_id": "req_0193",
+    })
+    e1 = explicar_resposta(r_esc, recurso="notas-fiscais", acao="ler", endpoint="GET /v1/notas-fiscais", conector_id="bancocliente", chave_prefixo="mk_live_••••••••")
+    assert e1.codigo == "ESCOPO_INSUFICIENTE" and e1.escopo_requerido == "notas-fiscais:ler"
+    assert "notas-fiscais:ler" in e1.mensagem and "Plataforma › Integração" in e1.mensagem
+    assert chave_secreta not in e1.mensagem and all(chave_secreta not in p for p in e1.passos)
+
+    # MODULO_INATIVO e EMPRESA_INATIVA
+    e2 = explicar_resposta(Resposta(403, {"codigo": "MODULO_INATIVO"}))
+    assert e2.codigo == "MODULO_INATIVO" and "licença" in e2.mensagem.lower()
+    e3 = explicar_resposta(Resposta(403, {"codigo": "EMPRESA_INATIVA"}))
+    assert e3.codigo == "EMPRESA_INATIVA" and "inativa" in e3.mensagem.lower()
+
+    # testar_permissoes sondando sinal + 13 recursos
+    def handler(metodo, caminho, _corpo, _idem, _extras):
+        if metodo == "POST" and caminho == "/sinal":
+            return Resposta(200, {"ok": True})
+        if caminho == "/notas-fiscais?limite=1":
+            return r_esc
+        return Resposta(200, {"itens": []})
+
+    cli, _ = ClienteRestGravador.criar(monkeypatch, handler, chave=chave_secreta)
+    diag = cli.testar_permissoes()
+    assert diag["sinal_ok"] is True
+    assert len(diag["permissoes"]) == 13
+    assert sum(1 for p in diag["permissoes"] if p["liberado"]) == 12
+    assert len(diag["erros_403"]) == 1 and diag["erros_403"][0].escopo_requerido == "notas-fiscais:ler"
+    assert chave_secreta not in json.dumps([p["situacao"] for p in diag["permissoes"]])
+
+
+def test_migracao_sqlite_v107_preserva_tudo_e_cria_tabelas_rest(tmp_path):
+    caminho = tmp_path / "simulador_v107.sqlite3"
+    leg = sqlite3.connect(caminho)
+    with leg:
+        leg.executescript("""
+            CREATE TABLE vendedor (external_id TEXT PRIMARY KEY, ativo TEXT, alterado_em TEXT, nome TEXT, filial_external_id TEXT);
+            CREATE TABLE historico (em TEXT, cadastro TEXT, lote_id TEXT, status TEXT, recebidas INT, novas INT,
+                atualizadas INT, inalteradas INT, obsoletas INT, com_erro INT, detalhe TEXT);
+            CREATE TABLE erros_linha (lote_id TEXT, cadastro TEXT, external_id TEXT, campo TEXT, codigo TEXT, mensagem TEXT);
+            CREATE TABLE envios_lotes (destino TEXT NOT NULL, cadastro TEXT NOT NULL, chave TEXT NOT NULL,
+                impressao TEXT NOT NULL, corpo TEXT, lote_id TEXT, recusado INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (destino, cadastro));
+            INSERT INTO vendedor VALUES ('V-107', '1', '2026-11-30T10:00:00.000Z', 'Vendedor v107', 'F1');
+            INSERT INTO historico VALUES ('2026-11-30T10:05:00.000Z', 'vendedor', 'lote-107', 'concluido', 1, 1, 0, 0, 0, 0, '');
+        """)
+    leg.close()
+
+    # Abre duas vezes para comprovar idempotência da migração
+    for _ in range(2):
+        banco = Banco(caminho)
+        tabelas = {r["name"] for r in banco.con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert {"pedidos_erp", "pre_cadastros_erp", "notas_fiscais_erp", "cursores_recebimento"} <= tabelas
+        cols_hist = {r["name"] for r in banco.con.execute("PRAGMA table_info(historico)")}
+        assert {"operacao", "recurso_rest", "http_status"} <= cols_hist
+        assert banco.linhas("vendedor")[0]["external_id"] == "V-107"
+        assert banco.historico()[0]["lote_id"] == "lote-107"
+        assert banco.historico()[0]["operacao"] == "lote"
+        banco.con.close()
+
