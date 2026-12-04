@@ -19,7 +19,7 @@ from . import config
 from . import contrato as k
 from .banco import Banco, EnvioLote
 
-VERSAO_SIMULADOR = "1.0.7"
+VERSAO_SIMULADOR = "1.0.8"
 
 STATUS_FINAIS_LOTE = ("concluido", "concluido_com_erros", "falhou", "aguardando_confirmacao")
 
