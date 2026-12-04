@@ -32,7 +32,7 @@ COLUNAS_HISTORICO_EXTRAS: tuple[tuple[str, str], ...] = (
     ("http_status", "INTEGER"),
 )
 
-TABELAS_RECEBIDOS = ("pedidos_erp", "pre_cadastros_erp", "notas_fiscais_erp")
+TABELAS_RECEBIDOS = ("pedidos_erp", "pre_cadastros_erp", "notas_fiscais_erp", "titulos_erp")
 CAMPOS_SENSIVEIS_RESUMO = {"documento", "cpf", "cnpj", "cpf_cnpj", "telefone", "celular", "email", "chave_api", "authorization"}
 
 
@@ -138,6 +138,12 @@ class Banco:
                 id TEXT PRIMARY KEY, pedido_id TEXT, numero TEXT, serie TEXT, chave TEXT, status TEXT,
                 ambiente TEXT, conta_como_real INTEGER, valor_total_cents INTEGER,
                 emitida_em TEXT, atualizado_em TEXT, resumo_json TEXT
+            )""")
+            self.con.execute("""CREATE TABLE IF NOT EXISTS titulos_erp (
+                id TEXT PRIMARY KEY, external_id TEXT, nota_id TEXT, parcela INTEGER,
+                total_parcelas INTEGER, vencimento TEXT, valor_cents INTEGER, saldo_cents INTEGER,
+                status TEXT, ambiente TEXT, conta_como_real INTEGER,
+                atualizado_em TEXT, deletado_em TEXT, resumo_json TEXT
             )""")
             self.con.execute("""CREATE TABLE IF NOT EXISTS cursores_recebimento (
                 destino TEXT NOT NULL, recurso TEXT NOT NULL, watermark TEXT, ultimo_cursor TEXT,
@@ -356,6 +362,40 @@ class Banco:
                             resumo,
                         ),
                     )
+                elif tabela == "titulos_erp":
+                    valor_c = item.get("valor_cents") if item.get("valor_cents") is not None else item.get("valor_centavos")
+                    saldo_c = item.get("saldo_cents") if item.get("saldo_cents") is not None else item.get("saldo_centavos")
+                    self.con.execute(
+                        """INSERT INTO titulos_erp
+                           (id, external_id, nota_id, parcela, total_parcelas, vencimento,
+                            valor_cents, saldo_cents, status, ambiente, conta_como_real,
+                            atualizado_em, deletado_em, resumo_json)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                           ON CONFLICT(id) DO UPDATE SET
+                            external_id=excluded.external_id, nota_id=excluded.nota_id,
+                            parcela=excluded.parcela, total_parcelas=excluded.total_parcelas,
+                            vencimento=excluded.vencimento, valor_cents=excluded.valor_cents,
+                            saldo_cents=excluded.saldo_cents, status=excluded.status,
+                            ambiente=excluded.ambiente, conta_como_real=excluded.conta_como_real,
+                            atualizado_em=excluded.atualizado_em, deletado_em=excluded.deletado_em,
+                            resumo_json=excluded.resumo_json""",
+                        (
+                            item_id,
+                            item.get("external_id") or "",
+                            item.get("nota_id") or "",
+                            _int_ou_none(item.get("parcela")),
+                            _int_ou_none(item.get("total_parcelas")),
+                            str(item.get("vencimento") or ""),
+                            _int_ou_none(valor_c),
+                            _int_ou_none(saldo_c),
+                            item.get("status") or "",
+                            item.get("ambiente") or "",
+                            _int_ou_none(item.get("conta_como_real")),
+                            atualizado,
+                            deletado_txt,
+                            resumo,
+                        ),
+                    )
         return cont
 
     def listar_recebidos(self, tabela: str, filtro: str = "", limite: int = 500) -> list[dict]:
@@ -497,6 +537,8 @@ class Banco:
                 clausulas.append("operacao LIKE 'unitario_%'")
             elif operacao == "recebimento":
                 clausulas.append("operacao = 'recebimento_get'")
+            elif operacao == "simulacao":
+                clausulas.append("operacao LIKE 'simulacao_%'")
             else:
                 clausulas.append("operacao = ?")
                 params.append(operacao)

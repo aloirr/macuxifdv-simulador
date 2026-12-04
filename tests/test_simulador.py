@@ -746,7 +746,7 @@ def test_aba_dados_mostra_alterado_em_na_hora_local():
 # ---------------------------------------------------------------------------------------------- API REST /v1 (ADR 0027)
 def test_versao_simulador_nao_sobe_antes_da_release():
     from simulador.api import VERSAO_SIMULADOR
-    assert VERSAO_SIMULADOR == "1.0.8"
+    assert VERSAO_SIMULADOR == "1.0.9"
 
 
 def test_config_modo_api_retrocompativel_e_sem_chave_no_json(tmp_path, monkeypatch):
@@ -784,7 +784,7 @@ def test_contrato_mapeamento_rest_url_external_id_e_envelope_completo():
     assert set(k.RECURSO_REST.keys()) == set(k.ORDEM)
     assert set(k.RECURSO_REST.values()) == set(k.RECURSOS_CADASTROS_REST)
     assert len(k.RECURSOS_CADASTROS_REST) == 10
-    assert set(k.RECURSOS_RETORNO_ERP.keys()) == {"pedidos", "pre-cadastros", "notas-fiscais"}
+    assert set(k.RECURSOS_RETORNO_ERP.keys()) == {"pedidos", "pre-cadastros", "notas-fiscais", "titulos"}
     assert k.RECURSOS_RETORNO_ERP["notas-fiscais"]["somente_leitura"] is True
 
     # RN-INF-24: prefixo ext: com URL-encoding seguro
@@ -1070,6 +1070,19 @@ def test_fluxo3_recebimento_delta_multipage_watermark_inativos_e_403_isolado(tmp
                 "detalhes": {"escopo_requerido": "notas-fiscais:ler"},
                 "request_id": "req_nf_403",
             })
+        if caminho.startswith("/titulos?"):
+            return Resposta(200, {
+                "itens": [{
+                    "id": "tit-1", "external_id": "TIT-EXT-1", "nota_id": "nf-1",
+                    "parcela": 1, "total_parcelas": 2, "vencimento": "2026-12-30",
+                    "valor_cents": 12500, "saldo_cents": 12500, "status": "aberto",
+                    "ambiente": "homologacao", "conta_como_real": False,
+                    "updated_at": "2026-12-04T10:03:00.000Z",
+                }],
+                "proximo_cursor": None,
+                "tem_mais": False,
+                "servidor_em": "2026-12-04T10:05:00.000Z",
+            })
         return Resposta(404, {})
 
     cli, calls = ClienteRestGravador.criar(monkeypatch, handler, chave=chave_secreta)
@@ -1080,9 +1093,10 @@ def test_fluxo3_recebimento_delta_multipage_watermark_inativos_e_403_isolado(tmp
     sinc = SincronizadorRecebimento(banco, cli, aviso=avisos.append, ao_erro_403=erros_403.append)
 
     res = sinc.rodada()
-    # Pedidos e pré-cadastros concluíram normalmente mesmo com 403 em notas-fiscais
+    # Pedidos, pré-cadastros e títulos concluíram normalmente mesmo com 403 em notas-fiscais
     assert res["resumo"]["pedidos"]["ok"] is True and res["resumo"]["pedidos"]["recebidos"] == 2
     assert res["resumo"]["pre-cadastros"]["ok"] is True and res["resumo"]["pre-cadastros"]["recebidos"] == 1
+    assert res["resumo"]["titulos"]["ok"] is True and res["resumo"]["titulos"]["recebidos"] == 1
     assert res["resumo"]["notas-fiscais"]["ok"] is False and res["resumo"]["notas-fiscais"]["http_status"] == 403
     assert res["bloqueados"] == ["notas-fiscais"]
     assert len(erros_403) == 1 and erros_403[0].escopo_requerido == "notas-fiscais:ler"
@@ -1091,6 +1105,8 @@ def test_fluxo3_recebimento_delta_multipage_watermark_inativos_e_403_isolado(tmp
     assert all("incluir_inativos=true" in c["caminho"] for c in calls)
     peds = {p["id"]: p for p in banco.listar_recebidos("pedidos_erp")}
     assert peds["ped-2"]["deletado_em"] == "2026-12-04T10:02:00.000Z"
+    tits = banco.listar_recebidos("titulos_erp")
+    assert len(tits) == 1 and tits[0]["external_id"] == "TIT-EXT-1" and tits[0]["valor_cents"] == 12500
 
     # Watermark da primeira página salvo e enviado na segunda rodada
     cur = banco.ler_cursor_recebimento(cli.destino, "pedidos")
@@ -1131,7 +1147,7 @@ def test_http_403_explicar_resposta_e_testar_permissoes_sem_vazamento(monkeypatc
     e3 = explicar_resposta(Resposta(403, {"codigo": "EMPRESA_INATIVA"}))
     assert e3.codigo == "EMPRESA_INATIVA" and "inativa" in e3.mensagem.lower()
 
-    # testar_permissoes sondando sinal + 13 recursos
+    # testar_permissoes sondando sinal + 14 recursos (10 cadastros + 4 retornos incluindo titulos)
     def handler(metodo, caminho, _corpo, _idem, _extras):
         if metodo == "POST" and caminho == "/sinal":
             return Resposta(200, {"ok": True})
@@ -1142,8 +1158,8 @@ def test_http_403_explicar_resposta_e_testar_permissoes_sem_vazamento(monkeypatc
     cli, _ = ClienteRestGravador.criar(monkeypatch, handler, chave=chave_secreta)
     diag = cli.testar_permissoes()
     assert diag["sinal_ok"] is True
-    assert len(diag["permissoes"]) == 13
-    assert sum(1 for p in diag["permissoes"] if p["liberado"]) == 12
+    assert len(diag["permissoes"]) == 14
+    assert sum(1 for p in diag["permissoes"] if p["liberado"]) == 13
     assert len(diag["erros_403"]) == 1 and diag["erros_403"][0].escopo_requerido == "notas-fiscais:ler"
     assert chave_secreta not in json.dumps([p["situacao"] for p in diag["permissoes"]])
 
@@ -1168,7 +1184,7 @@ def test_migracao_sqlite_v107_preserva_tudo_e_cria_tabelas_rest(tmp_path):
     for _ in range(2):
         banco = Banco(caminho)
         tabelas = {r["name"] for r in banco.con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        assert {"pedidos_erp", "pre_cadastros_erp", "notas_fiscais_erp", "cursores_recebimento"} <= tabelas
+        assert {"pedidos_erp", "pre_cadastros_erp", "notas_fiscais_erp", "titulos_erp", "cursores_recebimento"} <= tabelas
         cols_hist = {r["name"] for r in banco.con.execute("PRAGMA table_info(historico)")}
         assert {"operacao", "recurso_rest", "http_status"} <= cols_hist
         assert banco.linhas("vendedor")[0]["external_id"] == "V-107"
@@ -1214,7 +1230,7 @@ def test_esperar_usa_prefixo_do_cliente_em_erro_403_legado(monkeypatch):
     from simulador import config
     from simulador.api import ClienteApi, VERSAO_SIMULADOR
 
-    assert VERSAO_SIMULADOR == "1.0.8"
+    assert VERSAO_SIMULADOR == "1.0.9"
     assert not hasattr(ClienteApi, "testar_conexao_e_permissoes")
 
     def handler(metodo, caminho, _corpo, _idem, _extras):
@@ -1231,4 +1247,130 @@ def test_esperar_usa_prefixo_do_cliente_em_erro_403_legado(monkeypatch):
     assert len(erros_403) == 1
     assert erros_403[0].endpoint == "GET /v1/entrada/lotes/lote-leg-403"
     assert not hasattr(sinc, "_ultimo_cursor_enviado")
+
+
+def test_catalogo_101_endpoints_completo_e_exemplos_validos():
+    from simulador import endpoints as ep
+
+    assert len(ep.CATALOGO_ENDPOINTS_REST) == 101
+    assert len(ep.ENDPOINTS_POR_ID) == 101
+    assert len({e.caminho_completo for e in ep.CATALOGO_ENDPOINTS_REST}) == 51
+    assert sum(1 for e in ep.CATALOGO_ENDPOINTS_REST if e.eh_leitura) == 36
+    assert all(e.metodo == "GET" and e.somente_leitura for e in ep.CATALOGO_ENDPOINTS_REST if e.recurso == "notas-fiscais")
+
+    banco = Banco(":memory:")
+    banco.importar_pasta(RAIZ / "mockup-data")
+    for spec in ep.CATALOGO_ENDPOINTS_REST:
+        params, query, corpo = ep.gerar_exemplo_endpoint(spec, banco=banco, sufixo_sim="TST01")
+        caminho_res = ep.montar_caminho_endpoint(spec, params=params, query=query)
+        assert "{" not in caminho_res and "}" not in caminho_res
+        if spec.tem_corpo:
+            assert isinstance(corpo, dict), spec.id
+            json.dumps(corpo, ensure_ascii=False)
+        else:
+            assert corpo is None, spec.id
+
+
+def test_simulador_endpoints_leitura_36_e_ciclo_completo_101(tmp_path, monkeypatch):
+    from simulador import endpoints as ep
+    from simulador.api import SimuladorEndpoints
+
+    chave_secreta = "mk_live_SEGREDO_BATERIA_101_NAO_VAZAR"
+    xml_exemplo = '<?xml version="1.0" encoding="UTF-8"?><nfeProc><NFe/></nfeProc>'
+    pdf_exemplo = b"%PDF-1.4\n%DANFE SIMULADO\n%%EOF"
+
+    def handler(metodo, caminho, corpo, idem, extras):
+        if metodo == "GET" and caminho == "/openapi.json":
+            return Resposta(200, {"openapi": "3.1.0", "paths": {}}, {"Content-Type": "application/json"}, latencia_ms=12)
+        if metodo == "GET" and caminho.endswith("/xml"):
+            return Resposta(200, None, {"Content-Type": "application/xml", "X-Request-Id": "req_xml_1"}, texto=xml_exemplo, conteudo_bytes=xml_exemplo.encode("utf-8"), content_type="application/xml", latencia_ms=25)
+        if metodo == "GET" and caminho.endswith("/danfe"):
+            return Resposta(200, None, {"Content-Type": "application/pdf", "X-Request-Id": "req_pdf_1"}, texto="", conteudo_bytes=pdf_exemplo, content_type="application/pdf", latencia_ms=40)
+        if metodo == "POST" and caminho.endswith("/confirmar-inativacao"):
+            return Resposta(412, {"codigo": "PRECONDICAO_NAO_ATENDIDA", "mensagem": "Sem token de trava 30%", "request_id": "req_412"})
+        if metodo == "POST" and "/lotes" in caminho:
+            assert idem
+            return Resposta(202, {"lote_id": "00000000-0000-4000-8000-000000009999", "status": "recebido"})
+        if metodo == "POST" and caminho == "/titulos":
+            return Resposta(403, {"codigo": "ESCOPO_INSUFICIENTE", "detalhes": {"escopo_requerido": "titulos:escrever"}, "request_id": "req_tit_403"})
+        if metodo == "POST":
+            return Resposta(201, {"id": "00000000-0000-4000-8000-000000001234", "external_id": (corpo or {}).get("external_id", "SIM")})
+        if metodo == "GET" and "?" in caminho:
+            return Resposta(200, {"itens": [{"id": "00000000-0000-4000-8000-000000005555", "external_id": "EXT-MOCK-1"}], "tem_mais": False})
+        return Resposta(200, {"id": "00000000-0000-4000-8000-000000005555", "ok": True})
+
+    cli, calls = ClienteRestGravador.criar(monkeypatch, handler, chave=chave_secreta)
+    caminho_db = tmp_path / "bateria101.sqlite3"
+    banco = Banco(caminho_db)
+    erros_403 = []
+    sim = SimuladorEndpoints(banco, cli, ao_erro_403=erros_403.append)
+
+    # Bateria de leitura (36 GETs)
+    res_get = sim.simular_todos(somente_leitura=True)
+    assert res_get["total"] == 36 and res_get["esperado"] == 36
+    assert res_get["sucesso_2xx"] == 36 and res_get["erros"] == 0
+
+    # Bateria completa (todos os 101 endpoints)
+    res_full = sim.simular_todos(somente_leitura=False)
+    assert res_full["total"] == 101 and res_full["esperado"] == 101
+    assert len({r.spec.id for r in res_full["resultados"]}) == 101
+    assert res_full["sucesso_2xx"] == 99
+    assert res_full["bloqueado_403"] == 1
+    assert res_full["pre_condicao"] == 1
+    assert res_full["erros"] == 0
+    assert len(erros_403) == 1 and erros_403[0].escopo_requerido == "titulos:escrever"
+
+    # Confere XML e PDF na bateria
+    res_xml = next(r for r in res_full["resultados"] if r.spec.id == "GET /v1/notas-fiscais/{id}/xml")
+    res_pdf = next(r for r in res_full["resultados"] if r.spec.id == "GET /v1/notas-fiscais/{id}/danfe")
+    assert res_xml.ok and "<nfeProc>" in res_xml.resposta.texto
+    assert res_pdf.ok and res_pdf.resposta.conteudo_bytes.startswith(b"%PDF-1.4")
+
+    # Histórico filtra simulações e nunca grava a chave
+    hist_sim = banco.historico(limite=300, operacao="simulacao")
+    assert len(hist_sim) == 137  # 36 + 101
+    banco.con.close()
+    assert chave_secreta.encode() not in caminho_db.read_bytes()
+
+    # RN-INF-19: bloqueia tentativa forçada de escrita em notas-fiscais
+    spec_invalida = ep.EspecificacaoEndpoint("POST", "/notas-fiscais", "notas-fiscais", "notas-fiscais:escrever", "faturamento", "Proibido")
+    with pytest.raises(ValueError, match="RN-INF-19"):
+        SimuladorEndpoints(Banco(":memory:"), cli).executar(spec_invalida)
+
+
+def test_cliente_api_metodos_novos_e_decodificacao_xml_pdf(monkeypatch):
+    from simulador.api import ClienteApi
+
+    cli_dec = ClienteApi("https://erp.exemplo.invalid", "bancocliente", "chave-ficticia")
+    r_xml = cli_dec._interpretar_resposta(200, b"<nfeProc/>", {"Content-Type": "application/xml; charset=utf-8"}, 15)
+    assert r_xml.content_type == "application/xml" and r_xml.texto == "<nfeProc/>" and r_xml.json is None
+    r_pdf = cli_dec._interpretar_resposta(200, b"%PDF-1.4\x00\xff", {"Content-Type": "application/pdf"}, 20)
+    assert r_pdf.content_type == "application/pdf" and r_pdf.conteudo_bytes.startswith(b"%PDF-1.4") and r_pdf.json is None
+
+    def handler(metodo, caminho, corpo, idem, extras):
+        return Resposta(200, {"metodo": metodo, "caminho": caminho, "idem": bool(idem), "extras": extras or {}})
+
+    cli, calls = ClienteRestGravador.criar(monkeypatch, handler)
+    assert cli.openapi().json["caminho"] == "/openapi.json"
+    assert cli.obter_unitario("produto", "PRO/1").json["caminho"] == "/produtos/ext:PRO%2F1"
+    assert cli.listar_unidades_produto("PRO/1").json["caminho"] == "/produtos/ext:PRO%2F1/unidades?incluir_inativos=true"
+    assert cli.criar_pedido({"origem": "bko"}).json["idem"] is True
+    assert cli.obter_pedido("ped-1").json["caminho"] == "/pedidos/ped-1"
+    assert cli.inativar_pedido("ped-1").json["caminho"] == "/pedidos/ped-1"
+    assert cli.obter_retorno_pedido("ped-1").json["caminho"] == "/pedidos/ped-1/retorno"
+    assert cli.criar_pre_cadastro({"razao_social": "Oficina"}).json["idem"] is True
+    assert cli.obter_pre_cadastro("pre-1").json["caminho"] == "/pre-cadastros/pre-1"
+    assert cli.atualizar_pre_cadastro("pre-1", {"status": "recusado", "motivo": "Teste"}).json["caminho"] == "/pre-cadastros/pre-1"
+    assert cli.inativar_pre_cadastro("pre-1").json["caminho"] == "/pre-cadastros/pre-1"
+    assert cli.obter_nota_fiscal("nf-1").json["caminho"] == "/notas-fiscais/nf-1"
+    assert cli.listar_eventos_nota_fiscal("nf-1").json["caminho"] == "/notas-fiscais/nf-1/eventos"
+    assert cli.baixar_xml_nota_fiscal("nf-1").json["extras"]["Accept"] == "application/xml"
+    assert cli.baixar_danfe_nota_fiscal("nf-1").json["extras"]["Accept"] == "application/pdf"
+    assert cli.criar_titulo({"nota_id": "nf-1", "valor_cents": 100, "vencimento": "2026-12-30"}).json["idem"] is True
+    assert cli.obter_titulo("tit-1").json["caminho"] == "/titulos/tit-1"
+    assert cli.atualizar_titulo("tit-1", {"vencimento": "2027-01-10"}).json["caminho"] == "/titulos/tit-1"
+    assert cli.inativar_titulo("tit-1").json["caminho"] == "/titulos/tit-1"
+    assert cli.registrar_baixa_titulo("tit-1", {"valor_cents": 100}).json["idem"] is True
+    assert len(calls) == 20
+
 

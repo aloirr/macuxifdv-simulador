@@ -54,7 +54,7 @@ RECURSOS_CADASTROS_REST: tuple[str, ...] = (
     "produtos", "precos", "estoque", "clientes", "enderecos",
 )
 
-# Os 3 recursos de retorno do ERP (mão dupla, ADR 0027 §3.2 e §3.3.1).
+# Os 4 recursos operacionais / de retorno do ERP (mão dupla, ADR 0027 §3.2 e §3.3.1).
 RECURSOS_RETORNO_ERP: dict[str, dict[str, object]] = {
     "pedidos": {
         "tabela": "pedidos_erp",
@@ -77,6 +77,13 @@ RECURSOS_RETORNO_ERP: dict[str, dict[str, object]] = {
         "somente_leitura": True,  # RN-INF-19: imutabilidade fiscal absoluta
         "escopos": ("notas-fiscais:ler",),
     },
+    "titulos": {
+        "tabela": "titulos_erp",
+        "rotulo": "Títulos (ERP)",
+        "rotulo_curto": "Títulos",
+        "somente_leitura": False,
+        "escopos": ("titulos:ler", "titulos:escrever"),
+    },
 }
 
 TABELA_PARA_RECURSO_RETORNO: dict[str, str] = {
@@ -97,6 +104,7 @@ ROTULOS_RECURSOS_REST: dict[str, str] = {
     "pedidos": "Pedidos (ERP)",
     "pre-cadastros": "Pré-cadastros (ERP)",
     "notas-fiscais": "Notas fiscais (ERP)",
+    "titulos": "Títulos (ERP)",
 }
 
 COLUNAS_RETORNO: dict[str, list[str]] = {
@@ -111,6 +119,11 @@ COLUNAS_RETORNO: dict[str, list[str]] = {
     "notas_fiscais_erp": [
         "id", "pedido_id", "numero", "serie", "chave", "status", "ambiente",
         "conta_como_real", "valor_total_cents", "emitida_em", "atualizado_em",
+    ],
+    "titulos_erp": [
+        "id", "external_id", "nota_id", "parcela", "total_parcelas", "vencimento",
+        "valor_cents", "saldo_cents", "status", "ambiente", "conta_como_real",
+        "atualizado_em", "deletado_em",
     ],
 }
 

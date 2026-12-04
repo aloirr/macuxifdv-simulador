@@ -17,9 +17,10 @@ from uuid import uuid4
 
 from . import config
 from . import contrato as k
+from . import endpoints as ep
 from .banco import Banco, EnvioLote
 
-VERSAO_SIMULADOR = "1.0.8"
+VERSAO_SIMULADOR = "1.0.9"
 
 STATUS_FINAIS_LOTE = ("concluido", "concluido_com_erros", "falhou", "aguardando_confirmacao")
 
@@ -29,6 +30,10 @@ class Resposta:
     status: int
     json: dict | None
     cabecalhos: dict[str, str] = field(default_factory=dict)
+    texto: str = ""
+    conteudo_bytes: bytes = b""
+    content_type: str = ""
+    latencia_ms: int = 0
 
 
 @dataclass(frozen=True)
@@ -204,6 +209,31 @@ class ClienteApi:
                 f"{operacao} requer o modo API REST (/v1). Ative 'API REST (/v1)' na aba Empresa."
             )
 
+    def _interpretar_resposta(
+        self,
+        status: int,
+        bruto_bytes: bytes,
+        cab_resp: dict[str, str],
+        latencia_ms: int,
+    ) -> Resposta:
+        ct = ""
+        for chave_h, val_h in cab_resp.items():
+            if chave_h.lower() == "content-type":
+                ct = str(val_h).split(";", 1)[0].strip().lower()
+                break
+        if "pdf" in ct or "octet-stream" in ct:
+            return Resposta(status, None, cab_resp, texto="", conteudo_bytes=bruto_bytes, content_type=ct, latencia_ms=latencia_ms)
+        texto = bruto_bytes.decode("utf-8", errors="replace").strip() if bruto_bytes else ""
+        if "xml" in ct:
+            return Resposta(status, None, cab_resp, texto=texto, conteudo_bytes=bruto_bytes, content_type=ct, latencia_ms=latencia_ms)
+        if not texto:
+            return Resposta(status, None, cab_resp, texto="", conteudo_bytes=bruto_bytes, content_type=ct, latencia_ms=latencia_ms)
+        try:
+            dado_json = json.loads(texto)
+            return Resposta(status, dado_json, cab_resp, texto=texto, conteudo_bytes=bruto_bytes, content_type=ct or "application/json", latencia_ms=latencia_ms)
+        except ValueError:
+            return Resposta(status, None, cab_resp, texto=texto, conteudo_bytes=bruto_bytes, content_type=ct, latencia_ms=latencia_ms)
+
     def _chamar(
         self,
         metodo: str,
@@ -214,29 +244,30 @@ class ClienteApi:
     ) -> Resposta:
         dados = json.dumps(corpo, ensure_ascii=False).encode("utf-8") if corpo is not None else None
         cab = {
-            "Authorization": f"Bearer {self.chave}",
             "X-Macuxi-Conector-Id": self.conector_id,
             "Content-Type": "application/json",
             "User-Agent": f"macuxifdv-simulador/{VERSAO_SIMULADOR}",
         }
+        if self.chave:
+            cab["Authorization"] = f"Bearer {self.chave}"
         if idem:
             cab["Idempotency-Key"] = idem
         if cabecalhos_extras:
             cab.update(cabecalhos_extras)
         for tentativa in range(1, 5):
+            inicio = time.monotonic()
             req = urllib.request.Request(self.base + caminho, data=dados, headers=cab, method=metodo)
             try:
                 with urllib.request.urlopen(req, timeout=self.tempo_limite) as r:
-                    bruto = r.read().decode("utf-8").strip()
+                    bruto_bytes = r.read()
                     cab_resp = dict(r.headers.items()) if getattr(r, "headers", None) else {}
-                    return Resposta(r.status, json.loads(bruto) if bruto else None, cab_resp)
+                    lat_ms = max(0, int(round((time.monotonic() - inicio) * 1000)))
+                    return self._interpretar_resposta(r.status, bruto_bytes, cab_resp, lat_ms)
             except urllib.error.HTTPError as e:
                 cab_resp = dict(e.headers.items()) if getattr(e, "headers", None) else {}
-                try:
-                    bruto = e.read().decode("utf-8").strip()
-                    return Resposta(e.code, json.loads(bruto) if bruto else None, cab_resp)
-                except ValueError:
-                    return Resposta(e.code, None, cab_resp)
+                bruto_bytes = e.read()
+                lat_ms = max(0, int(round((time.monotonic() - inicio) * 1000)))
+                return self._interpretar_resposta(e.code, bruto_bytes, cab_resp, lat_ms)
             except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
                 if tentativa == 4:
                     raise ErroRede(f"sem conexão com o ERP ({type(e).__name__}: {getattr(e, 'reason', e)})") from None
@@ -362,6 +393,128 @@ class ClienteApi:
         chave_idem = idem or f"sim-cancelar-pedido-{uuid4().hex}"
         return self._chamar("POST", f"/pedidos/{seg}/cancelar", {"motivo": motivo}, idem=chave_idem)
 
+    # --------------------------------------------------------------------------------------------- Cobertura 101/101 REST
+    def openapi(self) -> Resposta:
+        self._exigir_rest("Especificação OpenAPI (GET /v1/openapi.json)")
+        return self._chamar("GET", "/openapi.json")
+
+    def obter_unitario(
+        self,
+        cadastro: str,
+        identificador: str,
+        produto_external_id: str | None = None,
+        usar_ext: bool = True,
+    ) -> Resposta:
+        self._exigir_rest("Consulta unitária (GET)")
+        if cadastro == "produto_unidade":
+            return self.listar_unidades_produto(produto_external_id or identificador, usar_ext=usar_ext)
+        rec = k.recurso_rest(cadastro)
+        seg = k.url_external_id(identificador) if usar_ext else identificador.strip()
+        return self._chamar("GET", f"/{rec}/{seg}")
+
+    def listar_unidades_produto(
+        self,
+        produto_id: str,
+        incluir_inativos: bool = True,
+        usar_ext: bool = True,
+    ) -> Resposta:
+        self._exigir_rest("Listar unidades do produto (GET)")
+        seg = k.url_external_id(produto_id) if usar_ext else produto_id.strip()
+        qs = urllib.parse.urlencode([("incluir_inativos", "true" if incluir_inativos else "false")])
+        return self._chamar("GET", f"/produtos/{seg}/unidades?{qs}")
+
+    def criar_pedido(self, payload: dict, idem: str | None = None) -> Resposta:
+        self._exigir_rest("Criação de pedido (POST /v1/pedidos)")
+        chave_idem = idem or f"sim-post-pedidos-{uuid4().hex}"
+        return self._chamar("POST", "/pedidos", payload, idem=chave_idem)
+
+    def obter_pedido(self, pedido_id: str, usar_ext: bool = False) -> Resposta:
+        self._exigir_rest("Consulta de pedido (GET /v1/pedidos/{id})")
+        seg = k.url_external_id(pedido_id) if usar_ext else pedido_id.strip()
+        return self._chamar("GET", f"/pedidos/{seg}")
+
+    def inativar_pedido(self, pedido_id: str, usar_ext: bool = False) -> Resposta:
+        self._exigir_rest("Inativação lógica de pedido (DELETE /v1/pedidos/{id})")
+        seg = k.url_external_id(pedido_id) if usar_ext else pedido_id.strip()
+        return self._chamar("DELETE", f"/pedidos/{seg}")
+
+    def obter_retorno_pedido(self, pedido_id: str, usar_ext: bool = False) -> Resposta:
+        self._exigir_rest("Retorno de faturamento do pedido (GET /v1/pedidos/{id}/retorno)")
+        seg = k.url_external_id(pedido_id) if usar_ext else pedido_id.strip()
+        return self._chamar("GET", f"/pedidos/{seg}/retorno")
+
+    def criar_pre_cadastro(self, payload: dict, idem: str | None = None) -> Resposta:
+        self._exigir_rest("Criação de pré-cadastro (POST /v1/pre-cadastros)")
+        chave_idem = idem or f"sim-post-pre-cadastros-{uuid4().hex}"
+        return self._chamar("POST", "/pre-cadastros", payload, idem=chave_idem)
+
+    def obter_pre_cadastro(self, pre_id: str, usar_ext: bool = False) -> Resposta:
+        self._exigir_rest("Consulta de pré-cadastro (GET /v1/pre-cadastros/{id})")
+        seg = k.url_external_id(pre_id) if usar_ext else pre_id.strip()
+        return self._chamar("GET", f"/pre-cadastros/{seg}")
+
+    def atualizar_pre_cadastro(self, pre_id: str, payload: dict, usar_ext: bool = False) -> Resposta:
+        self._exigir_rest("Atualização parcial de pré-cadastro (PATCH /v1/pre-cadastros/{id})")
+        seg = k.url_external_id(pre_id) if usar_ext else pre_id.strip()
+        return self._chamar("PATCH", f"/pre-cadastros/{seg}", payload)
+
+    def inativar_pre_cadastro(self, pre_id: str, usar_ext: bool = False) -> Resposta:
+        self._exigir_rest("Inativação lógica de pré-cadastro (DELETE /v1/pre-cadastros/{id})")
+        seg = k.url_external_id(pre_id) if usar_ext else pre_id.strip()
+        return self._chamar("DELETE", f"/pre-cadastros/{seg}")
+
+    def obter_nota_fiscal(self, nota_id: str, usar_ext: bool = False) -> Resposta:
+        self._exigir_rest("Consulta de nota fiscal (GET /v1/notas-fiscais/{id})")
+        seg = k.url_external_id(nota_id) if usar_ext else nota_id.strip()
+        return self._chamar("GET", f"/notas-fiscais/{seg}")
+
+    def listar_eventos_nota_fiscal(self, nota_id: str, usar_ext: bool = False) -> Resposta:
+        self._exigir_rest("Eventos fiscais da NF-e (GET /v1/notas-fiscais/{id}/eventos)")
+        seg = k.url_external_id(nota_id) if usar_ext else nota_id.strip()
+        return self._chamar("GET", f"/notas-fiscais/{seg}/eventos")
+
+    def baixar_xml_nota_fiscal(self, nota_id: str, usar_ext: bool = False) -> Resposta:
+        self._exigir_rest("Download XML NF-e (GET /v1/notas-fiscais/{id}/xml)")
+        seg = k.url_external_id(nota_id) if usar_ext else nota_id.strip()
+        return self._chamar("GET", f"/notas-fiscais/{seg}/xml", cabecalhos_extras={"Accept": "application/xml"})
+
+    def baixar_danfe_nota_fiscal(self, nota_id: str, usar_ext: bool = False) -> Resposta:
+        self._exigir_rest("Download DANFE PDF (GET /v1/notas-fiscais/{id}/danfe)")
+        seg = k.url_external_id(nota_id) if usar_ext else nota_id.strip()
+        return self._chamar("GET", f"/notas-fiscais/{seg}/danfe", cabecalhos_extras={"Accept": "application/pdf"})
+
+    def criar_titulo(self, payload: dict, idem: str | None = None) -> Resposta:
+        self._exigir_rest("Criação/upsert de título (POST /v1/titulos)")
+        chave_idem = idem or f"sim-post-titulos-{uuid4().hex}"
+        return self._chamar("POST", "/titulos", payload, idem=chave_idem)
+
+    def obter_titulo(self, titulo_id: str, usar_ext: bool = False) -> Resposta:
+        self._exigir_rest("Consulta de título (GET /v1/titulos/{id})")
+        seg = k.url_external_id(titulo_id) if usar_ext else titulo_id.strip()
+        return self._chamar("GET", f"/titulos/{seg}")
+
+    def atualizar_titulo(self, titulo_id: str, payload: dict, usar_ext: bool = False) -> Resposta:
+        self._exigir_rest("Atualização parcial de título (PATCH /v1/titulos/{id})")
+        seg = k.url_external_id(titulo_id) if usar_ext else titulo_id.strip()
+        return self._chamar("PATCH", f"/titulos/{seg}", payload)
+
+    def inativar_titulo(self, titulo_id: str, usar_ext: bool = False) -> Resposta:
+        self._exigir_rest("Cancelamento lógico de título (DELETE /v1/titulos/{id})")
+        seg = k.url_external_id(titulo_id) if usar_ext else titulo_id.strip()
+        return self._chamar("DELETE", f"/titulos/{seg}")
+
+    def registrar_baixa_titulo(
+        self,
+        titulo_id: str,
+        payload: dict,
+        idem: str | None = None,
+        usar_ext: bool = False,
+    ) -> Resposta:
+        self._exigir_rest("Baixa externa de título (POST /v1/titulos/{id}/baixas)")
+        seg = k.url_external_id(titulo_id) if usar_ext else titulo_id.strip()
+        chave_idem = idem or f"sim-baixa-titulo-{uuid4().hex}"
+        return self._chamar("POST", f"/titulos/{seg}/baixas", payload, idem=chave_idem)
+
     # --------------------------------------------------------------------------------------------- Fluxo 3: Mão dupla
     def listar_delta(
         self,
@@ -385,7 +538,7 @@ class ClienteApi:
 
     # --------------------------------------------------------------------------------------------- Diagnóstico
     def testar_permissoes(self) -> dict:
-        """Valida sinal de vida e sonda permissões de leitura nos 10 cadastros + 3 recursos de retorno."""
+        """Valida sinal de vida e sonda permissões de leitura nos 10 cadastros + 4 recursos de retorno."""
         r_sinal = self.sinal()
         if self.modo_api != config.MODO_REST_V1 or r_sinal.status != 200:
             erro_sinal = None if r_sinal.status == 200 else explicar_resposta(
@@ -958,3 +1111,328 @@ class SincronizadorRecebimento:
                 if r.get("erro") is not None:
                     erros.append(r["erro"])
         return {"resumo": resumo, "bloqueados": bloqueados, "erros": erros}
+
+
+@dataclass(frozen=True)
+class ResultadoSimulacaoEndpoint:
+    spec: ep.EspecificacaoEndpoint
+    caminho_resolvido: str
+    url_final: str
+    resposta: Resposta
+    ok: bool
+    latencia_ms: int
+    request_id: str = ""
+    erro: ErroAmigavel | None = None
+    resumo_conteudo: str = ""
+
+
+@dataclass
+class SimuladorEndpoints:
+    """Executa qualquer um dos 101 endpoints oficiais do OpenAPI v1 (individual ou bateria completa)."""
+    banco: Banco
+    cliente: ClienteApi
+    ao_erro_403: Callable[[ErroAmigavel], None] | None = None
+    cancelado: bool = field(default=False)
+
+    def _acao_escopo(self, spec: ep.EspecificacaoEndpoint) -> str:
+        if ":" in spec.escopo:
+            return spec.escopo.split(":", 1)[1]
+        return "ler" if spec.metodo == "GET" else "escrever"
+
+    def executar(
+        self,
+        spec: ep.EspecificacaoEndpoint,
+        params: dict[str, str] | None = None,
+        query: str = "",
+        corpo: dict | None = None,
+        cabecalhos_extras: dict[str, str] | None = None,
+        idem: str | None = None,
+        gravar_historico: bool = True,
+    ) -> ResultadoSimulacaoEndpoint:
+        if spec.recurso == "notas-fiscais" and spec.metodo != "GET":
+            raise ValueError("Notas fiscais são estritamente somente leitura pela RN-INF-19 (escrita proibida).")
+        if not spec.publico:
+            self.cliente._exigir_rest(f"Simulação de endpoint ({spec.id})")
+
+        caminho_rel = ep.montar_caminho_endpoint(spec, params=params, query=query)
+        chave_idem = idem
+        if not chave_idem and spec.idempotencia == "obrigatoria":
+            chave_idem = f"sim-ep-{spec.recurso}-{uuid4().hex}"
+        extras = dict(cabecalhos_extras or {})
+        if spec.tipo_resposta == "xml":
+            extras.setdefault("Accept", "application/xml")
+        elif spec.tipo_resposta == "pdf":
+            extras.setdefault("Accept", "application/pdf")
+
+        inicio = time.monotonic()
+        r = self.cliente._chamar(
+            spec.metodo,
+            caminho_rel,
+            corpo if spec.tem_corpo else None,
+            idem=chave_idem,
+            cabecalhos_extras=extras or None,
+        )
+        lat_ms = r.latencia_ms if r.latencia_ms > 0 else max(0, int(round((time.monotonic() - inicio) * 1000)))
+        endpoint_txt = f"{spec.metodo} {k.PREFIXO_REST}{caminho_rel.split('?', 1)[0]}"
+        url_final = f"{self.cliente.base_url}{k.PREFIXO_REST}{caminho_rel}"
+        req_id = ""
+        if isinstance(r.json, dict) and r.json.get("request_id"):
+            req_id = str(r.json["request_id"])
+        else:
+            req_id = _cabecalho(r, "X-Request-Id")
+
+        ok = 200 <= r.status < 300
+        erro: ErroAmigavel | None = None
+        if not ok:
+            erro = explicar_resposta(
+                r,
+                recurso=spec.recurso,
+                acao=self._acao_escopo(spec),
+                endpoint=endpoint_txt,
+                conector_id=self.cliente.conector_id,
+                chave_prefixo=config.prefixo(self.cliente.chave),
+            )
+            if r.status == 403 and self.ao_erro_403:
+                self.ao_erro_403(erro)
+
+        resumo = ""
+        if spec.tipo_resposta == "pdf" and ok:
+            resumo = f"PDF DANFE ({len(r.conteudo_bytes)} bytes)"
+        elif spec.tipo_resposta == "xml" and ok:
+            resumo = f"XML NF-e ({len(r.conteudo_bytes) or len(r.texto.encode('utf-8'))} bytes)"
+        elif isinstance(r.json, dict):
+            if "itens" in r.json and isinstance(r.json["itens"], list):
+                resumo = f"{len(r.json['itens'])} item(ns)"
+            elif r.json.get("lote_id"):
+                resumo = f"lote {str(r.json['lote_id'])[:12]}"
+            elif r.json.get("id"):
+                resumo = f"id {str(r.json['id'])[:16]}"
+            elif r.json.get("openapi"):
+                resumo = f"OpenAPI {r.json['openapi']}"
+
+        if gravar_historico:
+            ref_id = req_id
+            if isinstance(r.json, dict):
+                ref_id = str(r.json.get("lote_id") or r.json.get("id") or req_id)
+            status_hist = (
+                "ok"
+                if ok
+                else ((erro.codigo if erro and erro.codigo else f"http_{r.status}").lower())
+            )
+            detalhe_hist = f"{lat_ms} ms" + (f" · {resumo}" if resumo else "")
+            if erro:
+                detalhe_hist = erro.mensagem
+            self.banco.registrar_operacao_rest(
+                cadastro=spec.recurso,
+                operacao=f"simulacao_{spec.metodo.lower()}",
+                recurso_rest=endpoint_txt,
+                status=status_hist,
+                http_status=r.status,
+                lote_id=ref_id,
+                recebidas=1,
+                novas=1 if r.status == 201 else 0,
+                atualizadas=1 if ok and spec.metodo in ("PATCH", "PUT", "DELETE") else 0,
+                com_erro=0 if ok else 1,
+                detalhe=detalhe_hist,
+            )
+
+        return ResultadoSimulacaoEndpoint(
+            spec=spec,
+            caminho_resolvido=f"{k.PREFIXO_REST}{caminho_rel}",
+            url_final=url_final,
+            resposta=r,
+            ok=ok,
+            latencia_ms=lat_ms,
+            request_id=req_id,
+            erro=erro,
+            resumo_conteudo=resumo,
+        )
+
+    def _ordem_bateria(self, somente_leitura: bool) -> list[ep.EspecificacaoEndpoint]:
+        if somente_leitura:
+            # Garante que os GETs de listagem rodem antes dos GETs por /{id} para descobrir IDs reais.
+            gets = [e for e in ep.CATALOGO_ENDPOINTS_REST if e.eh_leitura]
+            gets.sort(key=lambda e: (1 if e.parametros_caminho else 0, ep.CATALOGO_ENDPOINTS_REST.index(e)))
+            return gets
+
+        # Ciclo completo dos 101 endpoints em ordem segura (cria SIM-* -> consulta -> edita -> lote -> limpa com DELETE).
+        ordem: list[ep.EspecificacaoEndpoint] = [
+            ep.buscar_endpoint("GET", "/v1/openapi.json"),
+            ep.buscar_endpoint("POST", "/v1/sinal"),
+        ]
+        # 10 cadastros: POST -> GET lista -> GET {id} -> PATCH -> PUT -> POST /lotes -> (unidades se produto)
+        deletes_finais: list[ep.EspecificacaoEndpoint] = []
+        for rec in k.RECURSOS_CADASTROS_REST:
+            ordem.extend([
+                ep.buscar_endpoint("POST", f"/v1/{rec}"),
+                ep.buscar_endpoint("GET", f"/v1/{rec}"),
+                ep.buscar_endpoint("GET", f"/v1/{rec}/{{id}}"),
+                ep.buscar_endpoint("PATCH", f"/v1/{rec}/{{id}}"),
+                ep.buscar_endpoint("PUT", f"/v1/{rec}/{{id}}"),
+                ep.buscar_endpoint("POST", f"/v1/{rec}/lotes"),
+            ])
+            if rec == "produtos":
+                ordem.extend([
+                    ep.buscar_endpoint("POST", "/v1/produtos/{id}/unidades"),
+                    ep.buscar_endpoint("GET", "/v1/produtos/{id}/unidades"),
+                    ep.buscar_endpoint("DELETE", "/v1/produtos/{id}/unidades/{unidade_id}"),
+                ])
+            deletes_finais.append(ep.buscar_endpoint("DELETE", f"/v1/{rec}/{{id}}"))
+
+        # Lotes e Cursores
+        ordem.extend([
+            ep.buscar_endpoint("GET", "/v1/cursores/{entidade}"),
+            ep.buscar_endpoint("GET", "/v1/lotes/{id}"),
+            ep.buscar_endpoint("POST", "/v1/lotes/{id}/confirmar-inativacao"),
+        ])
+
+        # Pedidos (7)
+        ordem.extend([
+            ep.buscar_endpoint("GET", "/v1/pedidos"),
+            ep.buscar_endpoint("POST", "/v1/pedidos"),
+            ep.buscar_endpoint("GET", "/v1/pedidos/{id}"),
+            ep.buscar_endpoint("GET", "/v1/pedidos/{id}/retorno"),
+            ep.buscar_endpoint("PATCH", "/v1/pedidos/{id}"),
+            ep.buscar_endpoint("POST", "/v1/pedidos/{id}/cancelar"),
+            ep.buscar_endpoint("DELETE", "/v1/pedidos/{id}"),
+        ])
+
+        # Pré-cadastros (5)
+        ordem.extend([
+            ep.buscar_endpoint("GET", "/v1/pre-cadastros"),
+            ep.buscar_endpoint("POST", "/v1/pre-cadastros"),
+            ep.buscar_endpoint("GET", "/v1/pre-cadastros/{id}"),
+            ep.buscar_endpoint("PATCH", "/v1/pre-cadastros/{id}"),
+            ep.buscar_endpoint("DELETE", "/v1/pre-cadastros/{id}"),
+        ])
+
+        # Notas fiscais (5 — somente leitura RN-INF-19)
+        ordem.extend([
+            ep.buscar_endpoint("GET", "/v1/notas-fiscais"),
+            ep.buscar_endpoint("GET", "/v1/notas-fiscais/{id}"),
+            ep.buscar_endpoint("GET", "/v1/notas-fiscais/{id}/eventos"),
+            ep.buscar_endpoint("GET", "/v1/notas-fiscais/{id}/xml"),
+            ep.buscar_endpoint("GET", "/v1/notas-fiscais/{id}/danfe"),
+        ])
+
+        # Títulos a receber (6)
+        ordem.extend([
+            ep.buscar_endpoint("GET", "/v1/titulos"),
+            ep.buscar_endpoint("POST", "/v1/titulos"),
+            ep.buscar_endpoint("GET", "/v1/titulos/{id}"),
+            ep.buscar_endpoint("PATCH", "/v1/titulos/{id}"),
+            ep.buscar_endpoint("POST", "/v1/titulos/{id}/baixas"),
+            ep.buscar_endpoint("DELETE", "/v1/titulos/{id}"),
+        ])
+
+        # Limpeza dos cadastros de teste na ordem reversa de dependência
+        ordem.extend(reversed(deletes_finais))
+        return ordem
+
+    def _atualizar_contexto(
+        self,
+        ctx: dict[str, str],
+        spec: ep.EspecificacaoEndpoint,
+        res: ResultadoSimulacaoEndpoint,
+    ) -> None:
+        corpo = res.resposta.json if isinstance(res.resposta.json, dict) else {}
+        if not corpo:
+            return
+        if corpo.get("lote_id"):
+            ctx["lote_id"] = str(corpo["lote_id"])
+        itens = corpo.get("itens") if isinstance(corpo.get("itens"), list) else []
+        primeiro = itens[0] if itens and isinstance(itens[0], dict) else {}
+
+        if spec.recurso == "filiais" and (corpo.get("id") or primeiro.get("id")):
+            ctx.setdefault("filial_id", str(corpo.get("id") or primeiro.get("id")))
+        if spec.recurso == "clientes" and (corpo.get("id") or primeiro.get("id")):
+            ctx.setdefault("cliente_id", str(corpo.get("id") or primeiro.get("id")))
+        if spec.recurso == "produtos" and not spec.caminho.endswith("/unidades"):
+            if corpo.get("id") or primeiro.get("id"):
+                ctx.setdefault("produto_id", str(corpo.get("id") or primeiro.get("id")))
+            if primeiro.get("external_id"):
+                ctx.setdefault("produto_external_id", str(primeiro["external_id"]))
+        if spec.recurso == "pedidos":
+            if corpo.get("id"):
+                ctx["pedido_id"] = str(corpo["id"])
+            elif primeiro.get("id"):
+                ctx.setdefault("pedido_id", str(primeiro["id"]))
+        if spec.recurso == "pre-cadastros":
+            if corpo.get("id"):
+                ctx["pre_cadastro_id"] = str(corpo["id"])
+            elif primeiro.get("id"):
+                ctx.setdefault("pre_cadastro_id", str(primeiro["id"]))
+        if spec.recurso == "notas-fiscais":
+            if primeiro.get("id"):
+                ctx.setdefault("nota_id", str(primeiro["id"]))
+        if spec.recurso == "titulos":
+            if corpo.get("id"):
+                ctx["titulo_id"] = str(corpo["id"])
+            elif primeiro.get("id"):
+                ctx.setdefault("titulo_id", str(primeiro["id"]))
+
+    def simular_todos(
+        self,
+        somente_leitura: bool = True,
+        ao_progresso: Callable[[ResultadoSimulacaoEndpoint, int, int], None] | None = None,
+    ) -> dict:
+        """Executa todos os endpoints (31 GETs em modo leitura, ou todos os 101 no ciclo completo)."""
+        inicio = time.monotonic()
+        fila_specs = self._ordem_bateria(somente_leitura)
+        total = len(fila_specs)
+        sufixo = f"SIM{uuid4().hex[:6].upper()}"
+        ctx: dict[str, str] = {}
+        resultados: list[ResultadoSimulacaoEndpoint] = []
+        erros_403: list[ErroAmigavel] = []
+        sucesso = 0
+        pre_condicao = 0
+        falhas = 0
+
+        for idx, spec in enumerate(fila_specs, start=1):
+            if self.cancelado:
+                break
+            params, query, corpo = ep.gerar_exemplo_endpoint(
+                spec,
+                banco=self.banco,
+                conector_id=self.cliente.conector_id,
+                versao_simulador=VERSAO_SIMULADOR,
+                sufixo_sim=None if somente_leitura else sufixo,
+                contexto=ctx,
+            )
+            if not somente_leitura and spec.cadastro_local and spec.cadastro_local in ep.RECURSO_PARA_CADASTRO_LOCAL.values():
+                if spec.metodo == "POST" and not spec.caminho.endswith("/lotes") and isinstance(corpo, dict) and corpo.get("external_id"):
+                    ctx[f"{spec.cadastro_local}_external_id"] = str(corpo["external_id"])
+            if not somente_leitura and spec.cadastro_local == "produto_unidade" and spec.metodo == "POST" and isinstance(corpo, dict) and corpo.get("external_id"):
+                ctx["unidade_external_id"] = str(corpo["external_id"])
+
+            res = self.executar(spec, params=params, query=query, corpo=corpo)
+            resultados.append(res)
+            self._atualizar_contexto(ctx, spec, res)
+
+            if res.ok:
+                sucesso += 1
+            elif res.resposta.status == 403:
+                if res.erro:
+                    erros_403.append(res.erro)
+            elif res.resposta.status in (404, 409, 412, 422):
+                pre_condicao += 1
+            else:
+                falhas += 1
+
+            if ao_progresso:
+                ao_progresso(res, idx, total)
+
+        duracao_ms = max(0, int(round((time.monotonic() - inicio) * 1000)))
+        return {
+            "modo": "leitura" if somente_leitura else "completo",
+            "total": len(resultados),
+            "esperado": total,
+            "sucesso_2xx": sucesso,
+            "bloqueado_403": len(erros_403),
+            "pre_condicao": pre_condicao,
+            "erros": falhas,
+            "duracao_ms": duracao_ms,
+            "resultados": resultados,
+            "erros_403": erros_403,
+        }
+
