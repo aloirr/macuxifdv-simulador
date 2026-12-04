@@ -458,8 +458,6 @@ class ClienteApi:
             "erro_sinal": None,
         }
 
-    testar_conexao_e_permissoes = testar_permissoes
-
 
 # Alias retrocompatível com o código e testes anteriores
 ClienteEntrada = ClienteApi
@@ -640,7 +638,7 @@ class Sincronizador:
                 return {"lote_id": lote_id, "status": "cancelado_no_simulador"}
             r = self.cliente.lote(lote_id)
             if r.status in (401, 403, 404):
-                endpoint = f"GET /v1/lotes/{lote_id}"
+                endpoint = f"GET {getattr(self.cliente, 'prefixo', '/v1')}/lotes/{lote_id}"
                 erro = self._notificar_erro(r, cad, "lote", endpoint) if cad else explicar_resposta(r, endpoint=endpoint)
                 return {"lote_id": lote_id, "status": "consulta_recusada", "detalhe": erro.mensagem, "http_status": r.status}
             if r.status == 200 and isinstance(r.json, dict) and r.json.get("status") in STATUS_FINAIS_LOTE:
@@ -656,13 +654,14 @@ class Sincronizador:
         rotulo = k.ROTULOS[cad]
         endpoint_lote = self._endpoint_lote(cad)
         parte = 0
+        ultimo_cursor_enviado: dict | None = None
         sessao_atual = sessao_id or (str(uuid4()) if modo == "completo" else None)
 
         while not self.cancelado:
             envio = self.banco.ler_envio(destino, cad)
             if envio is None or envio.corpo is None:
                 if modo == "completo":
-                    cursor = None if parte == 0 else self._ultimo_cursor_enviado
+                    cursor = None if parte == 0 else ultimo_cursor_enviado
                 else:
                     r = self.cliente.cursor(cad)
                     if r.status != 200:
@@ -687,9 +686,9 @@ class Sincronizador:
                 sessao = None
                 if modo == "completo":
                     parte += 1
-                    restantes = self.banco.pendentes(cad, {"alterado_em": linhas[-1]["alterado_em"], "external_id": linhas[-1]["external_id"]})
+                    ultimo_cursor_enviado = {"alterado_em": linhas[-1]["alterado_em"], "external_id": linhas[-1]["external_id"]}
+                    restantes = self.banco.pendentes(cad, ultimo_cursor_enviado)
                     sessao = {"id": sessao_atual, "parte": parte, "ultimo": restantes == 0}
-                    self._ultimo_cursor_enviado = {"alterado_em": linhas[-1]["alterado_em"], "external_id": linhas[-1]["external_id"]}
                 corpo = k.envelope(cad, regs, cursor, modo=modo, sessao=sessao)
                 # A hora muda a cada rodada. Para reconhecer um delta já recusado, compare os demais campos.
                 dados_delta = {campo: valor for campo, valor in corpo.items() if campo != "enviado_em"}

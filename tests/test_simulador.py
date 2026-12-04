@@ -795,12 +795,14 @@ def test_contrato_mapeamento_rest_url_external_id_e_envelope_completo():
     with pytest.raises(ValueError):
         k.url_external_id("")
 
-    # Envelope carga completa (RN-INF-22)
+    # Envelope carga completa (RN-INF-22) e rejeição de sessao no modo delta (ADR 0027)
     env = k.envelope("estoque", [{"external_id": "E1"}], None, modo="completo", sessao={"id": "sess-1", "parte": 1, "ultimo": True})
     assert env["modo"] == "completo"
     assert env["sessao"] == {"id": "sess-1", "parte": 1, "ultimo": True}
     with pytest.raises(ValueError):
         k.envelope("estoque", [], None, modo="completo")
+    with pytest.raises(ValueError, match="delta"):
+        k.envelope("estoque", [], None, modo="delta", sessao={"id": "sess-1", "parte": 1, "ultimo": True})
 
 
 def test_contrato_payload_unitario_post_put_patch_e_unidades():
@@ -1173,4 +1175,60 @@ def test_migracao_sqlite_v107_preserva_tudo_e_cria_tabelas_rest(tmp_path):
         assert banco.historico()[0]["lote_id"] == "lote-107"
         assert banco.historico()[0]["operacao"] == "lote"
         banco.con.close()
+
+
+def test_resumo_seguro_remove_campos_sensiveis_recursivamente(tmp_path):
+    from simulador.banco import _resumo_seguro
+
+    item = {
+        "id": "pre-rec-1",
+        "razao_social": "Oficina Recursiva",
+        "documento": "11122233344",
+        "cliente": {
+            "nome": "João",
+            "CPF": "99988877766",
+            "contato": {"Email": "joao@exemplo.invalid", "telefone": "92999990000", "cidade": "Manaus"},
+        },
+        "contatos": [
+            {"nome": "Maria", "celular": "92988887777", "cargo": "Compras"},
+            {"authorization": "Bearer segredo", "chave_api": "mk_live_oculto", "ok": True},
+        ],
+    }
+    resumo = _resumo_seguro(item)
+    for proibido in ("11122233344", "99988877766", "joao@exemplo.invalid", "92999990000", "92988887777", "Bearer segredo", "mk_live_oculto"):
+        assert proibido not in resumo
+    dados = json.loads(resumo)
+    assert dados["cliente"]["contato"] == {"cidade": "Manaus"}
+    assert dados["contatos"] == [{"nome": "Maria", "cargo": "Compras"}, {"ok": True}]
+
+    caminho = tmp_path / "recursivo.sqlite3"
+    banco = Banco(caminho)
+    banco.gravar_recebidos("pre_cadastros_erp", [item])
+    banco.con.close()
+    bruto = caminho.read_bytes()
+    for proibido in (b"99988877766", b"joao@exemplo.invalid", b"92988887777", b"mk_live_oculto"):
+        assert proibido not in bruto
+
+
+def test_esperar_usa_prefixo_do_cliente_em_erro_403_legado(monkeypatch):
+    from simulador import config
+    from simulador.api import ClienteApi, VERSAO_SIMULADOR
+
+    assert VERSAO_SIMULADOR == "1.0.7"
+    assert not hasattr(ClienteApi, "testar_conexao_e_permissoes")
+
+    def handler(metodo, caminho, _corpo, _idem, _extras):
+        if metodo == "GET" and caminho.startswith("/lotes/lote-leg-403"):
+            return Resposta(403, {"codigo": "ESCOPO_INSUFICIENTE", "detalhes": {"escopo_requerido": "vendedores:lote"}})
+        return Resposta(200, {})
+
+    cli, _ = ClienteRestGravador.criar(monkeypatch, handler, modo_api=config.MODO_ENTRADA_LEGADO)
+    erros_403 = []
+    sinc = Sincronizador(Banco(":memory:"), cli, aviso=lambda _m: None, ao_erro_403=erros_403.append, espera_lote_s=0)
+    res = sinc._esperar("lote-leg-403", "vendedor")
+    assert res["status"] == "consulta_recusada"
+    assert res["http_status"] == 403
+    assert len(erros_403) == 1
+    assert erros_403[0].endpoint == "GET /v1/entrada/lotes/lote-leg-403"
+    assert not hasattr(sinc, "_ultimo_cursor_enviado")
 

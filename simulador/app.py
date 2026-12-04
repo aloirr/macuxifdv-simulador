@@ -8,7 +8,6 @@ Abas:
 """
 from __future__ import annotations
 
-import json
 import queue
 import threading
 import tkinter as tk
@@ -178,7 +177,7 @@ class App(tk.Tk):
         self.var_chave = tk.StringVar()
         ttk.Entry(dir_, textvariable=self.var_chave, show="•").grid(row=5, column=1, sticky="ew", pady=4)
 
-        ttk.Label(dir_, text="Chave guardada (keyring)").grid(row=6, column=0, sticky="w", pady=4, padx=(0, 12))
+        ttk.Label(dir_, text="Chave guardada").grid(row=6, column=0, sticky="w", pady=4, padx=(0, 12))
         self.lbl_chave = ttk.Label(
             dir_,
             text=self._texto_chave_guardada(),
@@ -213,8 +212,7 @@ class App(tk.Tk):
         ttk.Button(rodape, text="Limpar chave do cofre", command=self._limpar_chave).pack(side="right")
 
     def _texto_chave_guardada(self) -> str:
-        pref = config.prefixo(config.ler_chave(self.empresa.conector_id))
-        return f"{pref} · Gerenciador de Credenciais (apenas 8 primeiros caracteres)"
+        return config.prefixo(config.ler_chave(self.empresa.conector_id))
 
     def _campo(self, f, linha: int, nome: str, rotulo: str) -> None:
         ttk.Label(f, text=rotulo).grid(row=linha, column=0, sticky="w", pady=4, padx=(0, 12))
@@ -234,8 +232,6 @@ class App(tk.Tk):
             self.lbl_cabecalhos_info.config(
                 text=f"Cabeçalhos enviados: Authorization: Bearer <chave> · X-Macuxi-Conector-Id: {conector or self.empresa.conector_id} · Idempotency-Key (escritas e lotes)."
             )
-        if hasattr(self, "lbl_titulo_integ"):
-            self.lbl_titulo_integ.config(text=f"Integração com o Macuxi ERP — {rot_modo}")
         if hasattr(self, "lbl_modo_badge"):
             self.lbl_modo_badge.config(text=f"Modo: {rot_modo}")
         if hasattr(self, "lbl_conector_badge"):
@@ -306,7 +302,7 @@ class App(tk.Tk):
         )
         self.rb_precad.pack(side="left", padx=4)
         self.rb_notas = ttk.Radiobutton(
-            barra_grupo, text="Notas fiscais (0 · somente leitura)", value="notas_fiscais_erp", variable=self.var_grupo,
+            barra_grupo, text="Notas fiscais (0)", value="notas_fiscais_erp", variable=self.var_grupo,
             command=self._ao_trocar_grupo,
         )
         self.rb_notas.pack(side="left", padx=4)
@@ -353,7 +349,6 @@ class App(tk.Tk):
         ctx.pack(fill="x", pady=(6, 4))
         self.lbl_contexto = ttk.Label(ctx, text="", foreground=AZUL)
         self.lbl_contexto.pack(side="left")
-        ttk.Label(ctx, text="Em Notas fiscais (ERP), escrita fica desabilitada (RN-INF-19).", foreground=CINZA_TXT).pack(side="right")
 
         # Barra única no rodapé (ações à esquerda, destrutivas à direita)
         rodape = ttk.Frame(f)
@@ -396,7 +391,7 @@ class App(tk.Tk):
         n_nf = self.banco.contar_recebidos("notas_fiscais_erp")
         self.rb_pedidos.config(text=f"Pedidos ({n_ped})")
         self.rb_precad.config(text=f"Pré-cadastros ({n_pre})")
-        self.rb_notas.config(text=f"Notas fiscais ({n_nf} · somente leitura)")
+        self.rb_notas.config(text=f"Notas fiscais ({n_nf})")
 
     def _atualizar_estado_botoes_dados(self) -> None:
         if not hasattr(self, "bt_novo"):
@@ -478,9 +473,9 @@ class App(tk.Tk):
         sel = self.grade.selection()
         if grupo == "notas_fiscais_erp":
             if sel:
-                self.lbl_contexto.config(text=f"Nota fiscal {sel[0]} · Somente leitura: GET /v1/notas-fiscais/{sel[0]} (RN-INF-19)")
+                self.lbl_contexto.config(text=f"Nota fiscal {sel[0]} · Somente leitura (escrita desabilitada, RN-INF-19): GET /v1/notas-fiscais/{sel[0]}")
             else:
-                self.lbl_contexto.config(text="Notas fiscais (ERP): somente leitura — GET /v1/notas-fiscais (RN-INF-19)")
+                self.lbl_contexto.config(text="Notas fiscais (ERP): somente leitura (escrita desabilitada, RN-INF-19) · GET /v1/notas-fiscais")
             return
         if grupo != "locais":
             rec = k.TABELA_PARA_RECURSO_RETORNO[grupo]
@@ -495,7 +490,7 @@ class App(tk.Tk):
             if cad == "produto_unidade":
                 ln = next((r for r in self.banco.linhas(cad, ext, 50) if r["external_id"] == ext), None)
                 prod_ext = (ln or {}).get("produto_external_id") or "<produto>"
-                ep = f"/v1/produtos/{k.url_external_id(prod_ext)}/unidades"
+                ep = f"/v1/produtos/{k.url_external_id(prod_ext)}/unidades/{k.url_external_id(ext)}"
             else:
                 ep = f"/v1{k.caminho_unitario(cad, ext)}"
             self.lbl_contexto.config(text=f"Selecionado: {ext} → Endpoint unitário (RN-INF-24): PUT / PATCH / DELETE {ep}")
@@ -747,7 +742,7 @@ class App(tk.Tk):
         f = self.aba_integ
         topo = ttk.Frame(f)
         topo.pack(fill="x", pady=(0, 8))
-        self.lbl_titulo_integ = ttk.Label(topo, text="Integração com o Macuxi ERP — API REST (/v1)", style="Titulo.TLabel")
+        self.lbl_titulo_integ = ttk.Label(topo, text="Integração com o Macuxi ERP", style="Titulo.TLabel")
         self.lbl_titulo_integ.pack(side="left")
 
         badges = ttk.Frame(topo)

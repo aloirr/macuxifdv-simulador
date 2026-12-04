@@ -193,3 +193,36 @@ def test_aba_historico_filtra_operacoes_e_habilita_trava_30(app):
     app._atualizar_detalhe_hist()
     assert not app.bt_confirmar_inativacao.instate(("disabled",))
 
+
+def test_polimento_r2_produto_unidade_e_textos_enxutos(app):
+    from simulador import contrato as k
+
+    # Item 7: faixa contextual de produto_unidade inclui /{k.url_external_id(ext)}
+    app._selecionar_grupo("locais")
+    app.banco.gravar("produto_unidade", {
+        "external_id": "UNI/CX 10",
+        "ativo": "1",
+        "produto_external_id": "PRO/01",
+        "unidade": "CX",
+        "fator": "10",
+        "padrao": "0",
+    })
+    app.var_cad.set(k.ROTULOS["produto_unidade"])
+    app._listar()
+    app.grade.selection_set("UNI/CX 10")
+    app._atualizar_contexto_dados()
+    ctx_txt = str(app.lbl_contexto.cget("text"))
+    assert "/v1/produtos/ext:PRO%2F01/unidades/ext:UNI%2FCX%2010" in ctx_txt
+
+    # Item 8: textos enxutos sem duplicação
+    assert "keyring" not in app._texto_chave_guardada().lower()
+    assert "8 primeiros" not in app._texto_chave_guardada().lower()
+    assert "somente leitura" not in str(app.rb_notas.cget("text")).lower()
+    assert "API REST" not in str(app.lbl_titulo_integ.cget("text"))
+    assert "Modo:" in str(app.lbl_modo_badge.cget("text"))
+    # RN-INF-19 aparece no contexto apenas quando Notas fiscais está selecionado
+    assert "RN-INF-19" not in str(app.lbl_contexto.cget("text"))
+    app._selecionar_grupo("notas_fiscais_erp")
+    assert "RN-INF-19" in str(app.lbl_contexto.cget("text"))
+    app._selecionar_grupo("locais")
+

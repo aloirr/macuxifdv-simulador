@@ -427,7 +427,9 @@ def envelope(
         "linhas_invalidas": [],
         "linhas_invalidas_omitidas": 0,
     }
-    if modo == "completo" or sessao is not None:
+    if modo == "delta" and sessao is not None:
+        raise ValueError("sessao não é permitida no modo delta")
+    if modo == "completo":
         if not isinstance(sessao, dict) or not {"id", "parte", "ultimo"} <= set(sessao):
             raise ValueError("sessao deve conter id, parte e ultimo no modo completo")
         corpo["sessao"] = {

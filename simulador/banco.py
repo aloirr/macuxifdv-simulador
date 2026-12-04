@@ -53,13 +53,20 @@ def _mascarar_documento(valor: str | None) -> str:
     return "***"
 
 
+def _sanitizar_resumo(valor: object) -> object:
+    if isinstance(valor, dict):
+        return {
+            chave: _sanitizar_resumo(val)
+            for chave, val in valor.items()
+            if str(chave).lower() not in CAMPOS_SENSIVEIS_RESUMO
+        }
+    if isinstance(valor, (list, tuple)):
+        return [_sanitizar_resumo(v) for v in valor]
+    return valor
+
+
 def _resumo_seguro(item: dict) -> str:
-    limpo = {
-        chave: valor
-        for chave, valor in item.items()
-        if str(chave).lower() not in CAMPOS_SENSIVEIS_RESUMO
-    }
-    return json.dumps(limpo, ensure_ascii=False)
+    return json.dumps(_sanitizar_resumo(item), ensure_ascii=False)
 
 
 def _int_ou_none(valor: object) -> int | None:
