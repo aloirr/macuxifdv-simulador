@@ -298,3 +298,65 @@ def test_aba_endpoints_101_e_titulos_na_aba_dados(app):
     app._selecionar_grupo("locais")
 
 
+def test_aba_historico_filtro_por_data_zero_presets_e_exportar_txt(app, tmp_path, monkeypatch):
+    from tkinter import filedialog, messagebox, ttk
+    from simulador import contrato as k
+    from simulador.api import VERSAO_SIMULADOR
+
+    # Regra permanente Zero Presets: nenhum botão de atalho de período na aba Histórico
+    def _coletar_textos_botoes(widget):
+        textos = []
+        for filho in widget.winfo_children():
+            if isinstance(filho, (ttk.Button, tk.Button)):
+                textos.append(str(filho.cget("text")).lower())
+            textos.extend(_coletar_textos_botoes(filho))
+        return textos
+
+    botoes_hist = _coletar_textos_botoes(app.aba_hist)
+    assert "exportar txt" in botoes_hist
+    for proibido in ("hoje", "ontem", "7 dias", "30 dias", "este mês", "últimos"):
+        assert all(proibido not in b for b in botoes_hist), f"Preset proibido encontrado: {proibido}"
+
+    # Insere dois registros em datas distintas (2025-01-10 e 2025-01-15 ao meio-dia UTC, seguro em qualquer fuso)
+    with app.banco.con:
+        app.banco.con.execute(
+            """INSERT INTO historico
+               (em, cadastro, lote_id, status, recebidas, novas, atualizadas, inalteradas, obsoletas, com_erro, detalhe, operacao, recurso_rest, http_status)
+               VALUES (?, 'prazos-pagamento', 'lote-exp-10', 'rn-cad-15', 1, 0, 0, 0, 0, 1, 'Detalhe erro dia 10', 'simulacao_post', 'POST /v1/prazos-pagamento', 422)""",
+            ("2025-01-10T15:00:00.000Z",),
+        )
+        app.banco.con.execute(
+            """INSERT INTO historico
+               (em, cadastro, lote_id, status, recebidas, novas, atualizadas, inalteradas, obsoletas, com_erro, detalhe, operacao, recurso_rest, http_status)
+               VALUES (?, 'pedidos', 'lote-exp-15', 'ok', 1, 1, 0, 0, 0, 0, 'Detalhe ok dia 15', 'simulacao_post', 'POST /v1/pedidos', 201)""",
+            ("2025-01-15T15:00:00.000Z",),
+        )
+
+    data_10 = k.data_hora_local("2025-01-10T15:00:00.000Z").split(" ")[0]
+    app._limpar_filtros_hist()
+    app.var_data_de.set(data_10)
+    app.var_data_ate.set(data_10)
+    assert app._listar_hist(mostrar_aviso_data=True) is True
+    assert len(app._historico_atual) == 1
+    assert app._historico_atual[0]["lote_id"] == "lote-exp-10"
+
+    destino_txt = tmp_path / "historico-teste.txt"
+    monkeypatch.setattr(filedialog, "asksaveasfilename", lambda **_kw: str(destino_txt))
+    monkeypatch.setattr(messagebox, "showinfo", lambda *_a, **_kw: None)
+    app.var_chave.set("mk_live_CHAVE_TELA_NUNCA_EXPORTAR_123")
+    app._exportar_historico_txt()
+
+    assert destino_txt.exists()
+    conteudo = destino_txt.read_text(encoding="utf-8")
+    assert f"Versão do simulador : {VERSAO_SIMULADOR}" in conteudo
+    assert f"De {data_10} até {data_10}" in conteudo
+    assert "Detalhe erro dia 10" in conteudo
+    assert "Detalhe ok dia 15" not in conteudo
+    assert "CHAVE_TELA_NUNCA_EXPORTAR_123" not in conteudo
+
+    app.var_chave.set("")
+    app._limpar_filtros_hist()
+    assert app.var_data_de.get() == "" and app.var_data_ate.get() == ""
+
+
+
