@@ -20,7 +20,7 @@ from . import contrato as k
 from . import endpoints as ep
 from .banco import Banco, EnvioLote
 
-VERSAO_SIMULADOR = "1.0.9"
+VERSAO_SIMULADOR = "1.0.10"
 
 STATUS_FINAIS_LOTE = ("concluido", "concluido_com_erros", "falhou", "aguardando_confirmacao")
 
@@ -245,9 +245,10 @@ class ClienteApi:
         dados = json.dumps(corpo, ensure_ascii=False).encode("utf-8") if corpo is not None else None
         cab = {
             "X-Macuxi-Conector-Id": self.conector_id,
-            "Content-Type": "application/json",
             "User-Agent": f"macuxifdv-simulador/{VERSAO_SIMULADOR}",
         }
+        if dados is not None:
+            cab["Content-Type"] = "application/json"
         if self.chave:
             cab["Authorization"] = f"Bearer {self.chave}"
         if idem:
@@ -1163,6 +1164,10 @@ class SimuladorEndpoints:
             extras.setdefault("Accept", "application/xml")
         elif spec.tipo_resposta == "pdf":
             extras.setdefault("Accept", "application/pdf")
+        if spec.caminho == "/lotes/{id}/confirmar-inativacao":
+            if not any(h.lower() == "x-macuxi-confirmar-inativacao" for h in extras):
+                token_corpo = str(corpo.get("token_confirmacao") or "").strip() if isinstance(corpo, dict) else ""
+                extras["X-Macuxi-Confirmar-Inativacao"] = token_corpo or "sim-token-confirmacao-teste"
 
         inicio = time.monotonic()
         r = self.cliente._chamar(
@@ -1335,52 +1340,82 @@ class SimuladorEndpoints:
         spec: ep.EspecificacaoEndpoint,
         res: ResultadoSimulacaoEndpoint,
     ) -> None:
+        if not res.ok:
+            return
         corpo = res.resposta.json if isinstance(res.resposta.json, dict) else {}
         if not corpo:
             return
         if corpo.get("lote_id"):
             ctx["lote_id"] = str(corpo["lote_id"])
-        itens = corpo.get("itens") if isinstance(corpo.get("itens"), list) else []
-        primeiro = itens[0] if itens and isinstance(itens[0], dict) else {}
+        itens = [i for i in (corpo.get("itens") or []) if isinstance(i, dict)] if isinstance(corpo.get("itens"), list) else []
+        primeiro = itens[0] if itens else {}
 
-        if spec.recurso == "filiais" and (corpo.get("id") or primeiro.get("id")):
-            ctx.setdefault("filial_id", str(corpo.get("id") or primeiro.get("id")))
-        if spec.recurso == "clientes" and (corpo.get("id") or primeiro.get("id")):
-            ctx.setdefault("cliente_id", str(corpo.get("id") or primeiro.get("id")))
-        if spec.recurso == "produtos" and not spec.caminho.endswith("/unidades"):
-            if corpo.get("id") or primeiro.get("id"):
-                ctx.setdefault("produto_id", str(corpo.get("id") or primeiro.get("id")))
-            if primeiro.get("external_id"):
-                ctx.setdefault("produto_external_id", str(primeiro["external_id"]))
-        if spec.recurso == "pedidos":
-            if corpo.get("id"):
-                ctx["pedido_id"] = str(corpo["id"])
+        eh_post = spec.metodo == "POST"
+
+        def definir(chave: str, valor: object) -> None:
+            if not valor:
+                return
+            if eh_post:
+                ctx[chave] = str(valor)
+            else:
+                ctx.setdefault(chave, str(valor))
+
+        if spec.cadastro_local and spec.cadastro_local in ep.RECURSO_PARA_CADASTRO_LOCAL.values():
+            cad = spec.cadastro_local
+            if corpo.get("external_id"):
+                definir(f"{cad}_external_id", corpo["external_id"])
+            elif primeiro.get("external_id"):
+                ctx.setdefault(f"{cad}_external_id", str(primeiro["external_id"]))
+
+        if spec.recurso == "filiais":
+            definir("filial_id", corpo.get("id") or primeiro.get("id"))
+        elif spec.recurso == "prazos-pagamento":
+            definir("prazo_pagamento_id", corpo.get("id") or primeiro.get("id"))
+        elif spec.recurso == "precos":
+            definir("tabela_preco_id", corpo.get("tabela_preco_id") or primeiro.get("tabela_preco_id"))
+        elif spec.recurso == "produtos" and not spec.caminho.endswith("/unidades"):
+            definir("produto_id", corpo.get("id") or primeiro.get("id"))
+        elif spec.recurso == "clientes":
+            definir("cliente_id", corpo.get("id") or primeiro.get("id"))
+        elif spec.recurso == "pedidos":
+            definir("pedido_id", corpo.get("id") or primeiro.get("id"))
+            if corpo.get("status"):
+                ctx["pedido_status"] = str(corpo["status"])
+        elif spec.recurso == "pre-cadastros":
+            definir("pre_cadastro_id", corpo.get("id") or primeiro.get("id"))
+        elif spec.recurso == "notas-fiscais":
+            autorizada = next((i for i in itens if i.get("status") == "autorizada" and i.get("id")), None)
+            if autorizada:
+                ctx["nota_id"] = str(autorizada["id"])
             elif primeiro.get("id"):
-                ctx.setdefault("pedido_id", str(primeiro["id"]))
-        if spec.recurso == "pre-cadastros":
-            if corpo.get("id"):
-                ctx["pre_cadastro_id"] = str(corpo["id"])
-            elif primeiro.get("id"):
-                ctx.setdefault("pre_cadastro_id", str(primeiro["id"]))
-        if spec.recurso == "notas-fiscais":
-            if primeiro.get("id"):
                 ctx.setdefault("nota_id", str(primeiro["id"]))
-        if spec.recurso == "titulos":
-            if corpo.get("id"):
-                ctx["titulo_id"] = str(corpo["id"])
-            elif primeiro.get("id"):
-                ctx.setdefault("titulo_id", str(primeiro["id"]))
+        elif spec.recurso == "titulos":
+            definir("titulo_id", corpo.get("id") or primeiro.get("id"))
+            if itens:
+                if "nota_id" not in ctx:
+                    nota_fallback = next((str(i["nota_id"]) for i in itens if i.get("nota_id")), "")
+                    if nota_fallback:
+                        ctx["nota_id"] = nota_fallback
+                nota_alvo = ctx.get("nota_id")
+                if nota_alvo:
+                    parcelas_usadas = [
+                        int(i["parcela"])
+                        for i in itens
+                        if i.get("nota_id") == nota_alvo and isinstance(i.get("parcela"), int)
+                    ]
+                    if parcelas_usadas:
+                        ctx["titulo_parcela_livre"] = str(min(999, max(parcelas_usadas) + 1))
 
     def simular_todos(
         self,
         somente_leitura: bool = True,
         ao_progresso: Callable[[ResultadoSimulacaoEndpoint, int, int], None] | None = None,
     ) -> dict:
-        """Executa todos os endpoints (31 GETs em modo leitura, ou todos os 101 no ciclo completo)."""
+        """Executa todos os endpoints (36 GETs em modo leitura, ou todos os 101 no ciclo completo)."""
         inicio = time.monotonic()
         fila_specs = self._ordem_bateria(somente_leitura)
         total = len(fila_specs)
-        sufixo = f"SIM{uuid4().hex[:6].upper()}"
+        sufixo = uuid4().hex[:6].upper()
         ctx: dict[str, str] = {}
         resultados: list[ResultadoSimulacaoEndpoint] = []
         erros_403: list[ErroAmigavel] = []
@@ -1405,7 +1440,11 @@ class SimuladorEndpoints:
             if not somente_leitura and spec.cadastro_local == "produto_unidade" and spec.metodo == "POST" and isinstance(corpo, dict) and corpo.get("external_id"):
                 ctx["unidade_external_id"] = str(corpo["external_id"])
 
-            res = self.executar(spec, params=params, query=query, corpo=corpo)
+            extras_ep: dict[str, str] | None = None
+            if spec.caminho == "/lotes/{id}/confirmar-inativacao":
+                extras_ep = {"X-Macuxi-Confirmar-Inativacao": ctx.get("token_confirmacao") or f"sim-token-{sufixo}"}
+
+            res = self.executar(spec, params=params, query=query, corpo=corpo, cabecalhos_extras=extras_ep)
             resultados.append(res)
             self._atualizar_contexto(ctx, spec, res)
 

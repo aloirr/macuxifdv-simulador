@@ -746,7 +746,7 @@ def test_aba_dados_mostra_alterado_em_na_hora_local():
 # ---------------------------------------------------------------------------------------------- API REST /v1 (ADR 0027)
 def test_versao_simulador_nao_sobe_antes_da_release():
     from simulador.api import VERSAO_SIMULADOR
-    assert VERSAO_SIMULADOR == "1.0.9"
+    assert VERSAO_SIMULADOR == "1.0.10"
 
 
 def test_config_modo_api_retrocompativel_e_sem_chave_no_json(tmp_path, monkeypatch):
@@ -1230,7 +1230,7 @@ def test_esperar_usa_prefixo_do_cliente_em_erro_403_legado(monkeypatch):
     from simulador import config
     from simulador.api import ClienteApi, VERSAO_SIMULADOR
 
-    assert VERSAO_SIMULADOR == "1.0.9"
+    assert VERSAO_SIMULADOR == "1.0.10"
     assert not hasattr(ClienteApi, "testar_conexao_e_permissoes")
 
     def handler(metodo, caminho, _corpo, _idem, _extras):
@@ -1287,6 +1287,7 @@ def test_simulador_endpoints_leitura_36_e_ciclo_completo_101(tmp_path, monkeypat
         if metodo == "GET" and caminho.endswith("/danfe"):
             return Resposta(200, None, {"Content-Type": "application/pdf", "X-Request-Id": "req_pdf_1"}, texto="", conteudo_bytes=pdf_exemplo, content_type="application/pdf", latencia_ms=40)
         if metodo == "POST" and caminho.endswith("/confirmar-inativacao"):
+            assert (extras or {}).get("X-Macuxi-Confirmar-Inativacao")
             return Resposta(412, {"codigo": "PRECONDICAO_NAO_ATENDIDA", "mensagem": "Sem token de trava 30%", "request_id": "req_412"})
         if metodo == "POST" and "/lotes" in caminho:
             assert idem
@@ -1372,5 +1373,214 @@ def test_cliente_api_metodos_novos_e_decodificacao_xml_pdf(monkeypatch):
     assert cli.inativar_titulo("tit-1").json["caminho"] == "/titulos/tit-1"
     assert cli.registrar_baixa_titulo("tit-1", {"valor_cents": 100}).json["idem"] is True
     assert len(calls) == 20
+
+
+def test_delete_e_get_nao_enviam_content_type_application_json(monkeypatch):
+    """Regressão Fastify FST_ERR_CTP_EMPTY_JSON_BODY: DELETE/GET sem corpo não podem enviar Content-Type."""
+    import urllib.request
+    from simulador.api import ClienteApi
+
+    requisicoes = []
+
+    class _RespFake:
+        status = 200
+        headers = {"Content-Type": "application/json"}
+
+        def read(self):
+            return b'{"ok": true}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=None):
+        requisicoes.append((req.get_method(), req.full_url, req.data, dict(req.header_items())))
+        return _RespFake()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    cli = ClienteApi("https://erp.exemplo.invalid", "bancocliente", "chave-ficticia")
+
+    cli.inativar_unitario("vendedor", "SIM-VEN-01")
+    cli.inativar_pre_cadastro("00000000-0000-4000-8000-000000000501")
+    cli.obter_unitario("filial", "SIM-FIL-01")
+    cli.confirmar_inativacao("00000000-0000-4000-8000-000000000701", "tok-abc")
+    cli.criar_unitario("vendedor", {"external_id": "V1", "ativo": True, "nome": "Ana"})
+
+    assert len(requisicoes) == 5
+    # DELETE e GET: corpo None e sem cabeçalho Content-Type
+    for metodo, _url, data, headers in requisicoes[:3]:
+        assert metodo in ("DELETE", "GET")
+        assert data is None
+        assert not any(h.lower() == "content-type" for h in headers), (metodo, headers)
+    # POST com corpo {} ou dict: envia Content-Type: application/json
+    for metodo, _url, data, headers in requisicoes[3:]:
+        assert metodo == "POST"
+        assert data is not None
+        assert any(h.lower() == "content-type" and v == "application/json" for h, v in headers.items())
+
+
+def test_payloads_rest_conformes_ao_contrato_real_do_erp():
+    """Valida campo a campo os payloads de exemplo que falhavam com 400/422 no ERP em produção (v1.0.9 → v1.0.10)."""
+    from simulador import endpoints as ep
+
+    # 1. Filial: endereço completo obrigatório (logradouro, numero, bairro, cidade, uf, cep) + CNPJ válido determinístico/único
+    _, _, fil_a = ep.gerar_exemplo_endpoint(ep.buscar_endpoint("POST", "/v1/filiais"), sufixo_sim="AAA111")
+    _, _, fil_a2 = ep.gerar_exemplo_endpoint(ep.buscar_endpoint("PUT", "/v1/filiais/{id}"), sufixo_sim="AAA111")
+    _, _, fil_b = ep.gerar_exemplo_endpoint(ep.buscar_endpoint("POST", "/v1/filiais"), sufixo_sim="BBB222")
+    for campo in ("external_id", "codigo", "nome", "cnpj", "crt", "regime_pis_cofins", "logradouro", "numero", "bairro", "cidade", "uf", "cep"):
+        assert fil_a.get(campo), f"filial sem {campo}"
+    assert k.cnpj_valido(fil_a["cnpj"]) and k.cnpj_valido(fil_b["cnpj"])
+    assert fil_a["cnpj"] == fil_a2["cnpj"]  # determinístico na mesma rodada (POST e PUT batem)
+    assert fil_a["cnpj"] != fil_b["cnpj"]  # sem conflito 409 entre rodadas diferentes
+
+    # 2. Produto (RN-CAD-04): NCM 84212300 combina oficialmente com CEST 0103700 (não 0106200)
+    _, _, prod = ep.gerar_exemplo_endpoint(ep.buscar_endpoint("POST", "/v1/produtos"), sufixo_sim="AAA111")
+    assert prod["ncm"] == "84212300"
+    assert prod["cest"] == "0103700"
+
+    # 3. Cliente (RN-CAD-03): endereço principal completo + CPF válido único por rodada
+    _, _, cli_a = ep.gerar_exemplo_endpoint(ep.buscar_endpoint("POST", "/v1/clientes"), sufixo_sim="AAA111")
+    _, _, cli_b = ep.gerar_exemplo_endpoint(ep.buscar_endpoint("POST", "/v1/clientes"), sufixo_sim="BBB222")
+    assert k.cpf_valido(cli_a["documento"]) and k.cpf_valido(cli_b["documento"])
+    assert cli_a["documento"] != cli_b["documento"]
+    for campo in ("logradouro", "numero", "bairro", "cidade", "uf", "cep"):
+        assert cli_a["endereco"].get(campo), f"cliente.endereco sem {campo}"
+
+    # 4. Pedido (RN-CAD-17): quantidade em Qtd4 (× 10^4 = 20000 para 2 UN) + condição e tabela do contexto
+    ctx_ped = {
+        "filial_id": "11111111-1111-4111-8111-111111111111",
+        "cliente_id": "22222222-2222-4222-8222-222222222222",
+        "produto_id": "33333333-3333-4333-8333-333333333333",
+        "prazo_pagamento_id": "44444444-4444-4444-8444-444444444444",
+        "tabela_preco_id": "55555555-5555-4555-8555-555555555555",
+    }
+    _, _, ped = ep.gerar_exemplo_endpoint(ep.buscar_endpoint("POST", "/v1/pedidos"), sufixo_sim="AAA111", contexto=ctx_ped)
+    assert ped["itens"][0]["quantidade"] == 20000
+    assert ped["itens"][0]["quantidade"] % 10_000 == 0
+    assert ped["condicao_pagamento_id"] == ctx_ped["prazo_pagamento_id"]
+    assert ped["tabela_preco_id"] == ctx_ped["tabela_preco_id"]
+
+    # 5. PATCH pedido em_analise aprova para destravar POST /cancelar subsequente
+    _, _, ped_patch_analise = ep.gerar_exemplo_endpoint(
+        ep.buscar_endpoint("PATCH", "/v1/pedidos/{id}"), sufixo_sim="AAA111", contexto={"pedido_id": "p1", "pedido_status": "em_analise"}
+    )
+    assert ped_patch_analise["status"] == "aprovado" and ped_patch_analise.get("justificativa")
+
+    # 6. PATCH estoque mantém saldo inteiro (RN-CAD-17 para UN)
+    _, _, est_patch = ep.gerar_exemplo_endpoint(ep.buscar_endpoint("PATCH", "/v1/estoque/{id}"), sufixo_sim="AAA111")
+    assert isinstance(est_patch["saldo"], int)
+
+
+def test_bateria_101_encadeia_contexto_criado_no_erp_sem_vazar_ids_locais(monkeypatch):
+    """Com mockup-data carregado no SQLite (THA-*), a bateria completa deve encadear os SIM-* criados no ERP."""
+    from simulador.api import SimuladorEndpoints
+
+    banco = Banco(":memory:")
+    banco.importar_pasta(RAIZ / "mockup-data")
+
+    criados: dict[str, dict] = {}
+    uuid_fil = "10000000-0000-4000-8000-000000000001"
+    uuid_pra = "10000000-0000-4000-8000-000000000002"
+    uuid_pro = "10000000-0000-4000-8000-000000000003"
+    uuid_tab = "10000000-0000-4000-8000-000000000004"
+    uuid_cli = "10000000-0000-4000-8000-000000000005"
+    uuid_ped = "10000000-0000-4000-8000-000000000006"
+    uuid_nf_aut = "10000000-0000-4000-8000-000000000007"
+    uuid_tit = "10000000-0000-4000-8000-000000000008"
+    uuid_lote = "10000000-0000-4000-8000-000000000009"
+
+    def handler(metodo, caminho, corpo, idem, extras):
+        if metodo == "GET" and caminho == "/openapi.json":
+            return Resposta(200, {"openapi": "3.1.0", "paths": {}})
+        if metodo == "POST" and caminho == "/sinal":
+            return Resposta(200, {"ok": True})
+        if metodo == "POST" and caminho.endswith("/lotes"):
+            return Resposta(202, {"lote_id": uuid_lote, "status": "recebido"})
+        if metodo == "POST" and caminho == f"/lotes/{uuid_lote}/confirmar-inativacao":
+            assert (extras or {}).get("X-Macuxi-Confirmar-Inativacao")
+            return Resposta(412, {"codigo": "PRECONDICAO_FALHOU", "mensagem": "Lote não está aguardando confirmação"})
+        if metodo == "POST" and caminho == "/filiais":
+            assert len(corpo["external_id"]) <= 20
+            criados["filial"] = corpo
+            return Resposta(201, {"id": uuid_fil, "external_id": corpo["external_id"]})
+        if metodo == "POST" and caminho == "/vendedores":
+            assert len(corpo["external_id"]) <= 20
+            assert corpo["filial_external_id"] == criados["filial"]["external_id"]
+            criados["vendedor"] = corpo
+            return Resposta(201, {"id": "10000000-0000-4000-8000-000000000010", "external_id": corpo["external_id"]})
+        if metodo == "POST" and caminho == "/formas-pagamento":
+            criados["forma"] = corpo
+            return Resposta(201, {"id": "10000000-0000-4000-8000-000000000011", "external_id": corpo["external_id"]})
+        if metodo == "POST" and caminho == "/prazos-pagamento":
+            assert corpo["forma_external_id"] == criados["forma"]["external_id"]
+            criados["prazo"] = corpo
+            return Resposta(201, {"id": uuid_pra, "external_id": corpo["external_id"]})
+        if metodo == "POST" and caminho == "/produtos":
+            assert corpo["ncm"] == "84212300" and corpo["cest"] == "0103700"
+            criados["produto"] = corpo
+            return Resposta(201, {"id": uuid_pro, "external_id": corpo["external_id"]})
+        if metodo == "POST" and caminho.startswith("/produtos/") and caminho.endswith("/unidades"):
+            assert f"ext:{criados['produto']['external_id']}" in caminho
+            return Resposta(201, {"id": "10000000-0000-4000-8000-000000000012", "external_id": corpo["external_id"]})
+        if metodo == "POST" and caminho == "/precos":
+            assert corpo["filial_external_id"] == criados["filial"]["external_id"]
+            assert corpo["produto_external_id"] == criados["produto"]["external_id"]
+            criados["preco"] = corpo
+            return Resposta(201, {"id": "10000000-0000-4000-8000-000000000013", "external_id": corpo["external_id"], "tabela_preco_id": uuid_tab})
+        if metodo == "POST" and caminho == "/estoque":
+            assert corpo["filial_external_id"] == criados["filial"]["external_id"]
+            assert corpo["produto_external_id"] == criados["produto"]["external_id"]
+            return Resposta(201, {"id": "10000000-0000-4000-8000-000000000014", "external_id": corpo["external_id"]})
+        if metodo == "POST" and caminho == "/clientes":
+            assert corpo["filial_external_id"] == criados["filial"]["external_id"]
+            assert corpo["vendedor_external_id"] == criados["vendedor"]["external_id"]
+            criados["cliente"] = corpo
+            return Resposta(201, {"id": uuid_cli, "external_id": corpo["external_id"]})
+        if metodo == "POST" and caminho == "/enderecos":
+            assert corpo["cliente_external_id"] == criados["cliente"]["external_id"]
+            return Resposta(201, {"id": "10000000-0000-4000-8000-000000000015", "external_id": corpo["external_id"]})
+        if metodo == "POST" and caminho == "/pedidos":
+            assert corpo["filial_id"] == uuid_fil
+            assert corpo["cliente_id"] == uuid_cli
+            assert corpo["condicao_pagamento_id"] == uuid_pra
+            assert corpo["tabela_preco_id"] == uuid_tab
+            assert corpo["itens"][0]["produto_id"] == uuid_pro
+            assert corpo["itens"][0]["quantidade"] == 20000
+            return Resposta(201, {"id": uuid_ped, "external_id": corpo["external_id"], "status": "em_analise"})
+        if metodo == "PATCH" and caminho == f"/pedidos/{uuid_ped}":
+            assert corpo["status"] == "aprovado"
+            return Resposta(200, {"id": uuid_ped, "status": "aprovado"})
+        if metodo == "POST" and caminho == "/pre-cadastros":
+            assert corpo["filial_external_id"] == criados["filial"]["external_id"]
+            assert corpo["vendedor_external_id"] == criados["vendedor"]["external_id"]
+            return Resposta(201, {"id": "10000000-0000-4000-8000-000000000016", "external_id": corpo["external_id"]})
+        if metodo == "GET" and caminho.startswith("/notas-fiscais?"):
+            return Resposta(200, {"itens": [
+                {"id": "10000000-0000-4000-8000-000000000099", "status": "cancelada"},
+                {"id": uuid_nf_aut, "status": "autorizada"},
+            ]})
+        if metodo == "GET" and caminho.startswith("/titulos?"):
+            return Resposta(200, {"itens": [{"id": "10000000-0000-4000-8000-000000000098", "nota_id": uuid_nf_aut, "parcela": 1}]})
+        if metodo == "POST" and caminho == "/titulos":
+            assert corpo["nota_id"] == uuid_nf_aut
+            assert corpo["parcela"] == 2 and corpo["total_parcelas"] == 2
+            return Resposta(201, {"id": uuid_tit, "external_id": corpo["external_id"]})
+        if metodo == "GET" and caminho.endswith("/xml"):
+            return Resposta(200, None, {"Content-Type": "application/xml"}, texto="<nfeProc/>", content_type="application/xml")
+        if metodo == "GET" and caminho.endswith("/danfe"):
+            return Resposta(200, None, {"Content-Type": "application/pdf"}, conteudo_bytes=b"%PDF-1.4", content_type="application/pdf")
+        if metodo == "GET" and "?" in caminho:
+            return Resposta(200, {"itens": [{"id": "99999999-0000-4000-8000-000000000000", "external_id": "NAO-SOBRESCREVER"}]})
+        return Resposta(200, {"id": "10000000-0000-4000-8000-000000000020", "ok": True})
+
+    cli, _ = ClienteRestGravador.criar(monkeypatch, handler)
+    res = SimuladorEndpoints(banco, cli).simular_todos(somente_leitura=False)
+    assert res["total"] == 101
+    assert res["sucesso_2xx"] == 100
+    assert res["pre_condicao"] == 1
+    assert res["erros"] == 0
+
 
 
