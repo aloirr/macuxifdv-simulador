@@ -14,7 +14,9 @@ import json
 import re
 import sqlite3
 from dataclasses import dataclass
+from datetime import date, datetime, timedelta, tzinfo
 from pathlib import Path
+from typing import Callable, Iterable
 
 from . import contrato as k
 
@@ -527,7 +529,20 @@ class Banco:
         for e in resultado.get("erros") or []:
             self.con.execute("INSERT INTO erros_linha VALUES (?,?,?,?,?,?)", (resultado.get("lote_id"), cad, e.get("external_id"), e.get("campo"), e.get("codigo"), e.get("mensagem")))
 
-    def historico(self, limite: int = 200, operacao: str | None = None, filtro: str = "") -> list[dict]:
+    def historico(
+        self,
+        limite: int = 200,
+        operacao: str | None = None,
+        filtro: str = "",
+        data_de: date | str | None = None,
+        data_ate: date | str | None = None,
+        tz: tzinfo | None = None,
+    ) -> list[dict]:
+        de_dt = parsear_data_filtro(data_de) if isinstance(data_de, str) else data_de
+        ate_dt = parsear_data_filtro(data_ate) if isinstance(data_ate, str) else data_ate
+        if de_dt and ate_dt and de_dt > ate_dt:
+            return []
+
         clausulas: list[str] = []
         params: list[object] = []
         if operacao and operacao != "todas":
@@ -546,9 +561,186 @@ class Banco:
             like = f"%{filtro}%"
             clausulas.append("(cadastro LIKE ? OR lote_id LIKE ? OR status LIKE ? OR recurso_rest LIKE ? OR detalhe LIKE ?)")
             params.extend([like, like, like, like, like])
+        if de_dt:
+            clausulas.append("em >= ?")
+            params.append((de_dt - timedelta(days=1)).isoformat())
+        if ate_dt:
+            clausulas.append("em < ?")
+            params.append((ate_dt + timedelta(days=2)).isoformat())
+
         where = (" WHERE " + " AND ".join(clausulas)) if clausulas else ""
+        if de_dt or ate_dt:
+            rows = self.con.execute(f"SELECT * FROM historico{where} ORDER BY em DESC, rowid DESC", params)
+            filtrados: list[dict] = []
+            for r in rows:
+                item = dict(r)
+                dt_local = data_local_carimbo(str(item.get("em") or ""), tz=tz)
+                if dt_local is None:
+                    continue
+                if de_dt and dt_local < de_dt:
+                    continue
+                if ate_dt and dt_local > ate_dt:
+                    continue
+                filtrados.append(item)
+                if len(filtrados) >= limite:
+                    break
+            return filtrados
+
         params.append(limite)
         return [dict(r) for r in self.con.execute(f"SELECT * FROM historico{where} ORDER BY em DESC, rowid DESC LIMIT ?", params)]
 
     def erros(self, lote_id: str) -> list[dict]:
         return [dict(r) for r in self.con.execute("SELECT * FROM erros_linha WHERE lote_id=?", (lote_id,))]
+
+
+# --------------------------------------------------------------------------------------------- filtro e exportação TXT
+_RE_CHAVE_API = re.compile(r"\b(mk_(?:live|test)_)[A-Za-z0-9_\-]{4,}\b")
+_RE_BEARER = re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._\-+/=]{8,}")
+_RE_HEADER_SEGREDO = re.compile(r"(?i)\b((?:Authorization|X-Macuxi-Confirmar-Inativacao)\s*:\s*)[^\s,;]+")
+
+
+def parsear_data_filtro(texto: str | None) -> date | None:
+    """Converte data de filtro no formato brasileiro `DD/MM/AAAA` (vazio → `None`)."""
+    txt = (texto or "").strip()
+    if not txt:
+        return None
+    try:
+        return datetime.strptime(txt, "%d/%m/%Y").date()
+    except ValueError as exc:
+        raise ValueError(f"Data inválida '{txt}'. Use o formato DD/MM/AAAA (ex.: 05/12/2026).") from exc
+
+
+def data_local_carimbo(carimbo: str, tz: tzinfo | None = None) -> date | None:
+    """Retorna a data civil local (mesmo fuso da coluna 'Data e hora') de um carimbo ISO UTC."""
+    txt = (carimbo or "").strip()
+    if not txt:
+        return None
+    try:
+        dt = datetime.fromisoformat(txt.replace("Z", "+00:00"))
+        dt_local = dt.astimezone(tz) if tz is not None else dt.astimezone()
+        return dt_local.date()
+    except ValueError:
+        return None
+
+
+def _data_hora_formatada(carimbo: str, tz: tzinfo | None = None) -> str:
+    txt = (carimbo or "").strip()
+    if not txt:
+        return ""
+    if tz is None:
+        return k.data_hora_local(txt)
+    try:
+        return datetime.fromisoformat(txt.replace("Z", "+00:00")).astimezone(tz).strftime("%d/%m/%Y %H:%M:%S")
+    except ValueError:
+        return txt
+
+
+def _sanitizar_texto_exportacao(texto: object, chaves_sensiveis: Iterable[str] = ()) -> str:
+    """Remove ou mascara qualquer segredo/chave de API antes de gravar o TXT do histórico (Regra 1)."""
+    s = "" if texto is None else str(texto)
+    for segredo in chaves_sensiveis:
+        seg = (segredo or "").strip()
+        if len(seg) >= 6:
+            s = s.replace(seg, "[OCULTO]")
+    s = _RE_CHAVE_API.sub(r"\1••••••••", s)
+    s = _RE_BEARER.sub(r"\1[OCULTO]", s)
+    s = _RE_HEADER_SEGREDO.sub(r"\1[OCULTO]", s)
+    return s
+
+
+def _registro_tem_erro(item: dict) -> bool:
+    status = str(item.get("status") or "")
+    if status.startswith("pre_condicao"):
+        return False
+    com_erro = item.get("com_erro") or 0
+    http_st = item.get("http_status")
+    return bool(com_erro) or (http_st is not None and int(http_st) >= 400)
+
+
+def formatar_historico_txt(
+    itens: list[dict],
+    *,
+    versao_simulador: str,
+    filtro_operacao: str = "Todas",
+    filtro_data_de: str = "",
+    filtro_data_ate: str = "",
+    filtro_busca: str = "",
+    obter_erros_linha: Callable[[str], list[dict]] | None = None,
+    gerado_em: str | None = None,
+    rotulos_operacao: dict[str, str] | None = None,
+    rotulos_cadastro: dict[str, str] | None = None,
+    chaves_sensiveis: Iterable[str] = (),
+    tz: tzinfo | None = None,
+) -> str:
+    """Formata em texto puro (UTF-8) os registros filtrados do Histórico sem incluir chave de API ou segredos."""
+    agora_txt = gerado_em or (
+        datetime.now(tz).strftime("%d/%m/%Y %H:%M:%S") if tz is not None else datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+    )
+    total = len(itens)
+    total_erros = sum(1 for item in itens if _registro_tem_erro(item))
+    rot_op = rotulos_operacao or {}
+    rot_cad = rotulos_cadastro or {**k.ROTULOS_RECURSOS_REST, **k.ROTULOS}
+    segredos = tuple(chaves_sensiveis)
+
+    de_txt = (filtro_data_de or "").strip() or "(sem limite)"
+    ate_txt = (filtro_data_ate or "").strip() or "(sem limite)"
+    busca_txt = _sanitizar_texto_exportacao((filtro_busca or "").strip(), segredos) or "(vazio)"
+
+    linhas: list[str] = [
+        "================================================================================",
+        "Macuxi FDV · Simulador do banco do cliente — Exportação do Histórico",
+        "================================================================================",
+        f"Versão do simulador : {versao_simulador}",
+        f"Gerado em           : {agora_txt}",
+        f"Filtro operação     : {filtro_operacao}",
+        f"Filtro data         : De {de_txt} até {ate_txt}",
+        f"Filtro busca        : {busca_txt}",
+        f"Total de registros  : {total}",
+        f"Total com erro      : {total_erros}",
+        "================================================================================",
+    ]
+
+    if not itens:
+        linhas.append("")
+        linhas.append("Nenhum registro encontrado para os filtros aplicados.")
+        return "\n".join(linhas) + "\n"
+
+    for idx, item in enumerate(itens, start=1):
+        op_cod = str(item.get("operacao") or "lote")
+        op_rot = rot_op.get(op_cod, op_cod)
+        cad_key = str(item.get("cadastro") or "")
+        cad_rot = rot_cad.get(cad_key, cad_key)
+        data_hora = _data_hora_formatada(str(item.get("em") or ""), tz=tz)
+        recurso_rest = _sanitizar_texto_exportacao(item.get("recurso_rest") or "-", segredos)
+        lote_id = _sanitizar_texto_exportacao(item.get("lote_id") or "-", segredos)
+        http_st = "-" if item.get("http_status") is None else str(item.get("http_status"))
+        status = _sanitizar_texto_exportacao(item.get("status") or "-", segredos)
+        qtd = "-" if item.get("recebidas") is None else str(item.get("recebidas"))
+        novas = "-" if item.get("novas") is None else str(item.get("novas"))
+        atualiz = "-" if item.get("atualizadas") is None else str(item.get("atualizadas"))
+        erros_n = "-" if item.get("com_erro") is None else str(item.get("com_erro"))
+        detalhe = _sanitizar_texto_exportacao(item.get("detalhe") or "", segredos)
+
+        linhas.append("")
+        linhas.append(f"[{idx}/{total}] {data_hora} | {op_rot} | {cad_rot}")
+        linhas.append(f"  Endpoint REST : {recurso_rest}")
+        linhas.append(f"  Lote / ID     : {lote_id}")
+        linhas.append(f"  HTTP / Situação: {http_st} | {status}")
+        linhas.append(f"  Contagens     : Qtd={qtd} | Novas={novas} | Atualiz.={atualiz} | Erros={erros_n}")
+        if detalhe:
+            linhas.append(f"  Detalhes      : {detalhe}")
+
+        lote_bruto = str(item.get("lote_id") or "")
+        if obter_erros_linha and lote_bruto:
+            erros_linha = obter_erros_linha(lote_bruto)
+            if erros_linha:
+                linhas.append(f"  Erros por linha ({len(erros_linha)}):")
+                for err in erros_linha:
+                    ext = _sanitizar_texto_exportacao(err.get("external_id") or "-", segredos)
+                    campo = _sanitizar_texto_exportacao(err.get("campo") or "-", segredos)
+                    cod = _sanitizar_texto_exportacao(err.get("codigo") or "-", segredos)
+                    msg = _sanitizar_texto_exportacao(err.get("mensagem") or "-", segredos)
+                    linhas.append(f"    - {ext} | {campo} | {cod} | {msg}")
+
+    return "\n".join(linhas) + "\n"
+

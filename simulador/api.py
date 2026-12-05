@@ -20,7 +20,7 @@ from . import contrato as k
 from . import endpoints as ep
 from .banco import Banco, EnvioLote
 
-VERSAO_SIMULADOR = "1.0.10"
+VERSAO_SIMULADOR = "1.0.11"
 
 STATUS_FINAIS_LOTE = ("concluido", "concluido_com_erros", "falhou", "aguardando_confirmacao")
 
@@ -1219,14 +1219,20 @@ class SimuladorEndpoints:
             ref_id = req_id
             if isinstance(r.json, dict):
                 ref_id = str(r.json.get("lote_id") or r.json.get("id") or req_id)
-            status_hist = (
-                "ok"
-                if ok
-                else ((erro.codigo if erro and erro.codigo else f"http_{r.status}").lower())
-            )
-            detalhe_hist = f"{lat_ms} ms" + (f" · {resumo}" if resumo else "")
-            if erro:
-                detalhe_hist = erro.mensagem
+            precond = None if ok else self._classificar_precondicao_esperada(spec, params, corpo, r, erro)
+            if precond is not None:
+                status_hist, detalhe_hist = precond
+                com_erro_hist = 0
+            else:
+                status_hist = (
+                    "ok"
+                    if ok
+                    else ((erro.codigo if erro and erro.codigo else f"http_{r.status}").lower())
+                )
+                detalhe_hist = f"{lat_ms} ms" + (f" · {resumo}" if resumo else "")
+                if erro:
+                    detalhe_hist = erro.mensagem
+                com_erro_hist = 0 if ok else 1
             self.banco.registrar_operacao_rest(
                 cadastro=spec.recurso,
                 operacao=f"simulacao_{spec.metodo.lower()}",
@@ -1237,7 +1243,7 @@ class SimuladorEndpoints:
                 recebidas=1,
                 novas=1 if r.status == 201 else 0,
                 atualizadas=1 if ok and spec.metodo in ("PATCH", "PUT", "DELETE") else 0,
-                com_erro=0 if ok else 1,
+                com_erro=com_erro_hist,
                 detalhe=detalhe_hist,
             )
 
@@ -1252,6 +1258,46 @@ class SimuladorEndpoints:
             erro=erro,
             resumo_conteudo=resumo,
         )
+
+    def _classificar_precondicao_esperada(
+        self,
+        spec: ep.EspecificacaoEndpoint,
+        params: dict[str, str] | None,
+        corpo: dict | None,
+        r: Resposta,
+        erro: ErroAmigavel | None,
+    ) -> tuple[str, str] | None:
+        """Identifica pré-condições de domínio esperadas na bateria (não são defeitos de payload)."""
+        if spec.caminho == "/lotes/{id}/confirmar-inativacao" and r.status == 412:
+            return (
+                "pre_condicao (trava 30%)",
+                "Pré-condição esperada (RN-INF-22): lote delta não aguarda confirmação de inativação acima de 30% (HTTP 412 confirmado).",
+            )
+        if spec.recurso == "titulos" and r.status == 404:
+            if spec.caminho == "/titulos" and isinstance(corpo, dict) and corpo.get("nota_id") == ep._UUID_PLACEHOLDER_NOTA:
+                return (
+                    "pre_condicao (sem NF-e)",
+                    "Pré-condição (RN-FAT-03): nenhuma NF-e autorizada disponível na empresa/escopo para vincular título (NF-e é somente leitura via API, RN-INF-19).",
+                )
+            if "id" in spec.parametros_caminho and (params or {}).get("id") == ep._UUID_PLACEHOLDER_TITULO:
+                return (
+                    "pre_condicao (sem NF-e)",
+                    "Pré-condição (RN-FAT-03): sem título criado na simulação porque não há NF-e autorizada vinculável.",
+                )
+        if spec.recurso == "notas-fiscais" and r.status == 404:
+            if "id" in spec.parametros_caminho and (params or {}).get("id") == ep._UUID_PLACEHOLDER_NOTA:
+                return (
+                    "pre_condicao (sem NF-e)",
+                    "Pré-condição: nenhuma NF-e emitida disponível na empresa para consulta por ID.",
+                )
+        if spec.caminho == "/titulos/{id}" and spec.metodo == "DELETE" and r.status == 422:
+            cod = (erro.codigo if erro else "").upper()
+            if cod == "RN-FAT-06":
+                return (
+                    "pre_condicao (RN-FAT-06)",
+                    "Pré-condição esperada (RN-FAT-06): título já recebeu baixa no passo anterior e não pode ser cancelado sem estorno.",
+                )
+        return None
 
     def _ordem_bateria(self, somente_leitura: bool) -> list[ep.EspecificacaoEndpoint]:
         if somente_leitura:
@@ -1369,6 +1415,26 @@ class SimuladorEndpoints:
 
         if spec.recurso == "filiais":
             definir("filial_id", corpo.get("id") or primeiro.get("id"))
+            if (
+                corpo.get("emissora") is True
+                and corpo.get("ativo") is not False
+                and corpo.get("deleted_at") is None
+                and corpo.get("id")
+            ):
+                ctx["filial_emissora_id"] = str(corpo["id"])
+            else:
+                emissora = next(
+                    (
+                        i for i in itens
+                        if i.get("emissora") is True
+                        and i.get("ativo") is not False
+                        and i.get("deleted_at") is None
+                        and i.get("id")
+                    ),
+                    None,
+                )
+                if emissora:
+                    ctx["filial_emissora_id"] = str(emissora["id"])
         elif spec.recurso == "prazos-pagamento":
             definir("prazo_pagamento_id", corpo.get("id") or primeiro.get("id"))
         elif spec.recurso == "precos":
@@ -1381,6 +1447,9 @@ class SimuladorEndpoints:
             definir("pedido_id", corpo.get("id") or primeiro.get("id"))
             if corpo.get("status"):
                 ctx["pedido_status"] = str(corpo["status"])
+            if "pendencias" in corpo and isinstance(corpo.get("pendencias"), list):
+                tem_bloq = any(isinstance(p, dict) and p.get("bloqueante") is True for p in corpo["pendencias"])
+                ctx["pedido_tem_bloqueante"] = "1" if tem_bloq else "0"
         elif spec.recurso == "pre-cadastros":
             definir("pre_cadastro_id", corpo.get("id") or primeiro.get("id"))
         elif spec.recurso == "notas-fiscais":

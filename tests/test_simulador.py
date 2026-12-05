@@ -746,7 +746,7 @@ def test_aba_dados_mostra_alterado_em_na_hora_local():
 # ---------------------------------------------------------------------------------------------- API REST /v1 (ADR 0027)
 def test_versao_simulador_nao_sobe_antes_da_release():
     from simulador.api import VERSAO_SIMULADOR
-    assert VERSAO_SIMULADOR == "1.0.10"
+    assert VERSAO_SIMULADOR == "1.0.11"
 
 
 def test_config_modo_api_retrocompativel_e_sem_chave_no_json(tmp_path, monkeypatch):
@@ -1230,7 +1230,7 @@ def test_esperar_usa_prefixo_do_cliente_em_erro_403_legado(monkeypatch):
     from simulador import config
     from simulador.api import ClienteApi, VERSAO_SIMULADOR
 
-    assert VERSAO_SIMULADOR == "1.0.10"
+    assert VERSAO_SIMULADOR == "1.0.11"
     assert not hasattr(ClienteApi, "testar_conexao_e_permissoes")
 
     def handler(metodo, caminho, _corpo, _idem, _extras):
@@ -1581,6 +1581,231 @@ def test_bateria_101_encadeia_contexto_criado_no_erp_sem_vazar_ids_locais(monkey
     assert res["sucesso_2xx"] == 100
     assert res["pre_condicao"] == 1
     assert res["erros"] == 0
+
+
+def test_filtro_historico_por_data_local_e_fuso_manaus():
+    from datetime import date, timedelta, timezone
+    from simulador.banco import Banco, parsear_data_filtro
+
+    tz_manaus = timezone(timedelta(hours=-4))
+    assert parsear_data_filtro("") is None
+    assert parsear_data_filtro("  ") is None
+    assert parsear_data_filtro("05/12/2026") == date(2026, 12, 5)
+    with pytest.raises(ValueError, match="DD/MM/AAAA"):
+        parsear_data_filtro("2026-12-05")
+    with pytest.raises(ValueError, match="DD/MM/AAAA"):
+        parsear_data_filtro("31/02/2026")
+
+    banco = Banco(":memory:")
+    # Em Manaus (UTC-4):
+    # - 2026-12-05T02:00:00.000Z == 04/12/2026 22:00:00 (dia 04)
+    # - 2026-12-05T19:23:00.000Z == 05/12/2026 15:23:00 (dia 05)
+    # - 2026-12-06T01:30:00.000Z == 05/12/2026 21:30:00 (ainda dia 05 em Manaus!)
+    # - 2026-12-06T14:00:00.000Z == 06/12/2026 10:00:00 (dia 06)
+    registros = [
+        ("2026-12-05T02:00:00.000Z", "filiais", "lote-dia04", "ok", 200),
+        ("2026-12-05T19:23:00.000Z", "prazos-pagamento", "lote-dia05-a", "rn-cad-15", 422),
+        ("2026-12-06T01:30:00.000Z", "pedidos", "lote-dia05-b", "ok", 201),
+        ("2026-12-06T14:00:00.000Z", "titulos", "lote-dia06", "ok", 200),
+    ]
+    with banco.con:
+        for em, cad, lid, st, http_st in registros:
+            banco.con.execute(
+                """INSERT INTO historico
+                   (em, cadastro, lote_id, status, recebidas, novas, atualizadas, inalteradas, obsoletas, com_erro, detalhe, operacao, recurso_rest, http_status)
+                   VALUES (?, ?, ?, ?, 1, 0, 0, 0, 0, ?, '', 'simulacao_post', ?, ?)""",
+                (em, cad, lid, st, 1 if http_st >= 400 else 0, f"POST /v1/{cad}", http_st),
+            )
+
+    dia05 = banco.historico(data_de="05/12/2026", data_ate="05/12/2026", tz=tz_manaus)
+    assert [r["lote_id"] for r in dia05] == ["lote-dia05-b", "lote-dia05-a"]
+
+    so_de = banco.historico(data_de="05/12/2026", tz=tz_manaus)
+    assert [r["lote_id"] for r in so_de] == ["lote-dia06", "lote-dia05-b", "lote-dia05-a"]
+
+    so_ate = banco.historico(data_ate="04/12/2026", tz=tz_manaus)
+    assert [r["lote_id"] for r in so_ate] == ["lote-dia04"]
+
+    invertido = banco.historico(data_de="06/12/2026", data_ate="05/12/2026", tz=tz_manaus)
+    assert invertido == []
+
+
+def test_formatar_historico_txt_e_seguranca_sem_segredos():
+    from datetime import timedelta, timezone
+    from simulador.api import VERSAO_SIMULADOR
+    from simulador.banco import Banco, formatar_historico_txt
+
+    assert VERSAO_SIMULADOR == "1.0.11"
+    tz_manaus = timezone(timedelta(hours=-4))
+    banco = Banco(":memory:")
+    segredo_custom = "SEGREDO_EXTERNO_NAO_VAZAR_999"
+    banco.registrar_operacao_rest(
+        cadastro="prazos-pagamento",
+        operacao="simulacao_post",
+        recurso_rest="POST /v1/prazos-pagamento",
+        status="rn-cad-15",
+        http_status=422,
+        lote_id="req-erro-1",
+        recebidas=1,
+        novas=0,
+        atualizadas=0,
+        com_erro=1,
+        detalhe=(
+            "Erro RN-CAD-15 com vazamento simulado mk_live_SEGREDO_TOTAL_123456 "
+            "Bearer abcdef1234567890 Authorization: super_secret_header "
+            f"X-Macuxi-Confirmar-Inativacao: tok_secret_888 {segredo_custom}"
+        ),
+        erros=[
+            {
+                "external_id": "SIM-PRA-01",
+                "campo": "parcelas_dias",
+                "codigo": "RN-CAD-15",
+                "mensagem": "Forma à vista aceita somente 0 (mk_test_OUTRO_SEGREDO_98765)",
+            }
+        ],
+    )
+    banco.registrar_operacao_rest(
+        cadastro="lotes",
+        operacao="simulacao_post",
+        recurso_rest="POST /v1/lotes/abc/confirmar-inativacao",
+        status="pre_condicao (trava 30%)",
+        http_status=412,
+        lote_id="req-pre-1",
+        recebidas=1,
+        com_erro=0,
+        detalhe="Pré-condição esperada (RN-INF-22).",
+    )
+    itens = banco.historico(limite=10)
+    txt = formatar_historico_txt(
+        itens,
+        versao_simulador=VERSAO_SIMULADOR,
+        filtro_operacao="Simulação endpoint",
+        filtro_data_de="05/12/2026",
+        filtro_data_ate="05/12/2026",
+        filtro_busca="",
+        obter_erros_linha=banco.erros,
+        gerado_em="05/12/2026 15:30:00",
+        chaves_sensiveis=[segredo_custom],
+        tz=tz_manaus,
+    )
+
+    assert f"Versão do simulador : {VERSAO_SIMULADOR}" in txt
+    assert "Filtro data         : De 05/12/2026 até 05/12/2026" in txt
+    assert "Total de registros  : 2" in txt
+    assert "Total com erro      : 1" in txt  # pre_condicao não conta como erro
+    assert "POST /v1/prazos-pagamento" in txt
+    assert "SIM-PRA-01 | parcelas_dias | RN-CAD-15" in txt
+    # Regra 1: nenhum segredo pode aparecer no TXT exportado
+    assert "SEGREDO_TOTAL_123456" not in txt
+    assert "OUTRO_SEGREDO_98765" not in txt
+    assert "abcdef1234567890" not in txt
+    assert "super_secret_header" not in txt
+    assert "tok_secret_888" not in txt
+    assert segredo_custom not in txt
+    assert "mk_live_••••••••" in txt
+
+
+def test_v1_0_11_prazos_rn_cad_15_pedidos_filial_emissora_e_precondicoes(monkeypatch):
+    from simulador import endpoints as ep
+    from simulador.api import SimuladorEndpoints
+    from simulador.banco import Banco
+
+    banco = Banco(":memory:")
+    # Semeia NF-e cancelada e NF-e autorizada no banco local: deve preferir a autorizada
+    banco.gravar_recebidos("notas_fiscais_erp", [
+        {"id": "20000000-0000-4000-8000-000000000001", "status": "cancelada", "updated_at": "2026-12-05T12:00:00.000Z"},
+        {"id": "20000000-0000-4000-8000-000000000002", "status": "autorizada", "updated_at": "2026-12-05T11:00:00.000Z"},
+    ])
+    _, _, corpo_tit = ep.gerar_exemplo_endpoint(ep.buscar_endpoint("POST", "/v1/titulos"), banco=banco, sufixo_sim="AAA111")
+    assert corpo_tit["nota_id"] == "20000000-0000-4000-8000-000000000002"
+
+    # RN-CAD-15: prazo simulado usa parcelas_dias == "0" compatível com PIX à vista
+    _, _, corpo_prazo = ep.gerar_exemplo_endpoint(
+        ep.buscar_endpoint("POST", "/v1/prazos-pagamento"),
+        banco=None,
+        sufixo_sim="BBB222",
+        contexto={"forma_pagamento_external_id": "SIM-FOR-BBB222"},
+    )
+    assert corpo_prazo["parcelas_dias"] == "0"
+
+    # RN-PED-03: se pedido em análise tem pendência bloqueante, PATCH envia apenas observacao (não tenta aprovar)
+    _, _, patch_bloq = ep.gerar_exemplo_endpoint(
+        ep.buscar_endpoint("PATCH", "/v1/pedidos/{id}"),
+        banco=None,
+        sufixo_sim="CCC333",
+        contexto={"pedido_id": "ped-1", "pedido_status": "em_analise", "pedido_tem_bloqueante": "1"},
+    )
+    assert "status" not in patch_bloq and "observacao" in patch_bloq
+
+    # Bateria real simulada: filial simulada (emissora=False) + filial matriz (emissora=True),
+    # sem NF-e acessível (notas-fiscais 403 e titulos vazio), lote delta devolvendo 412 em confirmar-inativacao.
+    banco_bat = Banco(":memory:")
+    uuid_fil_sim = "11000000-0000-4000-8000-000000000001"
+    uuid_fil_emissora = "11000000-0000-4000-8000-000000000099"
+    uuid_ped = "11000000-0000-4000-8000-000000000006"
+    uuid_lote = "11000000-0000-4000-8000-000000000009"
+    status_pedido = {"atual": "em_analise"}
+
+    def handler(metodo, caminho, corpo, idem, extras):
+        if metodo == "POST" and "/lotes" in caminho and not caminho.endswith("/confirmar-inativacao"):
+            return Resposta(202, {"lote_id": uuid_lote, "status": "recebido"})
+        if metodo == "POST" and caminho == f"/lotes/{uuid_lote}/confirmar-inativacao":
+            return Resposta(412, {"codigo": "PRECONDICAO_FALHOU", "mensagem": "O lote não está aguardando confirmação de inativação."})
+        if metodo == "POST" and caminho == "/filiais":
+            return Resposta(201, {"id": uuid_fil_sim, "external_id": corpo["external_id"], "emissora": False, "ativo": True})
+        if metodo == "GET" and caminho.startswith("/filiais?"):
+            return Resposta(200, {"itens": [
+                {"id": uuid_fil_emissora, "external_id": "FIL-MATRIZ", "emissora": True, "ativo": True, "deleted_at": None},
+                {"id": uuid_fil_sim, "external_id": "SIM-FIL", "emissora": False, "ativo": True, "deleted_at": None},
+            ]})
+        if metodo == "POST" and caminho == "/prazos-pagamento":
+            assert corpo["parcelas_dias"] == "0"
+            return Resposta(201, {"id": "11000000-0000-4000-8000-000000000002", "external_id": corpo["external_id"]})
+        if metodo == "POST" and caminho == "/pedidos":
+            # Deve usar a filial emissora ativa encontrada em GET /v1/filiais!
+            assert corpo["filial_id"] == uuid_fil_emissora
+            return Resposta(201, {
+                "id": uuid_ped,
+                "external_id": corpo["external_id"],
+                "status": "em_analise",
+                "pendencias": [{"codigo": "preco_sem_tabela", "bloqueante": False}],
+            })
+        if metodo == "PATCH" and caminho == f"/pedidos/{uuid_ped}":
+            assert corpo["status"] == "aprovado" and corpo.get("justificativa")
+            status_pedido["atual"] = "aprovado"
+            return Resposta(200, {"id": uuid_ped, "status": "aprovado", "pendencias": []})
+        if metodo == "POST" and caminho == f"/pedidos/{uuid_ped}/cancelar":
+            assert status_pedido["atual"] == "aprovado"
+            status_pedido["atual"] = "cancelado"
+            return Resposta(200, {"id": uuid_ped, "status": "cancelado"})
+        if metodo == "GET" and caminho.startswith("/notas-fiscais"):
+            return Resposta(403, {"codigo": "ESCOPO_INSUFICIENTE", "detalhes": {"escopo_requerido": "notas-fiscais:ler"}})
+        if metodo == "GET" and caminho.startswith("/titulos?"):
+            return Resposta(200, {"itens": []})
+        if caminho.startswith("/titulos"):
+            return Resposta(404, {"codigo": "NAO_ENCONTRADO", "mensagem": "Nota fiscal não encontrada"})
+        if metodo == "POST":
+            return Resposta(201, {"id": "11000000-0000-4000-8000-000000000020", "external_id": (corpo or {}).get("external_id", "SIM")})
+        if metodo == "GET" and "?" in caminho:
+            return Resposta(200, {"itens": []})
+        return Resposta(200, {"id": "11000000-0000-4000-8000-000000000020", "ok": True})
+
+    cli, _ = ClienteRestGravador.criar(monkeypatch, handler)
+    res = SimuladorEndpoints(banco_bat, cli).simular_todos(somente_leitura=False)
+    assert res["total"] == 101
+    assert res["erros"] == 0
+    assert res["bloqueado_403"] == 5  # 5 GETs de notas-fiscais
+    assert res["pre_condicao"] == 6   # 1 confirmar-inativacao (412) + 5 titulos sem NF-e (404)
+    assert res["sucesso_2xx"] == 90
+
+    # Confere que pré-condições esperadas gravaram com_erro=0 e status explicativo no Histórico
+    hist = banco_bat.historico(limite=200)
+    h_conf = next(h for h in hist if "confirmar-inativacao" in (h.get("recurso_rest") or ""))
+    assert h_conf["status"] == "pre_condicao (trava 30%)" and h_conf["com_erro"] == 0
+    h_tit = next(h for h in hist if h.get("recurso_rest") == "POST /v1/titulos")
+    assert h_tit["status"] == "pre_condicao (sem NF-e)" and h_tit["com_erro"] == 0
+    assert "RN-FAT-03" in h_tit["detalhe"]
+
 
 
 

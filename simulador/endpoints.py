@@ -111,7 +111,7 @@ def _endpoints_cadastro(recurso: str) -> list[EspecificacaoEndpoint]:
             escopo=f"{recurso}:ler",
             modulo="cadastros",
             resumo=f"Listar {recurso} (paginação delta por cursor)",
-            query_padrao="limite=10&incluir_inativos=true",
+            query_padrao="limite=50&incluir_inativos=true" if recurso == "filiais" else "limite=10&incluir_inativos=true",
             cadastro_local=cad,
         ),
         EspecificacaoEndpoint(
@@ -373,7 +373,7 @@ def _construir_catalogo() -> tuple[EspecificacaoEndpoint, ...]:
             escopo="notas-fiscais:ler",
             modulo="faturamento",
             resumo="Listar notas-fiscais (paginação delta por cursor)",
-            query_padrao="limite=10&incluir_inativos=true",
+            query_padrao="limite=50&incluir_inativos=true",
             somente_leitura=True,
         ),
         EspecificacaoEndpoint(
@@ -429,7 +429,7 @@ def _construir_catalogo() -> tuple[EspecificacaoEndpoint, ...]:
             escopo="titulos:ler",
             modulo="faturamento",
             resumo="Listar titulos (paginação delta por cursor)",
-            query_padrao="limite=10&incluir_inativos=true",
+            query_padrao="limite=50&incluir_inativos=true",
         ),
         EspecificacaoEndpoint(
             metodo="POST",
@@ -581,6 +581,16 @@ def _primeiro_recebido(banco: Banco | None, tabela: str) -> dict | None:
     return linhas[0] if linhas else None
 
 
+def _nota_autorizada_local(banco: Banco | None) -> dict | None:
+    if banco is None:
+        return None
+    linhas = banco.listar_recebidos("notas_fiscais_erp", "", 50)
+    autorizada = next((nf for nf in linhas if nf.get("status") == "autorizada" and nf.get("id")), None)
+    if autorizada:
+        return autorizada
+    return linhas[0] if linhas else None
+
+
 def _digito_verificador(base: str, pesos: list[int]) -> str:
     soma = sum(int(d) * p for d, p in zip(base, pesos)) % 11
     return "0" if soma < 2 else str(11 - soma)
@@ -651,8 +661,9 @@ def _linha_exemplo_cadastro(
             "external_id": f"SIM-FOR-{tag}", "ativo": "1", "codigo": "PIX", "nome": f"PIX Simulado {tag}",
         },
         "prazo_pagamento": {
+            # RN-CAD-15: forma à vista (PIX/Dinheiro/Débito) exige parcelas [0] (e [0] também é aceito em boleto/cartão).
             "external_id": f"SIM-PRA-{tag}", "ativo": "1", "forma_external_id": for_ext,
-            "codigo": f"P{tag[:8]}", "parcelas_dias": "0/30", "descricao": f"Prazo Simulado {tag}",
+            "codigo": f"P{tag[:8]}", "parcelas_dias": "0", "descricao": f"Prazo Simulado {tag}",
         },
         "catalogo_no": {
             "external_id": f"SIM-CAT-{tag}", "ativo": "1", "codigo": f"CAT-{tag}",
@@ -715,7 +726,7 @@ def gerar_exemplo_endpoint(
     spec: EspecificacaoEndpoint,
     banco: Banco | None = None,
     conector_id: str = "bancocliente",
-    versao_simulador: str = "1.0.10",
+    versao_simulador: str = "1.0.11",
     sufixo_sim: str | None = None,
     contexto: dict[str, str] | None = None,
 ) -> tuple[dict[str, str], str, dict | None]:
@@ -807,7 +818,8 @@ def gerar_exemplo_endpoint(
             corpo_ped: dict = {
                 "origem": "bko",
                 "external_id": f"SIM-PED-{tag}",
-                "filial_id": ctx.get("filial_id") or _UUID_PLACEHOLDER_FILIAL,
+                # RN-PED-03: filial não emissora gera pendência bloqueante; prioriza filial emissora ativa da empresa.
+                "filial_id": ctx.get("filial_emissora_id") or ctx.get("filial_id") or _UUID_PLACEHOLDER_FILIAL,
                 "cliente_id": ctx.get("cliente_id") or _UUID_PLACEHOLDER_CLIENTE,
                 "observacao": f"Pedido simulado {tag} via Macuxi Simulador",
                 "itens": [
@@ -824,7 +836,8 @@ def gerar_exemplo_endpoint(
                 corpo_ped["tabela_preco_id"] = ctx["tabela_preco_id"]
             return {}, "", corpo_ped
         if spec.metodo == "PATCH":
-            if ctx.get("pedido_status") == "em_analise":
+            # RN-PED-02 / RN-PED-03: aprova apenas quando em análise sem pendência bloqueante; senão atualiza observação.
+            if ctx.get("pedido_status") == "em_analise" and ctx.get("pedido_tem_bloqueante") != "1":
                 return params, "", {
                     "observacao": f"Observação atualizada pelo Simulador ({tag})",
                     "status": "aprovado",
@@ -867,7 +880,7 @@ def gerar_exemplo_endpoint(
 
     # Notas fiscais (somente leitura, RN-INF-19)
     if spec.recurso == "notas-fiscais":
-        nf = _primeiro_recebido(banco, "notas_fiscais_erp")
+        nf = _nota_autorizada_local(banco)
         nf_id = ctx.get("nota_id") or (nf or {}).get("id") or _UUID_PLACEHOLDER_NOTA
         if "id" in spec.parametros_caminho:
             params["id"] = nf_id
@@ -876,9 +889,9 @@ def gerar_exemplo_endpoint(
     # Títulos a receber
     if spec.recurso == "titulos":
         tit = _primeiro_recebido(banco, "titulos_erp")
-        nf = _primeiro_recebido(banco, "notas_fiscais_erp")
+        nf = _nota_autorizada_local(banco)
         tit_id = ctx.get("titulo_id") or (tit or {}).get("id") or _UUID_PLACEHOLDER_TITULO
-        nf_id = ctx.get("nota_id") or (nf or {}).get("id") or _UUID_PLACEHOLDER_NOTA
+        nf_id = ctx.get("nota_id") or (nf or {}).get("id") or (tit or {}).get("nota_id") or _UUID_PLACEHOLDER_NOTA
         if "id" in spec.parametros_caminho:
             params["id"] = tit_id
         if spec.metodo == "GET":

@@ -33,7 +33,7 @@ from .api import (
     VERSAO_SIMULADOR,
     explicar,
 )
-from .banco import Banco
+from .banco import Banco, formatar_historico_txt, parsear_data_filtro
 
 AZUL = "#0B3B5C"
 VERDE = "#166534"
@@ -1559,7 +1559,7 @@ class App(tk.Tk):
     # ------------------------------------------------------------------------------------------------------- Histórico
     def _montar_historico(self) -> None:
         f = self.aba_hist
-        # Topo somente com filtros
+        # Topo somente com filtros (zero presets)
         filtros = ttk.Frame(f)
         filtros.pack(fill="x", pady=(0, 6))
         ttk.Label(filtros, text="Operação:").pack(side="left")
@@ -1569,18 +1569,30 @@ class App(tk.Tk):
             textvariable=self.var_filtro_op,
             values=list(FILTRO_OPERACAO.keys()),
             state="readonly",
-            width=40,
+            width=32,
         )
         cb_op.pack(side="left", padx=6)
-        cb_op.bind("<<ComboboxSelected>>", lambda _e: self._listar_hist())
+        cb_op.bind("<<ComboboxSelected>>", lambda _e: self._listar_hist(mostrar_aviso_data=True))
 
-        ttk.Label(filtros, text="Buscar:").pack(side="left", padx=(12, 0))
+        ttk.Label(filtros, text="De:").pack(side="left", padx=(8, 0))
+        self.var_data_de = tk.StringVar()
+        self.ent_data_de = ttk.Entry(filtros, textvariable=self.var_data_de, width=11)
+        self.ent_data_de.pack(side="left", padx=(4, 6))
+        self.ent_data_de.bind("<Return>", lambda _e: self._listar_hist(mostrar_aviso_data=True))
+
+        ttk.Label(filtros, text="Até:").pack(side="left")
+        self.var_data_ate = tk.StringVar()
+        self.ent_data_ate = ttk.Entry(filtros, textvariable=self.var_data_ate, width=11)
+        self.ent_data_ate.pack(side="left", padx=(4, 6))
+        self.ent_data_ate.bind("<Return>", lambda _e: self._listar_hist(mostrar_aviso_data=True))
+
+        ttk.Label(filtros, text="(DD/MM/AAAA)", foreground=CINZA_TXT).pack(side="left", padx=(0, 8))
+
+        ttk.Label(filtros, text="Buscar:").pack(side="left")
         self.var_busca_hist = tk.StringVar()
-        ent_bh = ttk.Entry(filtros, textvariable=self.var_busca_hist, width=28)
-        ent_bh.pack(side="left", padx=6)
-        ent_bh.bind("<Return>", lambda _e: self._listar_hist())
-
-        ttk.Label(filtros, text="Clique duas vezes numa linha para abrir detalhes ou erros por linha", foreground=CINZA_TXT).pack(side="right")
+        ent_bh = ttk.Entry(filtros, textvariable=self.var_busca_hist, width=22)
+        ent_bh.pack(side="left", padx=6, fill="x", expand=True)
+        ent_bh.bind("<Return>", lambda _e: self._listar_hist(mostrar_aviso_data=True))
 
         # Grade principal
         wrap_h = ttk.Frame(f)
@@ -1631,11 +1643,13 @@ class App(tk.Tk):
             self.grade_erros.column(col, width=larg, stretch=(col == "mensagem"))
         self.grade_erros.pack(fill="x")
 
-        # Barra única no rodapé
+        # Barra única no rodapé (botões sempre embaixo e juntos)
         rodape = ttk.Frame(f)
         rodape.pack(fill="x")
-        ttk.Button(rodape, text="Atualizar histórico", command=self._listar_hist).pack(side="left")
-        ttk.Button(rodape, text="Ver detalhes / erros", command=lambda: self._ver_erros(None)).pack(side="left", padx=6)
+        ttk.Button(rodape, text="Atualizar histórico", command=lambda: self._listar_hist(mostrar_aviso_data=True)).pack(side="left")
+        self.bt_exportar_hist_txt = ttk.Button(rodape, text="Exportar TXT", command=self._exportar_historico_txt)
+        self.bt_exportar_hist_txt.pack(side="left", padx=6)
+        ttk.Button(rodape, text="Ver detalhes / erros", command=lambda: self._ver_erros(None)).pack(side="left")
         self.bt_confirmar_inativacao = ttk.Button(
             rodape, text="Confirmar inativação (trava 30%)", command=self._confirmar_inativacao
         )
@@ -1647,13 +1661,42 @@ class App(tk.Tk):
 
     def _limpar_filtros_hist(self) -> None:
         self.var_filtro_op.set(next(iter(FILTRO_OPERACAO.keys())))
+        if hasattr(self, "var_data_de"):
+            self.var_data_de.set("")
+        if hasattr(self, "var_data_ate"):
+            self.var_data_ate.set("")
         self.var_busca_hist.set("")
         self._listar_hist()
 
-    def _listar_hist(self) -> None:
+    def _ler_intervalo_datas_hist(self, mostrar_aviso: bool = False) -> tuple[bool, object | None, object | None]:
+        de_txt = self.var_data_de.get().strip() if hasattr(self, "var_data_de") else ""
+        ate_txt = self.var_data_ate.get().strip() if hasattr(self, "var_data_ate") else ""
+        try:
+            de_dt = parsear_data_filtro(de_txt)
+            ate_dt = parsear_data_filtro(ate_txt)
+        except ValueError as exc:
+            if mostrar_aviso:
+                messagebox.showwarning("Filtro de data", str(exc))
+            return False, None, None
+        if de_dt and ate_dt and de_dt > ate_dt:
+            if mostrar_aviso:
+                messagebox.showwarning("Filtro de data", "A data inicial ('De') não pode ser maior que a data final ('Até').")
+            return False, None, None
+        return True, de_dt, ate_dt
+
+    def _listar_hist(self, mostrar_aviso_data: bool = False) -> bool:
+        ok_datas, de_dt, ate_dt = self._ler_intervalo_datas_hist(mostrar_aviso=mostrar_aviso_data)
+        if not ok_datas:
+            return False
         op_filtro = FILTRO_OPERACAO.get(self.var_filtro_op.get(), "todas") if hasattr(self, "var_filtro_op") else "todas"
         busca = self.var_busca_hist.get().strip() if hasattr(self, "var_busca_hist") else ""
-        self._historico_atual = self.banco.historico(operacao=op_filtro, filtro=busca)
+        self._historico_atual = self.banco.historico(
+            limite=1000,
+            operacao=op_filtro,
+            filtro=busca,
+            data_de=de_dt,
+            data_ate=ate_dt,
+        )
         self.hist.delete(*self.hist.get_children())
         for i, h in enumerate(self._historico_atual):
             op_cod = h.get("operacao") or "lote"
@@ -1663,10 +1706,10 @@ class App(tk.Tk):
             status = str(h.get("status") or "")
             http_st = h.get("http_status")
             tag = ""
-            if (http_st and int(http_st) >= 400) or status in ("falhou", "consulta_recusada", "escopo_insuficiente", "modulo_inativo", "empresa_inativa"):
-                tag = "erro"
-            elif status in ("concluido_com_erros", "aguardando_confirmacao"):
+            if status.startswith("pre_condicao") or status in ("concluido_com_erros", "aguardando_confirmacao"):
                 tag = "alerta"
+            elif (http_st and int(http_st) >= 400) or status in ("falhou", "consulta_recusada", "escopo_insuficiente", "modulo_inativo", "empresa_inativa"):
+                tag = "erro"
             elif status in ("ok", "concluido", "criado", "atualizado", "recebido", "inativado (lógico)", "inativacao_confirmada"):
                 tag = "ok"
             valores = [
@@ -1684,6 +1727,45 @@ class App(tk.Tk):
             ]
             self.hist.insert("", "end", iid=str(i), values=valores, tags=(tag,) if tag else ())
         self._atualizar_detalhe_hist()
+        return True
+
+    def _exportar_historico_txt(self) -> None:
+        if not self._listar_hist(mostrar_aviso_data=True):
+            return
+        if not self._historico_atual:
+            messagebox.showinfo("Exportar TXT", "Não há registros no histórico com os filtros atuais para exportar.")
+            return
+        data_hoje = datetime.now().strftime("%Y-%m-%d")
+        arq = filedialog.asksaveasfilename(
+            title="Exportar histórico para TXT",
+            defaultextension=".txt",
+            filetypes=[("Arquivo de texto", "*.txt")],
+            initialfile=f"historico-simulador-{data_hoje}.txt",
+        )
+        if not arq:
+            return
+        segredos: list[str] = []
+        chave_atual = self.var_chave.get().strip() if hasattr(self, "var_chave") else ""
+        if chave_atual:
+            segredos.append(chave_atual)
+        chave_salva = config.ler_chave(self.empresa.conector_id) or ""
+        if chave_salva:
+            segredos.append(chave_salva)
+        conteudo = formatar_historico_txt(
+            self._historico_atual,
+            versao_simulador=VERSAO_SIMULADOR,
+            filtro_operacao=self.var_filtro_op.get() if hasattr(self, "var_filtro_op") else "Todas",
+            filtro_data_de=self.var_data_de.get().strip() if hasattr(self, "var_data_de") else "",
+            filtro_data_ate=self.var_data_ate.get().strip() if hasattr(self, "var_data_ate") else "",
+            filtro_busca=self.var_busca_hist.get().strip() if hasattr(self, "var_busca_hist") else "",
+            obter_erros_linha=self.banco.erros,
+            rotulos_operacao=ROTULO_OPERACAO,
+            rotulos_cadastro={**k.ROTULOS_RECURSOS_REST, **k.ROTULOS},
+            chaves_sensiveis=segredos,
+        )
+        Path(arq).write_text(conteudo, encoding="utf-8")
+        self._log(f"Histórico exportado ({len(self._historico_atual)} registro(s)) para {Path(arq).name}.")
+        messagebox.showinfo("Exportar TXT", f"{len(self._historico_atual)} registro(s) exportado(s) para:\n{arq}")
 
     def _item_hist_selecionado(self) -> dict | None:
         sel = self.hist.selection()
