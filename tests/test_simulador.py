@@ -19,10 +19,18 @@ def test_dv():
 
 
 def test_para_registro_converte_e_confere():
-    reg, erros = k.para_registro("cliente", {"external_id": "C1", "ativo": "1", "razao_social": "X", "filial_external_id": "F1",
-                                             "limite_credito_cents": "1500", "formas_pagamento": "BOLETO|PIX", "endereco_cidade": "Manaus", "documento": "529.982.247-25"})
+    reg, erros = k.para_registro("cliente", {
+        "external_id": "C1", "ativo": "1", "razao_social": "X", "filial_external_id": "F1",
+        "limite_credito_cents": "1500", "formas_pagamento": "BOLETO|PIX",
+        "endereco_principal_codigo_uf": "13", "endereco_principal_uf": "AM",
+        "endereco_principal_codigo_municipio": "1302603", "endereco_principal_municipio": "Manaus",
+        "documento": "529.982.247-25",
+    })
     assert erros == []
-    assert reg["formas_pagamento"] == ["BOLETO", "PIX"] and reg["endereco"] == {"cidade": "Manaus"} and reg["documento"] == "52998224725"
+    assert reg["formas_pagamento"] == ["BOLETO", "PIX"]
+    assert reg["endereco_principal"] == {"codigo_uf": "13", "uf": "AM", "codigo_municipio": "1302603", "municipio": "Manaus"}
+    assert reg["endereco"]["cidade"] == "Manaus"
+    assert reg["documento"] == "52998224725"
     _, erros = k.para_registro("produto", {"external_id": "P1", "sku": "S", "nome": "N", "unidade": "un", "ncm": "123"})
     assert any(e.startswith("unidade") for e in erros) and any(e.startswith("ncm") for e in erros)
     # o erro nunca ecoa o valor
@@ -746,7 +754,7 @@ def test_aba_dados_mostra_alterado_em_na_hora_local():
 # ---------------------------------------------------------------------------------------------- API REST /v1 (ADR 0027)
 def test_versao_simulador_nao_sobe_antes_da_release():
     from simulador.api import VERSAO_SIMULADOR
-    assert VERSAO_SIMULADOR == "1.0.11"
+    assert VERSAO_SIMULADOR == "1.0.12"
 
 
 def test_config_modo_api_retrocompativel_e_sem_chave_no_json(tmp_path, monkeypatch):
@@ -780,10 +788,13 @@ def test_config_modo_api_retrocompativel_e_sem_chave_no_json(tmp_path, monkeypat
 
 
 def test_contrato_mapeamento_rest_url_external_id_e_envelope_completo():
-    assert len(k.RECURSO_REST) == 11
+    assert len(k.RECURSO_REST) == 9
     assert set(k.RECURSO_REST.keys()) == set(k.ORDEM)
     assert set(k.RECURSO_REST.values()) == set(k.RECURSOS_CADASTROS_REST)
-    assert len(k.RECURSOS_CADASTROS_REST) == 10
+    assert len(k.RECURSOS_CADASTROS_REST) == 9
+    assert "enderecos" not in k.RECURSOS_CADASTROS_REST
+    assert "produto_unidade" not in k.ORDEM
+    assert "cliente_endereco" not in k.ORDEM
     assert set(k.RECURSOS_RETORNO_ERP.keys()) == {"pedidos", "pre-cadastros", "notas-fiscais", "titulos"}
     assert k.RECURSOS_RETORNO_ERP["notas-fiscais"]["somente_leitura"] is True
 
@@ -791,7 +802,6 @@ def test_contrato_mapeamento_rest_url_external_id_e_envelope_completo():
     assert k.url_external_id("THA-PRO-CXD13062") == "ext:THA-PRO-CXD13062"
     assert k.url_external_id("SKU/10 20 ç") == "ext:SKU%2F10%2020%20%C3%A7"
     assert k.caminho_unitario("produto", "SKU/10") == "/produtos/ext:SKU%2F10"
-    assert k.caminho_unitario("produto_unidade", produto_external_id="THA-PRO-1") == "/produtos/ext:THA-PRO-1/unidades"
     with pytest.raises(ValueError):
         k.url_external_id("")
 
@@ -805,27 +815,38 @@ def test_contrato_mapeamento_rest_url_external_id_e_envelope_completo():
         k.envelope("estoque", [], None, modo="delta", sessao={"id": "sess-1", "parte": 1, "ultimo": True})
 
 
-def test_contrato_payload_unitario_post_put_patch_e_unidades():
+def test_contrato_payload_unitario_post_put_patch_caixa_master_e_enderecos_ibge():
     prod = {
         "external_id": "THA-PRO-1", "ativo": "1", "alterado_em": "2026-12-04T10:00:00.000Z",
-        "sku": "CXD1", "nome": "Caixa Direção", "unidade": "UN", "ncm": "87089990", "cest": "0107500",
+        "sku": "CXD1", "nome": "Caixa Direção", "unidade": "UN",
+        "caixa_master_unidade": "CX", "caixa_master_quantidade": "12", "caixa_master_ean": "7891234567895",
+        "ncm": "87089990", "cest": "0107500",
         "referencia_1": "24125", "marca_referencia_1": "AMPRI",
     }
-    unids = [{"external_id": "THA-UNI-1", "ativo": "1", "unidade": "CX", "fator": "10", "padrao": "0"}]
 
-    payload_put, erros = k.para_payload_unitario("produto", prod, unidades=unids)
+    payload_put, erros = k.para_payload_unitario("produto", prod)
     assert erros == []
     assert "alterado_em" not in payload_put
     assert payload_put["sku"] == "CXD1"
-    assert payload_put["unidades"] == [{"external_id": "THA-UNI-1", "ativo": True, "unidade": "CX", "fator": 10.0, "padrao": False}]
+    assert payload_put["unidade"] == "UN"
+    assert payload_put["caixa_master_unidade"] == "CX"
+    assert payload_put["caixa_master_quantidade"] == 12
+    assert payload_put["caixa_master_ean"] == "7891234567895"
 
     payload_patch, erros_p = k.para_payload_unitario(
         "cliente",
-        {"external_id": "C1", "razao_social": "Empresa Nova", "endereco_cidade": "Manaus"},
-        campos_alterados={"razao_social", "endereco_cidade"},
+        {
+            "external_id": "C1", "razao_social": "Empresa Nova",
+            "endereco_principal_codigo_uf": "13", "endereco_principal_uf": "AM",
+            "endereco_principal_codigo_municipio": "1302603", "endereco_principal_municipio": "Manaus",
+        },
+        campos_alterados={"razao_social", "endereco_principal_municipio", "endereco_principal_codigo_municipio"},
     )
     assert erros_p == []
-    assert payload_patch == {"razao_social": "Empresa Nova", "endereco": {"cidade": "Manaus"}}
+    assert payload_patch == {
+        "razao_social": "Empresa Nova",
+        "endereco_principal": {"codigo_municipio": "1302603", "municipio": "Manaus"},
+    }
 
 
 class ClienteRestGravador:
@@ -963,7 +984,7 @@ def test_fluxo2_unitario_post_patch_put_delete_erros_e_bloqueio_fiscal(monkeypat
         ("PATCH", "/vendedores/ext:VEN%2F01"): Resposta(200, {"id": "0193c9a4-1", "external_id": "VEN/01"}),
         ("PUT", "/vendedores/ext:VEN%2F01"): Resposta(200, {"id": "0193c9a4-1", "external_id": "VEN/01", "ativo": True}),
         ("DELETE", "/vendedores/ext:VEN%2F01"): Resposta(204, None),
-        ("POST", "/produtos/ext:THA-PRO-1/unidades"): Resposta(201, {"id": "0193c9a4-u1"}),
+        ("POST", "/produtos"): Resposta(201, {"id": "0193c9a4-p1", "external_id": "THA-PRO-1"}),
         ("POST", "/pedidos/0193-ped-1/cancelar"): Resposta(200, {"id": "0193-ped-1", "status": "cancelado"}),
         ("PUT", "/clientes/ext:CLI-CONFLITO"): Resposta(422, {"codigo": "RN-CAD-01", "mensagem": "Documento inválido", "request_id": "req_422"}),
     }
@@ -992,11 +1013,14 @@ def test_fluxo2_unitario_post_patch_put_delete_erros_e_bloqueio_fiscal(monkeypat
     ok, r, err = op.inativar("vendedor", "VEN/01")
     assert ok and r.status == 204
 
-    # Sub-recurso produto_unidade
-    ok, r, err, fmts = op.criar("produto_unidade", {
-        "external_id": "UNI-1", "produto_external_id": "THA-PRO-1", "unidade": "CX", "fator": "12", "padrao": "0",
+    # Produto com Caixa Master embutida (sem endpoint /produtos/:id/unidades)
+    ok, r, err, fmts = op.criar("produto", {
+        "external_id": "THA-PRO-1", "ativo": "1", "sku": "SKU-1", "nome": "Óleo 5W30",
+        "unidade": "BALDE", "caixa_master_unidade": "CX", "caixa_master_quantidade": "4",
+        "caixa_master_ean": "7891234567895", "ncm": "27101932", "cest": "0600700",
     })
-    assert ok and r.status == 201
+    assert ok and r.status == 201 and fmts == []
+    assert calls[-1]["corpo"]["caixa_master_unidade"] == "CX" and calls[-1]["corpo"]["caixa_master_quantidade"] == 4
 
     # Cancelar pedido (POST /v1/pedidos/:id/cancelar)
     ok, r, err = op.cancelar_pedido("0193-ped-1", "Desistência simulada")
@@ -1147,7 +1171,7 @@ def test_http_403_explicar_resposta_e_testar_permissoes_sem_vazamento(monkeypatc
     e3 = explicar_resposta(Resposta(403, {"codigo": "EMPRESA_INATIVA"}))
     assert e3.codigo == "EMPRESA_INATIVA" and "inativa" in e3.mensagem.lower()
 
-    # testar_permissoes sondando sinal + 14 recursos (10 cadastros + 4 retornos incluindo titulos)
+    # testar_permissoes sondando sinal + 13 recursos (9 cadastros + 4 retornos incluindo titulos, sem /v1/enderecos)
     def handler(metodo, caminho, _corpo, _idem, _extras):
         if metodo == "POST" and caminho == "/sinal":
             return Resposta(200, {"ok": True})
@@ -1158,8 +1182,8 @@ def test_http_403_explicar_resposta_e_testar_permissoes_sem_vazamento(monkeypatc
     cli, _ = ClienteRestGravador.criar(monkeypatch, handler, chave=chave_secreta)
     diag = cli.testar_permissoes()
     assert diag["sinal_ok"] is True
-    assert len(diag["permissoes"]) == 14
-    assert sum(1 for p in diag["permissoes"] if p["liberado"]) == 13
+    assert len(diag["permissoes"]) == 13
+    assert sum(1 for p in diag["permissoes"] if p["liberado"]) == 12
     assert len(diag["erros_403"]) == 1 and diag["erros_403"][0].escopo_requerido == "notas-fiscais:ler"
     assert chave_secreta not in json.dumps([p["situacao"] for p in diag["permissoes"]])
 
@@ -1230,8 +1254,9 @@ def test_esperar_usa_prefixo_do_cliente_em_erro_403_legado(monkeypatch):
     from simulador import config
     from simulador.api import ClienteApi, VERSAO_SIMULADOR
 
-    assert VERSAO_SIMULADOR == "1.0.11"
+    assert VERSAO_SIMULADOR == "1.0.12"
     assert not hasattr(ClienteApi, "testar_conexao_e_permissoes")
+    assert not hasattr(ClienteApi, "listar_unidades_produto")
 
     def handler(metodo, caminho, _corpo, _idem, _extras):
         if metodo == "GET" and caminho.startswith("/lotes/lote-leg-403"):
@@ -1249,14 +1274,17 @@ def test_esperar_usa_prefixo_do_cliente_em_erro_403_legado(monkeypatch):
     assert not hasattr(sinc, "_ultimo_cursor_enviado")
 
 
-def test_catalogo_101_endpoints_completo_e_exemplos_validos():
+def test_catalogo_91_endpoints_completo_e_exemplos_validos():
     from simulador import endpoints as ep
 
-    assert len(ep.CATALOGO_ENDPOINTS_REST) == 101
-    assert len(ep.ENDPOINTS_POR_ID) == 101
-    assert len({e.caminho_completo for e in ep.CATALOGO_ENDPOINTS_REST}) == 51
-    assert sum(1 for e in ep.CATALOGO_ENDPOINTS_REST if e.eh_leitura) == 36
+    assert len(ep.CATALOGO_ENDPOINTS_REST) == 91
+    assert len(ep.ENDPOINTS_POR_ID) == 91
+    assert len({e.caminho_completo for e in ep.CATALOGO_ENDPOINTS_REST}) == 46
+    assert sum(1 for e in ep.CATALOGO_ENDPOINTS_REST if e.eh_leitura) == 33
     assert all(e.metodo == "GET" and e.somente_leitura for e in ep.CATALOGO_ENDPOINTS_REST if e.recurso == "notas-fiscais")
+    # Endpoints aposentados na Frente B do ERP removidos do catálogo
+    assert not any(e.caminho.startswith("/enderecos") for e in ep.CATALOGO_ENDPOINTS_REST)
+    assert not any("/unidades" in e.caminho for e in ep.CATALOGO_ENDPOINTS_REST)
 
     banco = Banco(":memory:")
     banco.importar_pasta(RAIZ / "mockup-data")
@@ -1271,11 +1299,11 @@ def test_catalogo_101_endpoints_completo_e_exemplos_validos():
             assert corpo is None, spec.id
 
 
-def test_simulador_endpoints_leitura_36_e_ciclo_completo_101(tmp_path, monkeypatch):
+def test_simulador_endpoints_leitura_33_e_ciclo_completo_91(tmp_path, monkeypatch):
     from simulador import endpoints as ep
     from simulador.api import SimuladorEndpoints
 
-    chave_secreta = "mk_live_SEGREDO_BATERIA_101_NAO_VAZAR"
+    chave_secreta = "mk_live_SEGREDO_BATERIA_91_NAO_VAZAR"
     xml_exemplo = '<?xml version="1.0" encoding="UTF-8"?><nfeProc><NFe/></nfeProc>'
     pdf_exemplo = b"%PDF-1.4\n%DANFE SIMULADO\n%%EOF"
 
@@ -1301,21 +1329,21 @@ def test_simulador_endpoints_leitura_36_e_ciclo_completo_101(tmp_path, monkeypat
         return Resposta(200, {"id": "00000000-0000-4000-8000-000000005555", "ok": True})
 
     cli, calls = ClienteRestGravador.criar(monkeypatch, handler, chave=chave_secreta)
-    caminho_db = tmp_path / "bateria101.sqlite3"
+    caminho_db = tmp_path / "bateria91.sqlite3"
     banco = Banco(caminho_db)
     erros_403 = []
     sim = SimuladorEndpoints(banco, cli, ao_erro_403=erros_403.append)
 
-    # Bateria de leitura (36 GETs)
+    # Bateria de leitura (33 GETs)
     res_get = sim.simular_todos(somente_leitura=True)
-    assert res_get["total"] == 36 and res_get["esperado"] == 36
-    assert res_get["sucesso_2xx"] == 36 and res_get["erros"] == 0
+    assert res_get["total"] == 33 and res_get["esperado"] == 33
+    assert res_get["sucesso_2xx"] == 33 and res_get["erros"] == 0
 
-    # Bateria completa (todos os 101 endpoints)
+    # Bateria completa (todos os 91 endpoints)
     res_full = sim.simular_todos(somente_leitura=False)
-    assert res_full["total"] == 101 and res_full["esperado"] == 101
-    assert len({r.spec.id for r in res_full["resultados"]}) == 101
-    assert res_full["sucesso_2xx"] == 99
+    assert res_full["total"] == 91 and res_full["esperado"] == 91
+    assert len({r.spec.id for r in res_full["resultados"]}) == 91
+    assert res_full["sucesso_2xx"] == 89
     assert res_full["bloqueado_403"] == 1
     assert res_full["pre_condicao"] == 1
     assert res_full["erros"] == 0
@@ -1329,7 +1357,7 @@ def test_simulador_endpoints_leitura_36_e_ciclo_completo_101(tmp_path, monkeypat
 
     # Histórico filtra simulações e nunca grava a chave
     hist_sim = banco.historico(limite=300, operacao="simulacao")
-    assert len(hist_sim) == 137  # 36 + 101
+    assert len(hist_sim) == 124  # 33 + 91
     banco.con.close()
     assert chave_secreta.encode() not in caminho_db.read_bytes()
 
@@ -1354,7 +1382,6 @@ def test_cliente_api_metodos_novos_e_decodificacao_xml_pdf(monkeypatch):
     cli, calls = ClienteRestGravador.criar(monkeypatch, handler)
     assert cli.openapi().json["caminho"] == "/openapi.json"
     assert cli.obter_unitario("produto", "PRO/1").json["caminho"] == "/produtos/ext:PRO%2F1"
-    assert cli.listar_unidades_produto("PRO/1").json["caminho"] == "/produtos/ext:PRO%2F1/unidades?incluir_inativos=true"
     assert cli.criar_pedido({"origem": "bko"}).json["idem"] is True
     assert cli.obter_pedido("ped-1").json["caminho"] == "/pedidos/ped-1"
     assert cli.inativar_pedido("ped-1").json["caminho"] == "/pedidos/ped-1"
@@ -1372,7 +1399,7 @@ def test_cliente_api_metodos_novos_e_decodificacao_xml_pdf(monkeypatch):
     assert cli.atualizar_titulo("tit-1", {"vencimento": "2027-01-10"}).json["caminho"] == "/titulos/tit-1"
     assert cli.inativar_titulo("tit-1").json["caminho"] == "/titulos/tit-1"
     assert cli.registrar_baixa_titulo("tit-1", {"valor_cents": 100}).json["idem"] is True
-    assert len(calls) == 20
+    assert len(calls) == 19
 
 
 def test_delete_e_get_nao_enviam_content_type_application_json(monkeypatch):
@@ -1422,7 +1449,7 @@ def test_delete_e_get_nao_enviam_content_type_application_json(monkeypatch):
 
 
 def test_payloads_rest_conformes_ao_contrato_real_do_erp():
-    """Valida campo a campo os payloads de exemplo que falhavam com 400/422 no ERP em produção (v1.0.9 → v1.0.10)."""
+    """Valida campo a campo os payloads de exemplo conforme o contrato REST v1 do ERP (incluindo Frente B v1.0.12)."""
     from simulador import endpoints as ep
 
     # 1. Filial: endereço completo obrigatório (logradouro, numero, bairro, cidade, uf, cep) + CNPJ válido determinístico/único
@@ -1435,18 +1462,29 @@ def test_payloads_rest_conformes_ao_contrato_real_do_erp():
     assert fil_a["cnpj"] == fil_a2["cnpj"]  # determinístico na mesma rodada (POST e PUT batem)
     assert fil_a["cnpj"] != fil_b["cnpj"]  # sem conflito 409 entre rodadas diferentes
 
-    # 2. Produto (RN-CAD-04): NCM 84212300 combina oficialmente com CEST 0103700 (não 0106200)
+    # 2. Produto (RN-CAD-04 + RN-CAD-24): NCM/CEST válidos + Caixa Master embutida
     _, _, prod = ep.gerar_exemplo_endpoint(ep.buscar_endpoint("POST", "/v1/produtos"), sufixo_sim="AAA111")
     assert prod["ncm"] == "84212300"
     assert prod["cest"] == "0103700"
+    assert prod["unidade"] == "UN"
+    assert prod["caixa_master_unidade"] == "CX"
+    assert prod["caixa_master_quantidade"] == 12
+    assert prod["caixa_master_ean"] == "7891234567895"
 
-    # 3. Cliente (RN-CAD-03): endereço principal completo + CPF válido único por rodada
+    # 2b. Preço (RN-CAD-24): campo obrigatório `unidade`
+    _, _, prc = ep.gerar_exemplo_endpoint(ep.buscar_endpoint("POST", "/v1/precos"), sufixo_sim="AAA111")
+    assert prc["unidade"] == "UN"
+
+    # 3. Cliente (RN-CAD-03): 3 endereços IBGE completos (principal, cobranca, entrega) + CPF válido único por rodada
     _, _, cli_a = ep.gerar_exemplo_endpoint(ep.buscar_endpoint("POST", "/v1/clientes"), sufixo_sim="AAA111")
     _, _, cli_b = ep.gerar_exemplo_endpoint(ep.buscar_endpoint("POST", "/v1/clientes"), sufixo_sim="BBB222")
     assert k.cpf_valido(cli_a["documento"]) and k.cpf_valido(cli_b["documento"])
     assert cli_a["documento"] != cli_b["documento"]
-    for campo in ("logradouro", "numero", "bairro", "cidade", "uf", "cep"):
-        assert cli_a["endereco"].get(campo), f"cliente.endereco sem {campo}"
+    for chave_end in ("endereco_principal", "endereco_cobranca", "endereco_entrega"):
+        end = cli_a[chave_end]
+        for campo in ("codigo_uf", "uf", "codigo_municipio", "municipio", "bairro", "cep", "logradouro", "numero"):
+            assert end.get(campo), f"cliente.{chave_end} sem {campo}"
+        assert end["codigo_uf"] == "13" and end["uf"] == "AM" and end["codigo_municipio"] == "1302603"
 
     # 4. Pedido (RN-CAD-17): quantidade em Qtd4 (× 10^4 = 20000 para 2 UN) + condição e tabela do contexto
     ctx_ped = {
@@ -1473,7 +1511,7 @@ def test_payloads_rest_conformes_ao_contrato_real_do_erp():
     assert isinstance(est_patch["saldo"], int)
 
 
-def test_bateria_101_encadeia_contexto_criado_no_erp_sem_vazar_ids_locais(monkeypatch):
+def test_bateria_91_encadeia_contexto_criado_no_erp_sem_vazar_ids_locais(monkeypatch):
     """Com mockup-data carregado no SQLite (THA-*), a bateria completa deve encadear os SIM-* criados no ERP."""
     from simulador.api import SimuladorEndpoints
 
@@ -1492,6 +1530,8 @@ def test_bateria_101_encadeia_contexto_criado_no_erp_sem_vazar_ids_locais(monkey
     uuid_lote = "10000000-0000-4000-8000-000000000009"
 
     def handler(metodo, caminho, corpo, idem, extras):
+        assert not caminho.startswith("/enderecos"), f"Endpoint aposentado chamado: {caminho}"
+        assert "/unidades" not in caminho, f"Endpoint aposentado chamado: {caminho}"
         if metodo == "GET" and caminho == "/openapi.json":
             return Resposta(200, {"openapi": "3.1.0", "paths": {}})
         if metodo == "POST" and caminho == "/sinal":
@@ -1519,14 +1559,13 @@ def test_bateria_101_encadeia_contexto_criado_no_erp_sem_vazar_ids_locais(monkey
             return Resposta(201, {"id": uuid_pra, "external_id": corpo["external_id"]})
         if metodo == "POST" and caminho == "/produtos":
             assert corpo["ncm"] == "84212300" and corpo["cest"] == "0103700"
+            assert corpo["caixa_master_unidade"] == "CX" and corpo["caixa_master_quantidade"] == 12
             criados["produto"] = corpo
             return Resposta(201, {"id": uuid_pro, "external_id": corpo["external_id"]})
-        if metodo == "POST" and caminho.startswith("/produtos/") and caminho.endswith("/unidades"):
-            assert f"ext:{criados['produto']['external_id']}" in caminho
-            return Resposta(201, {"id": "10000000-0000-4000-8000-000000000012", "external_id": corpo["external_id"]})
         if metodo == "POST" and caminho == "/precos":
             assert corpo["filial_external_id"] == criados["filial"]["external_id"]
             assert corpo["produto_external_id"] == criados["produto"]["external_id"]
+            assert corpo["unidade"] == "UN"
             criados["preco"] = corpo
             return Resposta(201, {"id": "10000000-0000-4000-8000-000000000013", "external_id": corpo["external_id"], "tabela_preco_id": uuid_tab})
         if metodo == "POST" and caminho == "/estoque":
@@ -1536,11 +1575,12 @@ def test_bateria_101_encadeia_contexto_criado_no_erp_sem_vazar_ids_locais(monkey
         if metodo == "POST" and caminho == "/clientes":
             assert corpo["filial_external_id"] == criados["filial"]["external_id"]
             assert corpo["vendedor_external_id"] == criados["vendedor"]["external_id"]
+            assert corpo["endereco_principal"]["codigo_uf"] == "13"
+            assert corpo["endereco_principal"]["codigo_municipio"] == "1302603"
+            assert corpo["endereco_cobranca"]["codigo_municipio"] == "1302603"
+            assert corpo["endereco_entrega"]["codigo_municipio"] == "1302603"
             criados["cliente"] = corpo
             return Resposta(201, {"id": uuid_cli, "external_id": corpo["external_id"]})
-        if metodo == "POST" and caminho == "/enderecos":
-            assert corpo["cliente_external_id"] == criados["cliente"]["external_id"]
-            return Resposta(201, {"id": "10000000-0000-4000-8000-000000000015", "external_id": corpo["external_id"]})
         if metodo == "POST" and caminho == "/pedidos":
             assert corpo["filial_id"] == uuid_fil
             assert corpo["cliente_id"] == uuid_cli
@@ -1577,8 +1617,8 @@ def test_bateria_101_encadeia_contexto_criado_no_erp_sem_vazar_ids_locais(monkey
 
     cli, _ = ClienteRestGravador.criar(monkeypatch, handler)
     res = SimuladorEndpoints(banco, cli).simular_todos(somente_leitura=False)
-    assert res["total"] == 101
-    assert res["sucesso_2xx"] == 100
+    assert res["total"] == 91
+    assert res["sucesso_2xx"] == 90
     assert res["pre_condicao"] == 1
     assert res["erros"] == 0
 
@@ -1635,7 +1675,7 @@ def test_formatar_historico_txt_e_seguranca_sem_segredos():
     from simulador.api import VERSAO_SIMULADOR
     from simulador.banco import Banco, formatar_historico_txt
 
-    assert VERSAO_SIMULADOR == "1.0.11"
+    assert VERSAO_SIMULADOR == "1.0.12"
     tz_manaus = timezone(timedelta(hours=-4))
     banco = Banco(":memory:")
     segredo_custom = "SEGREDO_EXTERNO_NAO_VAZAR_999"
@@ -1792,11 +1832,11 @@ def test_v1_0_11_prazos_rn_cad_15_pedidos_filial_emissora_e_precondicoes(monkeyp
 
     cli, _ = ClienteRestGravador.criar(monkeypatch, handler)
     res = SimuladorEndpoints(banco_bat, cli).simular_todos(somente_leitura=False)
-    assert res["total"] == 101
+    assert res["total"] == 91
     assert res["erros"] == 0
     assert res["bloqueado_403"] == 5  # 5 GETs de notas-fiscais
     assert res["pre_condicao"] == 6   # 1 confirmar-inativacao (412) + 5 titulos sem NF-e (404)
-    assert res["sucesso_2xx"] == 90
+    assert res["sucesso_2xx"] == 80
 
     # Confere que pré-condições esperadas gravaram com_erro=0 e status explicativo no Histórico
     hist = banco_bat.historico(limite=200)
@@ -1805,6 +1845,111 @@ def test_v1_0_11_prazos_rn_cad_15_pedidos_filial_emissora_e_precondicoes(monkeyp
     h_tit = next(h for h in hist if h.get("recurso_rest") == "POST /v1/titulos")
     assert h_tit["status"] == "pre_condicao (sem NF-e)" and h_tit["com_erro"] == 0
     assert "RN-FAT-03" in h_tit["detalhe"]
+
+
+def test_v1_0_12_tres_enderecos_ibge_caixa_master_e_precos_duas_unidades():
+    """Frente B (PRs #1468, #1472, #1474): 3 endereços IBGE no cliente, Caixa Master no produto e preço por unidade (UN + CX)."""
+    # 1. Cliente com 3 endereços IBGE (principal, cobrança, entrega) + validações de coerência IBGE
+    cli_ok = {
+        "external_id": "CLI-IBGE-1", "ativo": "1", "razao_social": "Autopeças IBGE Ltda",
+        "filial_external_id": "F1", "limite_credito_cents": "100000", "documento": "19131243000197",
+        "endereco_principal_codigo_uf": "13", "endereco_principal_uf": "AM",
+        "endereco_principal_codigo_municipio": "1302603", "endereco_principal_municipio": "Manaus",
+        "endereco_principal_bairro": "Flores", "endereco_principal_cep": "69058795",
+        "endereco_principal_logradouro": "Av. Constantino Nery", "endereco_principal_numero": "500",
+        "endereco_cobranca_codigo_uf": "13", "endereco_cobranca_uf": "AM",
+        "endereco_cobranca_codigo_municipio": "1302603", "endereco_cobranca_municipio": "Manaus",
+        "endereco_cobranca_bairro": "Centro", "endereco_cobranca_cep": "69010001",
+        "endereco_cobranca_logradouro": "Av. Eduardo Ribeiro", "endereco_cobranca_numero": "120",
+        "endereco_entrega_codigo_uf": "15", "endereco_entrega_uf": "PA",
+        "endereco_entrega_codigo_municipio": "1501402", "endereco_entrega_municipio": "Belém",
+        "endereco_entrega_bairro": "Nazaré", "endereco_entrega_cep": "66035145",
+        "endereco_entrega_logradouro": "Av. Nazaré", "endereco_entrega_numero": "88",
+        "endereco_entrega_complemento": "Galpão 2",
+    }
+    payload_cli, erros_cli = k.para_payload_unitario("cliente", cli_ok)
+    assert erros_cli == []
+    assert "endereco" not in payload_cli
+    assert payload_cli["endereco_principal"]["codigo_uf"] == "13"
+    assert payload_cli["endereco_principal"]["codigo_municipio"] == "1302603"
+    assert payload_cli["endereco_cobranca"]["logradouro"] == "Av. Eduardo Ribeiro"
+    assert payload_cli["endereco_entrega"]["codigo_uf"] == "15"
+    assert payload_cli["endereco_entrega"]["codigo_municipio"] == "1501402"
+    assert payload_cli["endereco_entrega"]["complemento"] == "Galpão 2"
+
+    # PATCH removendo endereco_cobranca (limpo) envia null
+    patch_rm, erros_rm = k.para_payload_unitario(
+        "cliente",
+        {**cli_ok, "endereco_cobranca_codigo_uf": "", "endereco_cobranca_uf": "", "endereco_cobranca_codigo_municipio": "",
+         "endereco_cobranca_municipio": "", "endereco_cobranca_bairro": "", "endereco_cobranca_cep": "",
+         "endereco_cobranca_logradouro": "", "endereco_cobranca_numero": ""},
+        campos_alterados={"endereco_cobranca_logradouro"},
+    )
+    assert erros_rm == []
+    assert patch_rm == {"endereco_cobranca": None}
+
+    # Coerência IBGE: codigo_uf divergente da UF ou codigo_municipio fora do codigo_uf
+    _, err_uf = k.para_registro("cliente", {**cli_ok, "endereco_principal_codigo_uf": "35"})
+    assert any("endereco_principal_codigo_uf" in e for e in err_uf)
+    _, err_mun = k.para_registro("cliente", {**cli_ok, "endereco_entrega_codigo_municipio": "1302603"})
+    assert any("endereco_entrega_codigo_municipio" in e for e in err_mun)
+
+    # 2. Produto: unidade base (BALDE, L, KG, PCT, UN) + Caixa Master (RN-CAD-24)
+    for un_base in ("UN", "BALDE", "L", "KG", "PCT"):
+        p_reg, p_err = k.para_payload_unitario("produto", {
+            "external_id": f"P-{un_base}", "ativo": "1", "sku": f"SKU-{un_base}", "nome": f"Item {un_base}",
+            "unidade": un_base, "caixa_master_unidade": "CX", "caixa_master_quantidade": "6", "caixa_master_ean": "SEM GTIN",
+        })
+        assert p_err == [], (un_base, p_err)
+        assert p_reg["unidade"] == un_base and p_reg["caixa_master_unidade"] == "CX" and p_reg["caixa_master_quantidade"] == 6
+
+    # Caixa Master igual à unidade base ou sem quantidade é recusada
+    _, err_cm_igual = k.para_registro("produto", {
+        "external_id": "P-ERR1", "sku": "S1", "nome": "N", "unidade": "CX",
+        "caixa_master_unidade": "CX", "caixa_master_quantidade": "10",
+    })
+    assert any("caixa_master_unidade" in e for e in err_cm_igual)
+    _, err_cm_qtd = k.para_registro("produto", {
+        "external_id": "P-ERR2", "sku": "S2", "nome": "N", "unidade": "UN",
+        "caixa_master_unidade": "CX",
+    })
+    assert any("caixa_master_quantidade" in e for e in err_cm_qtd)
+
+    # 3. Preços: unidade obrigatória + 2 registros distintos (UN e CX) para o mesmo produto
+    _, err_sem_un = k.para_registro("preco", {
+        "external_id": "PRC-ERR", "tabela_external_id": "TAB-1", "tabela_nome": "Tabela 1",
+        "vigencia_inicio": "2026-12-01", "produto_external_id": "P-UN", "preco_cents": "4990",
+    })
+    assert any(e.startswith("unidade:") for e in err_sem_un)
+
+    prc_un, e_un = k.para_payload_unitario("preco", {
+        "external_id": "PRC-P1-UN", "ativo": "1", "tabela_external_id": "TAB-1", "tabela_nome": "Tabela 1",
+        "vigencia_inicio": "2026-12-01", "produto_external_id": "P-UN", "unidade": "UN", "preco_cents": "4990", "filial_external_id": "F1",
+    })
+    prc_cx, e_cx = k.para_payload_unitario("preco", {
+        "external_id": "PRC-P1-CX", "ativo": "1", "tabela_external_id": "TAB-1", "tabela_nome": "Tabela 1",
+        "vigencia_inicio": "2026-12-01", "produto_external_id": "P-UN", "unidade": "CX", "preco_cents": "56900", "filial_external_id": "F1",
+    })
+    assert e_un == [] and e_cx == []
+    assert prc_un["unidade"] == "UN" and prc_cx["unidade"] == "CX"
+    assert prc_un["produto_external_id"] == prc_cx["produto_external_id"]
+
+    # Confere também que a mockup-data gerada tem preços UN e CX para o mesmo produto, Caixa Master e 3 endereços IBGE
+    import csv
+    pasta = RAIZ / "mockup-data"
+    assert not (pasta / "produto_unidade.csv").exists()
+    assert not (pasta / "cliente_endereco.csv").exists()
+    with open(pasta / "preco.csv", encoding="utf-8-sig") as f:
+        unidades_por_prod: dict[str, set[str]] = {}
+        for r in csv.DictReader(f, delimiter=";"):
+            unidades_por_prod.setdefault(r["produto_external_id"], set()).add(r["unidade"])
+    assert any({"UN", "CX"} <= uns for uns in unidades_por_prod.values())
+    with open(pasta / "cliente.csv", encoding="utf-8-sig") as f:
+        clis = list(csv.DictReader(f, delimiter=";"))
+    assert all(len(c["endereco_principal_codigo_uf"]) == 2 and len(c["endereco_principal_codigo_municipio"]) == 7 for c in clis)
+    assert any(c["endereco_cobranca_codigo_municipio"] for c in clis)
+    assert any(c["endereco_entrega_codigo_municipio"] for c in clis)
+
 
 
 

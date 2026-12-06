@@ -20,20 +20,19 @@ LIMITE_REGISTROS_LOTE = 5000
 # Ordem de envio: cada cadastro só referencia os anteriores.
 ORDEM = [
     "filial", "vendedor", "forma_pagamento", "prazo_pagamento", "catalogo_no", "produto",
-    "produto_unidade", "preco", "estoque", "cliente", "cliente_endereco",
+    "preco", "estoque", "cliente",
 ]
 ROTULOS = {
     "filial": "Filiais", "vendedor": "Vendedores", "forma_pagamento": "Formas de pagamento",
-    "prazo_pagamento": "Prazos de pagamento", "catalogo_no": "Catálogo (árvore)", "produto": "Produtos", "produto_unidade": "Unidades",
-    "preco": "Preços", "estoque": "Estoque", "cliente": "Clientes", "cliente_endereco": "Endereços de clientes",
+    "prazo_pagamento": "Prazos de pagamento", "catalogo_no": "Catálogo (árvore)", "produto": "Produtos",
+    "preco": "Preços", "estoque": "Estoque", "cliente": "Clientes",
 }
 DEPENDE = {
-    "vendedor": ["filial"], "prazo_pagamento": ["forma_pagamento"], "produto_unidade": ["produto"],
+    "vendedor": ["filial"], "prazo_pagamento": ["forma_pagamento"],
     "preco": ["filial", "produto"], "estoque": ["filial", "produto"], "cliente": ["filial", "vendedor"],
-    "cliente_endereco": ["cliente"],
 }
 
-# Mapeamento 1:1 das 11 tabelas locais para os 10 recursos de cadastros da API REST central (ADR 0027 §3.2).
+# Mapeamento 1:1 das 9 tabelas locais para os 9 recursos de cadastros da API REST central (ADR 0027 §3.2).
 RECURSO_REST: dict[str, str] = {
     "filial": "filiais",
     "vendedor": "vendedores",
@@ -41,17 +40,15 @@ RECURSO_REST: dict[str, str] = {
     "forma_pagamento": "formas-pagamento",
     "prazo_pagamento": "prazos-pagamento",
     "produto": "produtos",
-    "produto_unidade": "produtos",
     "preco": "precos",
     "estoque": "estoque",
     "cliente": "clientes",
-    "cliente_endereco": "enderecos",
 }
 
-# Os 10 recursos REST de cadastros na ordem de dependência.
+# Os 9 recursos REST de cadastros na ordem de dependência (sem /v1/enderecos e sem /v1/produtos/:id/unidades).
 RECURSOS_CADASTROS_REST: tuple[str, ...] = (
     "filiais", "vendedores", "formas-pagamento", "prazos-pagamento", "catalogo",
-    "produtos", "precos", "estoque", "clientes", "enderecos",
+    "produtos", "precos", "estoque", "clientes",
 )
 
 # Os 4 recursos operacionais / de retorno do ERP (mão dupla, ADR 0027 §3.2 e §3.3.1).
@@ -100,7 +97,6 @@ ROTULOS_RECURSOS_REST: dict[str, str] = {
     "precos": "Preços",
     "estoque": "Estoque",
     "clientes": "Clientes",
-    "enderecos": "Endereços de clientes",
     "pedidos": "Pedidos (ERP)",
     "pre-cadastros": "Pré-cadastros (ERP)",
     "notas-fiscais": "Notas fiscais (ERP)",
@@ -134,6 +130,15 @@ NIVEL_MAXIMO_CATALOGO = 8
 # RN-CAD-09: códigos de forma aceitos (dicionário do tPag do ERP).
 FORMAS_ACEITAS = {"DINHEIRO", "PIX", "CARTAO", "CARTAO_CREDITO", "CARTAO_DEBITO", "BOLETO"}
 
+# Códigos IBGE das UFs (2 primeiros dígitos do código de município, espelho de modules/cadastros/domain/municipio.ts).
+CODIGO_UF: dict[str, str] = {
+    "RO": "11", "AC": "12", "AM": "13", "RR": "14", "PA": "15", "AP": "16", "TO": "17",
+    "MA": "21", "PI": "22", "CE": "23", "RN": "24", "PB": "25", "PE": "26", "AL": "27",
+    "SE": "28", "BA": "29", "MG": "31", "ES": "32", "RJ": "33", "SP": "35", "PR": "41",
+    "SC": "42", "RS": "43", "MS": "50", "MT": "51", "GO": "52", "DF": "53",
+}
+TIPOS_ENDERECO_CLIENTE: tuple[str, ...] = ("principal", "cobranca", "entrega")
+
 
 @dataclass(frozen=True)
 class Campo:
@@ -152,8 +157,28 @@ def _t(nome, obrig=False, maximo=None, padrao=None, opcoes=None):
 
 
 UF = r"^[A-Z]{2}$"
+CODIGO_UF_PADRAO = r"^\d{2}$"
+CODIGO_MUNICIPIO_PADRAO = r"^\d{7}$"
 CEP = r"^\d{8}$"
-SIGLA = r"^[A-Z]{1,4}$"
+UNIDADE_VENDA = r"^[A-Z]{1,10}$"
+SIGLA = UNIDADE_VENDA
+EAN_PADRAO = r"^(\d{8}|\d{12,14}|SEM GTIN)$"
+
+
+def _campos_endereco_cliente(tipo: str) -> list[Campo]:
+    p = f"endereco_{tipo}_"
+    return [
+        _t(f"{p}codigo_uf", False, 2, CODIGO_UF_PADRAO),
+        _t(f"{p}uf", False, 2, UF),
+        _t(f"{p}codigo_municipio", False, 7, CODIGO_MUNICIPIO_PADRAO),
+        _t(f"{p}municipio", False, 120),
+        _t(f"{p}bairro", False, 60),
+        _t(f"{p}cep", False, 8, CEP),
+        _t(f"{p}logradouro", False, 160),
+        _t(f"{p}numero", False, 20),
+        _t(f"{p}complemento", False, 60),
+    ]
+
 
 CAMPOS: dict[str, list[Campo]] = {
     "filial": [_t("codigo", True, 20), _t("nome", True, 60), _t("cnpj", False, 18, r"^\d{14}$"), _t("crt", False, None, None, ("1", "2", "3", "4")),
@@ -166,22 +191,25 @@ CAMPOS: dict[str, list[Campo]] = {
     # Nó do catálogo (CATEGORIA › SISTEMA › FAMILIA › LINHA): o pai vem antes do filho; a raiz tem pai_external_id vazio.
     "catalogo_no": [_t("codigo", True, 60), _t("nome", True, 120), _t("pai_external_id", False, 200),
                     Campo("nivel", "inteiro", True, minimo_num=1, maximo_num=NIVEL_MAXIMO_CATALOGO), Campo("ordem", "inteiro", True, minimo_num=0)],
-    "produto": [_t("sku", True, 60), _t("nome", True, 120), _t("unidade", True, None, SIGLA), _t("ean"), _t("marca", False, 60),
-                _t("ncm", False, None, r"^\d{8}$"), _t("cest", padrao=r"^[0-9]{7}$"),
+    "produto": [_t("sku", True, 60), _t("nome", True, 120), _t("unidade", True, 10, UNIDADE_VENDA), _t("ean"),
+                _t("caixa_master_unidade", False, 10, UNIDADE_VENDA),
+                Campo("caixa_master_quantidade", "numero", False, minimo_num=1e-9),
+                _t("caixa_master_ean", False, 14, EAN_PADRAO),
+                _t("marca", False, 60), _t("ncm", False, None, r"^\d{8}$"), _t("cest", padrao=r"^[0-9]{7}$"),
                 _t("catalogo_no_external_id", False, 200), _t("categoria", False, 80), _t("marca_codigo", False, 30), _t("aplicacao"),
                 *[_t(f"referencia_{i}", False, 30) for i in range(1, MAX_REFERENCIAS + 1)],
                 *[_t(f"marca_referencia_{i}", False, 60) for i in range(1, MAX_REFERENCIAS + 1)],
                 Campo("oferece_junto", "lista")],
-    "produto_unidade": [_t("produto_external_id", True, 200), _t("unidade", True, None, SIGLA), Campo("fator", "numero", True, minimo_num=1e-9), _t("ean"), Campo("padrao", "booleano", True)],
     "preco": [_t("tabela_external_id", True, 200), _t("tabela_nome", True, 120), Campo("vigencia_inicio", "data", True), Campo("vigencia_fim", "data"),
-              _t("produto_external_id", True, 200), Campo("preco_cents", "inteiro", True, minimo_num=0), _t("filial_external_id", False, 200)],
+              _t("produto_external_id", True, 200), _t("unidade", True, 10, UNIDADE_VENDA),
+              Campo("preco_cents", "inteiro", True, minimo_num=0), _t("filial_external_id", False, 200)],
     "estoque": [_t("deposito_external_id", True, 200), _t("deposito_nome", False, 120), _t("produto_external_id", True, 200), Campo("saldo", "numero", True), _t("filial_external_id", True, 200)],
     "cliente": [_t("razao_social", True, 60), _t("nome_fantasia", False, 60), _t("documento"), _t("inscricao_estadual"), _t("vendedor_external_id", False, 200),
                 _t("filial_external_id", True, 200), Campo("limite_credito_cents", "inteiro", True, minimo_num=0), Campo("formas_pagamento", "lista"),
                 Campo("prazo_medio_max_dias", "inteiro", minimo_num=0),
-                _t("endereco_logradouro"), _t("endereco_numero"), _t("endereco_complemento"), _t("endereco_bairro"), _t("endereco_cidade"), _t("endereco_uf", False, None, UF), _t("endereco_cep")],
-    "cliente_endereco": [_t("cliente_external_id", True, 200), _t("logradouro", True, 60), _t("cidade", True, 60), _t("uf", True, None, UF), _t("numero"), _t("complemento"),
-                         _t("bairro"), _t("cep"), _t("tipo", True, None, None, ("principal", "entrega", "cobranca")), Campo("principal", "booleano", True)],
+                *_campos_endereco_cliente("principal"),
+                *_campos_endereco_cliente("cobranca"),
+                *_campos_endereco_cliente("entrega")],
 }
 COMUNS = ["external_id", "ativo", "alterado_em"]
 COLUNAS_DATA_HORA = {"alterado_em", "atualizado_em", "emitida_em", "deletado_em"}
@@ -202,9 +230,7 @@ def recurso_rest(cadastro: str) -> str:
 
 
 def recurso_cursor(cadastro: str) -> str:
-    """Nome da entidade/recurso usado em GET /v1/cursores/:entidade sem colisão entre produto e produto_unidade."""
-    if cadastro == "produto_unidade":
-        return "produto_unidade"
+    """Nome da entidade/recurso usado em GET /v1/cursores/:entidade."""
     return recurso_rest(cadastro)
 
 
@@ -216,13 +242,8 @@ def url_external_id(external_id: str) -> str:
     return "ext:" + urllib.parse.quote(ext, safe="")
 
 
-def caminho_unitario(cadastro: str, external_id: str | None = None, produto_external_id: str | None = None) -> str:
+def caminho_unitario(cadastro: str, external_id: str | None = None) -> str:
     """Monta o caminho relativo sob `/v1` para operação unitária REST."""
-    if cadastro == "produto_unidade":
-        if not produto_external_id:
-            raise ValueError("produto_external_id é obrigatório para unidade de produto")
-        base = f"/produtos/{url_external_id(produto_external_id)}/unidades"
-        return f"{base}/{url_external_id(external_id)}" if external_id else base
     rec = recurso_rest(cadastro)
     return f"/{rec}/{url_external_id(external_id)}" if external_id else f"/{rec}"
 
@@ -284,6 +305,14 @@ def _numero(s: str) -> float:
     return float(s)
 
 
+def _extrair_campo_endereco(nome_campo: str) -> tuple[str, str] | None:
+    for tipo in TIPOS_ENDERECO_CLIENTE:
+        pref = f"endereco_{tipo}_"
+        if nome_campo.startswith(pref):
+            return tipo, nome_campo[len(pref):]
+    return None
+
+
 def para_registro(cadastro: str, linha: dict[str, str]) -> tuple[dict, list[str]]:
     """Converte uma linha da tabela (textos) no registro da API e devolve (registro, erros). O erro nunca ecoa o valor."""
     erros: list[str] = []
@@ -294,7 +323,7 @@ def para_registro(cadastro: str, linha: dict[str, str]) -> tuple[dict, list[str]
     if ativo_txt not in VERDADE | FALSO:
         erros.append("ativo: use 1/0 ou sim/não")
     reg: dict = {"external_id": ext, "ativo": ativo_txt in VERDADE, "alterado_em": (linha.get("alterado_em") or "").strip() or agora_utc()}
-    endereco: dict = {}
+    enderecos_cli: dict[str, dict] = {tipo: {} for tipo in TIPOS_ENDERECO_CLIENTE}
     for c in CAMPOS[cadastro]:
         bruto = (linha.get(c.nome) or "").strip()
         if not bruto:
@@ -305,7 +334,8 @@ def para_registro(cadastro: str, linha: dict[str, str]) -> tuple[dict, list[str]
             if c.tipo == "inteiro":
                 valor = int(round(_numero(bruto)))
             elif c.tipo == "numero":
-                valor = _numero(bruto)
+                num = _numero(bruto)
+                valor = int(num) if c.nome == "caixa_master_quantidade" and num.is_integer() else num
             elif c.tipo == "booleano":
                 if bruto.lower() not in VERDADE | FALSO:
                     raise ValueError
@@ -330,14 +360,37 @@ def para_registro(cadastro: str, linha: dict[str, str]) -> tuple[dict, list[str]
             erros.append(f"{c.nome}: abaixo do mínimo")
         if c.maximo_num is not None and isinstance(valor, (int, float)) and valor > c.maximo_num:
             erros.append(f"{c.nome}: acima do máximo")
-        if c.nome.startswith("endereco_"):
-            endereco[c.nome[9:]] = valor
+        end_info = _extrair_campo_endereco(c.nome) if cadastro == "cliente" else None
+        if end_info is not None:
+            tipo_end, subcampo = end_info
+            enderecos_cli[tipo_end][subcampo] = valor
         elif c.nome.startswith(("referencia_", "marca_referencia_")):
             continue  # viram o array `referencias` logo abaixo
         else:
             reg[c.nome] = valor
-    if endereco:
-        reg["endereco"] = endereco
+    if cadastro == "cliente":
+        for tipo_end in TIPOS_ENDERECO_CLIENTE:
+            end = enderecos_cli[tipo_end]
+            if not end:
+                continue
+            cod_uf = end.get("codigo_uf")
+            uf = end.get("uf")
+            cod_mun = end.get("codigo_municipio")
+            if uf and uf not in CODIGO_UF:
+                erros.append(f"endereco_{tipo_end}_uf: UF desconhecida")
+            elif cod_uf and uf and CODIGO_UF.get(uf) != cod_uf:
+                erros.append(f"endereco_{tipo_end}_codigo_uf: não corresponde à UF informada")
+            if cod_mun and cod_uf and cod_mun[:2] != cod_uf:
+                erros.append(f"endereco_{tipo_end}_codigo_municipio: não pertence ao codigo_uf informado")
+            elif cod_mun and uf and uf in CODIGO_UF and cod_mun[:2] != CODIGO_UF[uf]:
+                erros.append(f"endereco_{tipo_end}_codigo_municipio: não pertence à UF informada")
+            reg[f"endereco_{tipo_end}"] = end
+        # Espelho `endereco` (com `cidade`) para compatibilidade do worker de lotes (/v1/clientes/lotes).
+        if "endereco_principal" in reg:
+            ep = dict(reg["endereco_principal"])
+            if "municipio" in ep and "cidade" not in ep:
+                ep["cidade"] = ep["municipio"]
+            reg["endereco"] = ep
     if cadastro == "produto":
         referencias = []
         for i in range(1, MAX_REFERENCIAS + 1):
@@ -347,6 +400,17 @@ def para_registro(cadastro: str, linha: dict[str, str]) -> tuple[dict, list[str]
                 referencias.append({"marca_nome": marca, "codigo": codigo})
         if referencias:
             reg["referencias"] = referencias
+        # RN-CAD-24: coerência da Caixa Master embutida no produto.
+        cm_un_bruto = (linha.get("caixa_master_unidade") or "").strip()
+        cm_qtd_bruto = (linha.get("caixa_master_quantidade") or "").strip()
+        cm_ean_bruto = (linha.get("caixa_master_ean") or "").strip()
+        if cm_un_bruto or cm_qtd_bruto or cm_ean_bruto:
+            if not cm_un_bruto:
+                erros.append("caixa_master_unidade: obrigatório ao informar Caixa Master")
+            elif reg.get("caixa_master_unidade") and reg.get("unidade") and reg["caixa_master_unidade"] == reg["unidade"]:
+                erros.append("caixa_master_unidade: deve ser diferente da unidade base")
+            if not cm_qtd_bruto:
+                erros.append("caixa_master_quantidade: obrigatório ao informar Caixa Master")
     # regras de dígito e dicionário que o ERP também confere
     if cadastro == "filial" and reg.get("cnpj") and not cnpj_valido(reg["cnpj"]):
         erros.append("cnpj: dígito verificador inválido")
@@ -369,31 +433,16 @@ def para_payload_unitario(
     cadastro: str,
     linha: dict[str, str],
     campos_alterados: set[str] | list[str] | tuple[str, ...] | None = None,
-    unidades: list[dict[str, str]] | None = None,
 ) -> tuple[dict, list[str]]:
     """Monta o payload JSON limpo para POST/PUT (completo) ou PATCH (somente `campos_alterados`).
 
-    Reaproveita `para_registro()` sem inventar campos nem regras de negócio, remove `alterado_em` e
-    anexa `unidades[]` em `produto` quando fornecidas.
+    Reaproveita `para_registro()` sem inventar campos nem regras de negócio e remove `alterado_em`.
+    Em `cliente`, envia os 3 endereços IBGE canônicos (`endereco_principal`, `endereco_cobranca`, `endereco_entrega`).
     """
     reg, erros = para_registro(cadastro, linha)
     reg.pop("alterado_em", None)
-
-    if cadastro == "produto" and unidades:
-        lista_unidades = []
-        for idx, u in enumerate(unidades):
-            u_linha = dict(u)
-            if not u_linha.get("produto_external_id") and linha.get("external_id"):
-                u_linha["produto_external_id"] = linha["external_id"]
-            u_reg, u_erros = para_registro("produto_unidade", u_linha)
-            u_reg.pop("alterado_em", None)
-            u_reg.pop("produto_external_id", None)
-            if u_erros:
-                erros.extend(f"unidades[{idx}].{e}" for e in u_erros)
-            else:
-                lista_unidades.append(u_reg)
-        if lista_unidades:
-            reg["unidades"] = lista_unidades
+    if cadastro == "cliente":
+        reg.pop("endereco", None)
 
     if campos_alterados is not None:
         alterados = {c for c in campos_alterados if c != "alterado_em"}
@@ -404,17 +453,25 @@ def para_payload_unitario(
             or e.split(":", 1)[0] in alterados
         ]
         parcial: dict = {}
-        endereco_alterado = {c[9:] for c in alterados if c.startswith("endereco_")}
         ref_alterada = any(c.startswith(("referencia_", "marca_referencia_")) for c in alterados)
+        ends_alterados: dict[str, set[str]] = {}
+        if cadastro == "cliente":
+            for tipo in TIPOS_ENDERECO_CLIENTE:
+                pref = f"endereco_{tipo}_"
+                subs = {c[len(pref):] for c in alterados if c.startswith(pref)}
+                if subs:
+                    ends_alterados[f"endereco_{tipo}"] = subs
         for chave, valor in reg.items():
-            if chave == "endereco" and endereco_alterado:
-                parcial["endereco"] = {k_e: v_e for k_e, v_e in valor.items() if k_e in endereco_alterado}
+            if chave in ends_alterados:
+                parcial[chave] = {k_e: v_e for k_e, v_e in valor.items() if k_e in ends_alterados[chave]}
             elif chave == "referencias" and ref_alterada:
                 parcial["referencias"] = valor
-            elif chave == "unidades" and ("unidades" in alterados or unidades):
-                parcial["unidades"] = valor
             elif chave in alterados:
                 parcial[chave] = valor
+        if cadastro == "cliente":
+            for chave_end in ends_alterados:
+                if chave_end not in parcial and chave_end != "endereco_principal":
+                    parcial[chave_end] = None
         return parcial, erros
 
     return reg, erros

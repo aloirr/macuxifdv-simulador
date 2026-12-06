@@ -72,7 +72,7 @@ def test_formulario_fiscal_mostra_e_grava_texto(app, monkeypatch, cadastro, rotu
         corpo = janela.winfo_children()[0]
         rotulo = next(w for w in corpo.winfo_children()
                       if isinstance(w, ttk.Label) and str(w.cget("text")) in rotulos)
-        campo_tela = corpo.grid_slaves(row=rotulo.grid_info()["row"], column=1)[0]
+        campo_tela = corpo.grid_slaves(row=rotulo.grid_info()["row"], column=int(rotulo.grid_info()["column"]) + 1)[0]
         app.setvar(campo_tela.cget("textvariable"), valor)
         gravar = next(w for w in corpo.winfo_children()
                       if isinstance(w, ttk.Button) and str(w.cget("text")) == "Gravar")
@@ -194,27 +194,48 @@ def test_aba_historico_filtra_operacoes_e_habilita_trava_30(app):
     assert not app.bt_confirmar_inativacao.instate(("disabled",))
 
 
-def test_polimento_r2_produto_unidade_e_textos_enxutos(app):
+def test_polimento_r2_url_contextual_cliente_3_enderecos_e_textos_enxutos(app):
     from simulador import contrato as k
 
-    # Item 7: faixa contextual de produto_unidade inclui /{k.url_external_id(ext)}
+    # Faixa contextual de produto inclui /v1/produtos/{k.url_external_id(ext)} com Caixa Master
     app._selecionar_grupo("locais")
-    app.banco.gravar("produto_unidade", {
-        "external_id": "UNI/CX 10",
+    app.banco.gravar("produto", {
+        "external_id": "PRO/01",
         "ativo": "1",
-        "produto_external_id": "PRO/01",
-        "unidade": "CX",
-        "fator": "10",
-        "padrao": "0",
+        "sku": "PRO/01",
+        "nome": "Filtro Caixa Master",
+        "unidade": "UN",
+        "caixa_master_unidade": "CX",
+        "caixa_master_quantidade": "12",
+        "caixa_master_ean": "7891234567895",
     })
-    app.var_cad.set(k.ROTULOS["produto_unidade"])
+    app.var_cad.set(k.ROTULOS["produto"])
     app._listar()
-    app.grade.selection_set("UNI/CX 10")
+    app.grade.selection_set("PRO/01")
     app._atualizar_contexto_dados()
     ctx_txt = str(app.lbl_contexto.cget("text"))
-    assert "/v1/produtos/ext:PRO%2F01/unidades/ext:UNI%2FCX%2010" in ctx_txt
+    assert "/v1/produtos/ext:PRO%2F01" in ctx_txt
 
-    # Item 8: textos enxutos sem duplicação
+    # Formulário de cliente (com 3 endereços IBGE) abre em 2 colunas e cabe na altura da tela
+    app.var_cad.set(k.ROTULOS["cliente"])
+    app._formulario({
+        "external_id": "CLI-3END-UI",
+        "razao_social": "Auto Peças 3 Endereços",
+        "documento": "11222333000181",
+        "endereco_principal_codigo_uf": "13",
+        "endereco_principal_uf": "AM",
+        "endereco_principal_codigo_municipio": "1302603",
+        "endereco_principal_municipio": "Manaus",
+    }, novo=True)
+    janela = _janela_do_formulario(app)
+    try:
+        app.update_idletasks()
+        assert janela.winfo_reqheight() <= janela.winfo_screenheight()
+    finally:
+        if janela.winfo_exists():
+            janela.destroy()
+
+    # Textos enxutos sem duplicação
     assert "keyring" not in app._texto_chave_guardada().lower()
     assert "8 primeiros" not in app._texto_chave_guardada().lower()
     assert "somente leitura" not in str(app.rb_notas.cget("text")).lower()
@@ -227,13 +248,20 @@ def test_polimento_r2_produto_unidade_e_textos_enxutos(app):
     app._selecionar_grupo("locais")
 
 
-def test_aba_endpoints_101_e_titulos_na_aba_dados(app):
+def test_aba_endpoints_91_e_titulos_na_aba_dados(app):
     from simulador import endpoints as ep
     from simulador.api import Resposta, ResultadoSimulacaoEndpoint
 
-    # 101 endpoints carregados na nova aba Endpoints
-    assert len(app.grade_ep.get_children()) == 101
-    assert "101" in str(app.lbl_ep_cont.cget("text"))
+    total_eps = len(ep.CATALOGO_ENDPOINTS_REST)
+    total_gets = sum(1 for e in ep.CATALOGO_ENDPOINTS_REST if e.metodo == "GET")
+    assert total_eps == 91
+    assert total_gets == 33
+
+    # 91 endpoints carregados na aba Endpoints (sem enderecos nem produtos/{id}/unidades)
+    ids_ep = list(app.grade_ep.get_children())
+    assert len(ids_ep) == total_eps
+    assert str(total_eps) in str(app.lbl_ep_cont.cget("text"))
+    assert all("/v1/enderecos" not in i and "/unidades" not in i for i in ids_ep)
 
     # Filtro por recurso: titulos = 6, notas-fiscais = 5
     app.var_ep_recurso.set(app._rotulo_combo_ep_recurso("titulos"))
@@ -244,11 +272,11 @@ def test_aba_endpoints_101_e_titulos_na_aba_dados(app):
     app._listar_endpoints()
     assert len(app.grade_ep.get_children()) == 5
 
-    # Filtro por método GET em todos os recursos = 36
+    # Filtro por método GET em todos os recursos = 33
     app.var_ep_recurso.set(app._rotulo_combo_ep_recurso("todos"))
     app.var_ep_metodo.set("GET")
     app._listar_endpoints()
-    assert len(app.grade_ep.get_children()) == 36
+    assert len(app.grade_ep.get_children()) == total_gets
 
     # Busca livre por baixas
     app.var_ep_metodo.set("Todos")

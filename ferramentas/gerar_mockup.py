@@ -5,8 +5,8 @@ Uso: python ferramentas/gerar_mockup.py [--catalogo <extrato.csv | BASE_BAP_UNIF
               ou da aba PRODUTOS da base unificada (.xlsx, precisa do openpyxl);
               nunca lê as colunas de preço nem de estoque da base
   --seco      só confere e conta, sem gravar
-Gera filial, vendedor, forma_pagamento e prazo_pagamento; com --catalogo, catalogo_no e produto; e, a partir do produto.csv,
-preco, estoque, produto_unidade, cliente e cliente_endereco.
+Gera filial, vendedor, forma_pagamento e prazo_pagamento; com --catalogo, catalogo_no e produto (com Caixa Master); e, a partir
+do produto.csv, preco (com unidade UN e CX), estoque e cliente (com 3 endereços IBGE embutidos: principal, cobrança e entrega).
 """
 from __future__ import annotations
 
@@ -25,15 +25,15 @@ PASTA = RAIZ / "mockup-data"
 SEMENTE = 2808
 TOTAL_CLIENTES = 4466
 
-# região → (filial, tabela, cidades com faixa de CEP)
+# região → (filial, tabela, cidades com código IBGE 7 dígitos e faixa de CEP)
 REGIOES = {
-    "AM": ("THA-FIL-0101001", "AM1", [("Manaus", 69000, 69099), ("Itacoatiara", 69100, 69109), ("Parintins", 69150, 69159), ("Manacapuru", 69400, 69409)]),
-    "RR": ("THA-FIL-0101002", "RR1", [("Boa Vista", 69300, 69339), ("Rorainopolis", 69375, 69375)]),
-    "AP": ("THA-FIL-0101003", "AP1", [("Macapa", 68900, 68914), ("Santana", 68925, 68929)]),
-    "PA": ("THA-FIL-0101004", "PA1", [("Belem", 66000, 66999), ("Santarem", 68005, 68099), ("Maraba", 68500, 68509)]),
-    "MA": ("THA-FIL-0101005", "MA1", [("Sao Luis", 65000, 65109), ("Imperatriz", 65900, 65919)]),
-    "MT": ("THA-FIL-0101006", "MT1", [("Cuiaba", 78000, 78109), ("Sinop", 78550, 78559)]),
-    "RO": ("THA-FIL-0101007", "RO1", [("Porto Velho", 76800, 76834)]),
+    "AM": ("THA-FIL-0101001", "AM1", [("Manaus", "1302603", 69000, 69099), ("Itacoatiara", "1301902", 69100, 69109), ("Parintins", "1303403", 69150, 69159), ("Manacapuru", "1302504", 69400, 69409)]),
+    "RR": ("THA-FIL-0101002", "RR1", [("Boa Vista", "1400100", 69300, 69339), ("Rorainópolis", "1400472", 69375, 69375)]),
+    "AP": ("THA-FIL-0101003", "AP1", [("Macapá", "1600303", 68900, 68914), ("Santana", "1600600", 68925, 68929)]),
+    "PA": ("THA-FIL-0101004", "PA1", [("Belém", "1501402", 66000, 66999), ("Santarém", "1506807", 68005, 68099), ("Marabá", "1504208", 68500, 68509)]),
+    "MA": ("THA-FIL-0101005", "MA1", [("São Luís", "2111300", 65000, 65109), ("Imperatriz", "2105302", 65900, 65919)]),
+    "MT": ("THA-FIL-0101006", "MT1", [("Cuiabá", "5103403", 78000, 78109), ("Sinop", "5107909", 78550, 78559)]),
+    "RO": ("THA-FIL-0101007", "RO1", [("Porto Velho", "1100205", 76800, 76834)]),
 }
 PESOS_UF = {"AM": 52, "RR": 13, "AP": 11, "PA": 11, "MA": 9, "MT": 3, "RO": 1}
 BAIRROS = ["Centro", "Distrito Industrial", "Cidade Nova", "Aleixo", "Flores", "Sao Jose", "Jardim Primavera", "Vila Nova", "Santa Luzia", "Alvorada"]
@@ -224,7 +224,7 @@ def cadastros_base(seco: bool, catalogo: Path | None) -> None:
     """Filiais, vendedores, formas, prazos e (com --catalogo) os produtos a partir da base unificada do catálogo (aba PRODUTOS)."""
     filiais = []
     for i, (uf, (fil, _, cidades)) in enumerate(REGIOES.items(), start=1):
-        cidade, cep_ini, _ = cidades[0]
+        cidade, _ibge, cep_ini, _ = cidades[0]
         b = "11222333" + f"{i:04d}"  # CNPJ fictício: mesma raiz, ordem = número da filial, com DV
         p1 = [5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2]
         b += dv(b, p1)
@@ -242,6 +242,14 @@ def cadastros_base(seco: bool, catalogo: Path | None) -> None:
     gravar("prazo_pagamento", prazos, seco)
     if catalogo:
         produtos, nos = montar_produtos_e_nos(ler_catalogo(catalogo))
+        # Caixa Master embutida nos primeiros 200 produtos ativos (substitui produto_unidade.csv, RN-CAD-24)
+        ativos_cm = 0
+        for p in produtos:
+            if p["ativo"] == "1" and ativos_cm < 200:
+                p["caixa_master_unidade"] = "CX"
+                p["caixa_master_quantidade"] = "10"
+                p["caixa_master_ean"] = ""
+                ativos_cm += 1
         gravar("catalogo_no", nos, seco)
         gravar("produto", produtos, seco)
 
@@ -254,14 +262,29 @@ def main(seco: bool) -> None:
     prazos = ler("prazo_pagamento")
     formas = {f["external_id"]: f["codigo"] for f in ler("forma_pagamento")}
 
-    # preços: cada produto ativo na tabela de cada região (preço fictício, com variação de até 8% entre regiões)
+    # preços: cada produto ativo na tabela de cada região com unidade base (UN) + preço próprio de Caixa Master (CX) quando houver (RN-CAD-24)
     precos = []
     for p in ativos:
         base = r.randint(990, 49990)
+        un_base = (p.get("unidade") or "UN").strip().upper()
+        cm_un = (p.get("caixa_master_unidade") or "").strip().upper()
+        cm_qtd = float(p["caixa_master_quantidade"]) if (p.get("caixa_master_quantidade") or "").strip() else 0.0
         for uf, (fil, tab, _) in REGIOES.items():
-            precos.append({"external_id": f"THA-PRE-{tab}-{p['sku']}", "ativo": "1", "tabela_external_id": f"THA-TAB-{tab}", "tabela_nome": f"Tabela {tab}",
-                           "vigencia_inicio": "2026-11-01", "produto_external_id": p["external_id"], "preco_cents": str(int(base * r.uniform(0.92, 1.08))),
-                           "filial_external_id": fil})
+            preco_un = int(base * r.uniform(0.92, 1.08))
+            precos.append({
+                "external_id": f"THA-PRE-{tab}-{p['sku']}", "ativo": "1",
+                "tabela_external_id": f"THA-TAB-{tab}", "tabela_nome": f"Tabela {tab}",
+                "vigencia_inicio": "2026-11-01", "produto_external_id": p["external_id"],
+                "unidade": un_base, "preco_cents": str(preco_un), "filial_external_id": fil,
+            })
+            if cm_un and cm_qtd > 0:
+                preco_cm = int(round(preco_un * cm_qtd * 0.95))
+                precos.append({
+                    "external_id": f"THA-PRE-{tab}-{p['sku']}-{cm_un}", "ativo": "1",
+                    "tabela_external_id": f"THA-TAB-{tab}", "tabela_nome": f"Tabela {tab}",
+                    "vigencia_inicio": "2026-11-01", "produto_external_id": p["external_id"],
+                    "unidade": cm_un, "preco_cents": str(preco_cm), "filial_external_id": fil,
+                })
     gravar("preco", precos, seco)
 
     # estoque: depósito 01 de cada filial; a matriz tem todos os ativos, as outras ~30%
@@ -273,36 +296,54 @@ def main(seco: bool) -> None:
                                 "deposito_nome": "Depósito 01", "produto_external_id": p["external_id"], "saldo": str(r.randint(0, 80)), "filial_external_id": fil})
     gravar("estoque", estoque, seco)
 
-    # embalagem: caixa com 10 para 200 produtos
-    gravar("produto_unidade", [{"external_id": p["external_id"].replace("-PRO-", "-PUN-") + "-CX", "ativo": "1", "produto_external_id": p["external_id"],
-                                "unidade": "CX", "fator": "10", "padrao": "0"} for p in ativos[:200]], seco)
-
-    # clientes: 89% PJ; 87% sem limite; condição sorteada entre os prazos (o prazo médio sai das parcelas)
+    # clientes: 89% PJ; 87% sem limite; 3 endereços IBGE embutidos (principal sempre; cobrança e entrega opcionais)
     ufs = list(PESOS_UF)
-    clientes, enderecos = [], []
+    clientes = []
     for i in range(1, TOTAL_CLIENTES + 1):
         uf = r.choices(ufs, weights=[PESOS_UF[u] for u in ufs])[0]
+        cod_uf = k.CODIGO_UF[uf]
         fil, _, cidades = REGIOES[uf]
-        cidade, cep_ini, cep_fim = r.choice(cidades)
+        cidade, cod_mun, cep_ini, cep_fim = r.choice(cidades)
         pj = r.random() < 0.89
         prazo = r.choice(prazos)
         dias = [int(d) for d in prazo["parcelas_dias"].split("/")]
-        clientes.append({
+        cli = {
             "external_id": f"THA-CLI-{i:06d}", "ativo": "0" if r.random() < 0.013 else "1",
             "razao_social": f"Autopecas Ficticia {i:04d} Ltda" if pj else f"Cliente Ficticio {i:04d}",
             "nome_fantasia": f"Autopecas {i:04d}" if pj else "", "documento": cnpj(i) if pj else cpf(i),
             "vendedor_external_id": r.choice(vendedores), "filial_external_id": fil,
             "limite_credito_cents": "0" if r.random() < 0.87 else str(r.choice(LIMITES)),
             "formas_pagamento": formas[prazo["forma_external_id"]], "prazo_medio_max_dias": str(round(sum(dias) / len(dias))),
-            "endereco_logradouro": f"{r.choice(RUAS)} {r.randint(1, 300)}", "endereco_numero": str(r.randint(1, 2000)),
-            "endereco_bairro": r.choice(BAIRROS), "endereco_cidade": cidade, "endereco_uf": uf, "endereco_cep": f"{r.randint(cep_ini, cep_fim):05d}{r.randint(0, 999):03d}",
-        })
+            "endereco_principal_codigo_uf": cod_uf, "endereco_principal_uf": uf,
+            "endereco_principal_codigo_municipio": cod_mun, "endereco_principal_municipio": cidade,
+            "endereco_principal_bairro": r.choice(BAIRROS),
+            "endereco_principal_cep": f"{r.randint(cep_ini, cep_fim):05d}{r.randint(0, 999):03d}",
+            "endereco_principal_logradouro": f"{r.choice(RUAS)} {r.randint(1, 300)}",
+            "endereco_principal_numero": str(r.randint(1, 2000)),
+            "endereco_principal_complemento": "",
+        }
         if r.random() < 0.05:
-            enderecos.append({"external_id": f"THA-END-{i:06d}-E", "ativo": "1", "cliente_external_id": f"THA-CLI-{i:06d}",
-                              "logradouro": f"Travessa Ficticia de Entrega {r.randint(1, 99)}", "cidade": cidade, "uf": uf, "numero": str(r.randint(1, 999)),
-                              "bairro": r.choice(BAIRROS), "cep": f"{r.randint(cep_ini, cep_fim):05d}{r.randint(0, 999):03d}", "tipo": "entrega", "principal": "0"})
+            cli.update({
+                "endereco_cobranca_codigo_uf": cod_uf, "endereco_cobranca_uf": uf,
+                "endereco_cobranca_codigo_municipio": cod_mun, "endereco_cobranca_municipio": cidade,
+                "endereco_cobranca_bairro": r.choice(BAIRROS),
+                "endereco_cobranca_cep": f"{r.randint(cep_ini, cep_fim):05d}{r.randint(0, 999):03d}",
+                "endereco_cobranca_logradouro": f"Avenida Ficticia de Cobranca {r.randint(1, 99)}",
+                "endereco_cobranca_numero": str(r.randint(1, 999)),
+                "endereco_cobranca_complemento": "Sala 2",
+            })
+        if r.random() < 0.05:
+            cli.update({
+                "endereco_entrega_codigo_uf": cod_uf, "endereco_entrega_uf": uf,
+                "endereco_entrega_codigo_municipio": cod_mun, "endereco_entrega_municipio": cidade,
+                "endereco_entrega_bairro": r.choice(BAIRROS),
+                "endereco_entrega_cep": f"{r.randint(cep_ini, cep_fim):05d}{r.randint(0, 999):03d}",
+                "endereco_entrega_logradouro": f"Travessa Ficticia de Entrega {r.randint(1, 99)}",
+                "endereco_entrega_numero": str(r.randint(1, 999)),
+                "endereco_entrega_complemento": "",
+            })
+        clientes.append(cli)
     gravar("cliente", clientes, seco)
-    gravar("cliente_endereco", enderecos, seco)
 
 
 if __name__ == "__main__":
