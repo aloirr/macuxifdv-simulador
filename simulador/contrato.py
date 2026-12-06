@@ -123,12 +123,17 @@ COLUNAS_RETORNO: dict[str, list[str]] = {
     ],
 }
 
-# Catálogo de produtos: teto de referências cruzadas e de "oferece junto" (o ERP corta acima de 3, com aviso).
+# Catálogo de produtos: teto de referências cruzadas, "oferece junto", etiquetas, similares e categorias liberadas.
 MAX_REFERENCIAS = 3
 MAX_OFERECE_JUNTO = 3
+MAX_ETIQUETAS = 10
+MAX_ETIQUETA_CHARS = 40
+MAX_SIMILARES = 50
+MAX_CATEGORIAS_LIBERADAS = 200
 NIVEL_MAXIMO_CATALOGO = 8
 # RN-CAD-09: códigos de forma aceitos (dicionário do tPag do ERP).
 FORMAS_ACEITAS = {"DINHEIRO", "PIX", "CARTAO", "CARTAO_CREDITO", "CARTAO_DEBITO", "BOLETO"}
+MODALIDADES_FRETE_FILIAL: tuple[str, ...] = ("cif", "fob", "retira", "terceiros")
 
 # Códigos IBGE das UFs (2 primeiros dígitos do código de município, espelho de modules/cadastros/domain/municipio.ts).
 CODIGO_UF: dict[str, str] = {
@@ -163,6 +168,7 @@ CEP = r"^\d{8}$"
 UNIDADE_VENDA = r"^[A-Z]{1,10}$"
 SIGLA = UNIDADE_VENDA
 EAN_PADRAO = r"^(\d{8}|\d{12,14}|SEM GTIN)$"
+INSCRICAO_SUFRAMA_PADRAO = r"^\d{8,9}$"
 
 
 def _campos_endereco_cliente(tipo: str) -> list[Campo]:
@@ -184,29 +190,45 @@ CAMPOS: dict[str, list[Campo]] = {
     "filial": [_t("codigo", True, 20), _t("nome", True, 60), _t("cnpj", False, 18, r"^\d{14}$"), _t("crt", False, None, None, ("1", "2", "3", "4")),
                _t("logradouro", False, 160), _t("numero", False, 20), _t("complemento", False, 80), _t("bairro", False, 80),
                _t("cep", False, None, CEP), _t("cidade", False, 80), _t("uf", False, None, UF), _t("telefone", False, 30),
-               _t("regime_pis_cofins", opcoes=("cumulativo", "nao_cumulativo"))],
+               _t("regime_pis_cofins", opcoes=("cumulativo", "nao_cumulativo")),
+               Campo("minimo_cif_cents", "inteiro", False, minimo_num=0),
+               Campo("minimo_faturamento_cents", "inteiro", False, minimo_num=0),
+               _t("modalidade_frete_padrao", opcoes=MODALIDADES_FRETE_FILIAL)],
     "vendedor": [_t("nome", True, 80), _t("filial_external_id", False, 200)],
     "forma_pagamento": [_t("codigo", True, 30), _t("nome", True, 60)],
-    "prazo_pagamento": [_t("forma_external_id", True, 200), _t("codigo", True, 20), _t("parcelas_dias", True, None, r"^\d{1,3}(/\d{1,3})*$"), _t("descricao", False, 60)],
+    "prazo_pagamento": [_t("forma_external_id", True, 200), _t("codigo", True, 20), _t("parcelas_dias", True, None, r"^\d{1,3}(/\d{1,3})*$"),
+                        _t("descricao", False, 60), Campo("valor_minimo_cents", "inteiro", False, minimo_num=0)],
     # Nó do catálogo (CATEGORIA › SISTEMA › FAMILIA › LINHA): o pai vem antes do filho; a raiz tem pai_external_id vazio.
     "catalogo_no": [_t("codigo", True, 60), _t("nome", True, 120), _t("pai_external_id", False, 200),
                     Campo("nivel", "inteiro", True, minimo_num=1, maximo_num=NIVEL_MAXIMO_CATALOGO), Campo("ordem", "inteiro", True, minimo_num=0)],
-    "produto": [_t("sku", True, 60), _t("nome", True, 120), _t("unidade", True, 10, UNIDADE_VENDA), _t("ean"),
+    "produto": [_t("sku", True, 60), _t("nome", True, 200), _t("unidade", True, 10, UNIDADE_VENDA), _t("ean"),
                 _t("caixa_master_unidade", False, 10, UNIDADE_VENDA),
                 Campo("caixa_master_quantidade", "numero", False, minimo_num=1e-9),
                 _t("caixa_master_ean", False, 14, EAN_PADRAO),
-                _t("marca", False, 60), _t("ncm", False, None, r"^\d{8}$"), _t("cest", padrao=r"^[0-9]{7}$"),
+                _t("marca", False, 80), _t("ncm", False, None, r"^\d{8}$"), _t("cest", padrao=r"^[0-9]{7}$"),
                 _t("catalogo_no_external_id", False, 200), _t("categoria", False, 80), _t("marca_codigo", False, 30), _t("aplicacao"),
                 *[_t(f"referencia_{i}", False, 30) for i in range(1, MAX_REFERENCIAS + 1)],
                 *[_t(f"marca_referencia_{i}", False, 60) for i in range(1, MAX_REFERENCIAS + 1)],
-                Campo("oferece_junto", "lista")],
+                Campo("oferece_junto", "lista"),
+                Campo("desconto_maximo_pct", "numero", False, minimo_num=0, maximo_num=100),
+                Campo("etiquetas", "lista"),
+                Campo("similares", "lista")],
     "preco": [_t("tabela_external_id", True, 200), _t("tabela_nome", True, 120), Campo("vigencia_inicio", "data", True), Campo("vigencia_fim", "data"),
               _t("produto_external_id", True, 200), _t("unidade", True, 10, UNIDADE_VENDA),
               Campo("preco_cents", "inteiro", True, minimo_num=0), _t("filial_external_id", False, 200)],
-    "estoque": [_t("deposito_external_id", True, 200), _t("deposito_nome", False, 120), _t("produto_external_id", True, 200), Campo("saldo", "numero", True), _t("filial_external_id", True, 200)],
-    "cliente": [_t("razao_social", True, 60), _t("nome_fantasia", False, 60), _t("documento"), _t("inscricao_estadual"), _t("vendedor_external_id", False, 200),
-                _t("filial_external_id", True, 200), Campo("limite_credito_cents", "inteiro", True, minimo_num=0), Campo("formas_pagamento", "lista"),
+    "estoque": [_t("deposito_external_id", True, 200), _t("deposito_nome", False, 120), _t("produto_external_id", True, 200),
+                Campo("saldo", "numero", True), _t("filial_external_id", True, 200),
+                Campo("previsao_chegada_em", "data"), _t("oc_numero", False, 60),
+                Campo("oc_quantidade_escala4", "inteiro", False, minimo_num=0)],
+    "cliente": [_t("razao_social", True, 160), _t("nome_fantasia", False, 160), _t("documento"), _t("inscricao_estadual"), _t("vendedor_external_id", False, 200),
+                _t("filial_external_id", True, 200), Campo("limite_credito_cents", "inteiro", True, minimo_num=0),
+                Campo("credito_disponivel_cents", "inteiro", False, minimo_num=0),
+                Campo("credito_devolucao_cents", "inteiro", False, minimo_num=0),
+                _t("inscricao_suframa", False, 9, INSCRICAO_SUFRAMA_PADRAO),
+                Campo("formas_pagamento", "lista"),
                 Campo("prazo_medio_max_dias", "inteiro", minimo_num=0),
+                Campo("restringir_categorias", "booleano"),
+                Campo("categorias_liberadas", "lista"),
                 *_campos_endereco_cliente("principal"),
                 *_campos_endereco_cliente("cobranca"),
                 *_campos_endereco_cliente("entrega")],
@@ -411,6 +433,23 @@ def para_registro(cadastro: str, linha: dict[str, str]) -> tuple[dict, list[str]
                 erros.append("caixa_master_unidade: deve ser diferente da unidade base")
             if not cm_qtd_bruto:
                 erros.append("caixa_master_quantidade: obrigatório ao informar Caixa Master")
+        # T-0218 / T-0223: limites de formato de etiquetas e similares no OpenAPI v1
+        etiquetas = reg.get("etiquetas")
+        if etiquetas is not None:
+            if len(etiquetas) > MAX_ETIQUETAS:
+                erros.append(f"etiquetas: máximo de {MAX_ETIQUETAS} itens")
+            elif any(len(item) > MAX_ETIQUETA_CHARS for item in etiquetas):
+                erros.append(f"etiquetas: cada item deve ter até {MAX_ETIQUETA_CHARS} caracteres")
+        similares = reg.get("similares")
+        if similares is not None:
+            if len(similares) > MAX_SIMILARES:
+                erros.append(f"similares: máximo de {MAX_SIMILARES} itens")
+            elif any(len(item) > 200 for item in similares):
+                erros.append("similares: cada item deve ter até 200 caracteres")
+    if cadastro == "estoque" and "oc_quantidade_escala4" in reg:
+        # Espelho `oc_quantidade` (unidades) para compatibilidade com EstoqueHub no envio de lotes (/v1/estoque/lotes).
+        qtd_escala4 = int(reg["oc_quantidade_escala4"])
+        reg["oc_quantidade"] = qtd_escala4 // 10_000 if qtd_escala4 % 10_000 == 0 else round(qtd_escala4 / 10_000, 4)
     # regras de dígito e dicionário que o ERP também confere
     if cadastro == "filial" and reg.get("cnpj") and not cnpj_valido(reg["cnpj"]):
         erros.append("cnpj: dígito verificador inválido")
@@ -426,6 +465,12 @@ def para_registro(cadastro: str, linha: dict[str, str]) -> tuple[dict, list[str]
             if f not in FORMAS_ACEITAS:
                 erros.append("formas_pagamento: forma não aceita")
                 break
+        cats = reg.get("categorias_liberadas")
+        if cats is not None:
+            if len(cats) > MAX_CATEGORIAS_LIBERADAS:
+                erros.append(f"categorias_liberadas: máximo de {MAX_CATEGORIAS_LIBERADAS} itens")
+            elif any(len(item) > 200 for item in cats):
+                erros.append("categorias_liberadas: cada item deve ter até 200 caracteres")
     return reg, erros
 
 
@@ -443,6 +488,8 @@ def para_payload_unitario(
     reg.pop("alterado_em", None)
     if cadastro == "cliente":
         reg.pop("endereco", None)
+    if cadastro == "estoque":
+        reg.pop("oc_quantidade", None)
 
     if campos_alterados is not None:
         alterados = {c for c in campos_alterados if c != "alterado_em"}

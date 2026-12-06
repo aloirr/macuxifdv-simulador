@@ -20,7 +20,7 @@ from . import contrato as k
 from . import endpoints as ep
 from .banco import Banco, EnvioLote
 
-VERSAO_SIMULADOR = "1.0.12"
+VERSAO_SIMULADOR = "1.0.13"
 
 STATUS_FINAIS_LOTE = ("concluido", "concluido_com_erros", "falhou", "aguardando_confirmacao")
 
@@ -421,9 +421,24 @@ class ClienteApi:
         return self._chamar("DELETE", f"/pedidos/{seg}")
 
     def obter_retorno_pedido(self, pedido_id: str, usar_ext: bool = False) -> Resposta:
-        self._exigir_rest("Retorno de faturamento do pedido (GET /v1/pedidos/{id}/retorno)")
+        self._exigir_rest("Retorno operacional e de faturamento do pedido (GET /v1/pedidos/{id}/retorno)")
         seg = k.url_external_id(pedido_id) if usar_ext else pedido_id.strip()
         return self._chamar("GET", f"/pedidos/{seg}/retorno")
+
+    def registrar_retorno_pedido(
+        self,
+        pedido_id: str,
+        payload: dict,
+        idem: str | None = None,
+        usar_ext: bool = False,
+    ) -> Resposta:
+        self._exigir_rest("Retorno operacional do pedido (POST /v1/pedidos/{id}/retorno)")
+        seg = k.url_external_id(pedido_id) if usar_ext else pedido_id.strip()
+        return self._chamar("POST", f"/pedidos/{seg}/retorno", payload, idem=idem)
+
+    def simular_impostos_pedido(self, payload: dict) -> Resposta:
+        self._exigir_rest("Simulação de impostos do pedido (POST /v1/pedidos/simular-impostos)")
+        return self._chamar("POST", "/pedidos/simular-impostos", payload)
 
     def criar_pre_cadastro(self, payload: dict, idem: str | None = None) -> Resposta:
         self._exigir_rest("Criação de pré-cadastro (POST /v1/pre-cadastros)")
@@ -444,6 +459,27 @@ class ClienteApi:
         self._exigir_rest("Inativação lógica de pré-cadastro (DELETE /v1/pre-cadastros/{id})")
         seg = k.url_external_id(pre_id) if usar_ext else pre_id.strip()
         return self._chamar("DELETE", f"/pre-cadastros/{seg}")
+
+    def listar_notas_fiscais(
+        self,
+        alterado_desde: str | None = None,
+        cursor: str | None = None,
+        incluir_inativos: bool = True,
+        limite: int = 500,
+        incluir_itens: bool | None = None,
+        dias: int | None = None,
+        emitida_desde: str | None = None,
+    ) -> Resposta:
+        return self.listar_delta(
+            "notas-fiscais",
+            alterado_desde=alterado_desde,
+            cursor=cursor,
+            incluir_inativos=incluir_inativos,
+            limite=limite,
+            incluir_itens=incluir_itens,
+            dias=dias,
+            emitida_desde=emitida_desde,
+        )
 
     def obter_nota_fiscal(self, nota_id: str, usar_ext: bool = False) -> Resposta:
         self._exigir_rest("Consulta de nota fiscal (GET /v1/notas-fiscais/{id})")
@@ -505,6 +541,9 @@ class ClienteApi:
         cursor: str | None = None,
         incluir_inativos: bool = True,
         limite: int = 500,
+        incluir_itens: bool | None = None,
+        dias: int | None = None,
+        emitida_desde: str | None = None,
     ) -> Resposta:
         self._exigir_rest("Recebimento delta (GET)")
         params: list[tuple[str, str]] = [
@@ -515,6 +554,15 @@ class ClienteApi:
             params.append(("alterado_desde", alterado_desde))
         if cursor:
             params.append(("cursor", cursor))
+        if emitida_desde:
+            params.append(("emitida_desde", str(emitida_desde).strip()))
+        if dias is not None:
+            dias_int = int(dias)
+            if not (1 <= dias_int <= 3650):
+                raise ValueError("dias deve estar entre 1 e 3650")
+            params.append(("dias", str(dias_int)))
+        if incluir_itens is not None:
+            params.append(("incluir_itens", "true" if incluir_itens else "false"))
         qs = urllib.parse.urlencode(params)
         return self._chamar("GET", f"/{recurso}?{qs}")
 
@@ -962,7 +1010,13 @@ class SincronizadorRecebimento:
     limite_pagina: int = 500
     cancelado: bool = field(default=False)
 
-    def receber_recurso(self, recurso: str) -> dict:
+    def receber_recurso(
+        self,
+        recurso: str,
+        incluir_itens: bool | None = None,
+        dias: int | None = None,
+        emitida_desde: str | None = None,
+    ) -> dict:
         if recurso not in k.RECURSOS_RETORNO_ERP:
             raise ValueError(f"Recurso de retorno desconhecido: {recurso}")
         info = k.RECURSOS_RETORNO_ERP[recurso]
@@ -986,6 +1040,9 @@ class SincronizadorRecebimento:
                 cursor=cursor_pag,
                 incluir_inativos=True,
                 limite=self.limite_pagina,
+                incluir_itens=incluir_itens if recurso == "notas-fiscais" else None,
+                dias=dias if recurso == "notas-fiscais" else None,
+                emitida_desde=emitida_desde if recurso == "notas-fiscais" else None,
             )
             if r.status != 200 or not isinstance(r.json, dict):
                 erro = explicar_resposta(
@@ -1305,11 +1362,13 @@ class SimuladorEndpoints:
             ep.buscar_endpoint("POST", "/v1/lotes/{id}/confirmar-inativacao"),
         ])
 
-        # Pedidos (7)
+        # Pedidos (9)
         ordem.extend([
             ep.buscar_endpoint("GET", "/v1/pedidos"),
+            ep.buscar_endpoint("POST", "/v1/pedidos/simular-impostos"),
             ep.buscar_endpoint("POST", "/v1/pedidos"),
             ep.buscar_endpoint("GET", "/v1/pedidos/{id}"),
+            ep.buscar_endpoint("POST", "/v1/pedidos/{id}/retorno"),
             ep.buscar_endpoint("GET", "/v1/pedidos/{id}/retorno"),
             ep.buscar_endpoint("PATCH", "/v1/pedidos/{id}"),
             ep.buscar_endpoint("POST", "/v1/pedidos/{id}/cancelar"),
@@ -1412,6 +1471,8 @@ class SimuladorEndpoints:
         elif spec.recurso == "clientes":
             definir("cliente_id", corpo.get("id") or primeiro.get("id"))
         elif spec.recurso == "pedidos":
+            if spec.caminho == "/pedidos/simular-impostos":
+                return
             definir("pedido_id", corpo.get("id") or primeiro.get("id"))
             if corpo.get("status"):
                 ctx["pedido_status"] = str(corpo["status"])
