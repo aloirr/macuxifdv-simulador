@@ -1,15 +1,14 @@
-"""Catálogo oficial e gerador de exemplos dos 101 endpoints (51 caminhos) da API REST Central (/v1) do Macuxi ERP.
+"""Catálogo oficial e gerador de exemplos dos endpoints da API REST Central (/v1) do Macuxi ERP.
 
-Espelho fiel de `packages/platform-sdk/openapi/v1.openapi.json` (OpenAPI 3.1.0, ADR 0027):
-- 10 cadastros × 7 operações = 70 operações
-- 3 sub-operações em `produtos/{id}/unidades` = 3 operações
+Espelho fiel do contrato REST v1 do Macuxi ERP (ADR 0027 + Frente B):
+- 9 cadastros × 7 operações = 63 operações (sem `/v1/enderecos` e sem `/v1/produtos/{id}/unidades`)
 - `pedidos` = 7 operações
 - `pre-cadastros` = 5 operações
 - `notas-fiscais` (somente leitura, RN-INF-19) = 5 operações
 - `titulos` = 6 operações
 - `lotes` e `cursores` = 3 operações
 - `plataforma` (`/sinal`) e `documentacao` (`/openapi.json`) = 2 operações
-Total: 101 operações em 51 caminhos únicos.
+Total: 91 operações em 46 caminhos únicos.
 
 Todos os exemplos gerados utilizam exclusivamente registros fictícios (Regra 2).
 """
@@ -38,7 +37,6 @@ RECURSO_PARA_CADASTRO_LOCAL: dict[str, str] = {
     "precos": "preco",
     "estoque": "estoque",
     "clientes": "cliente",
-    "enderecos": "cliente_endereco",
 }
 
 ROTULOS_GRUPOS_ENDPOINTS: dict[str, str] = {
@@ -50,11 +48,10 @@ ROTULOS_GRUPOS_ENDPOINTS: dict[str, str] = {
     "formas-pagamento": "Formas de pagamento",
     "prazos-pagamento": "Prazos de pagamento",
     "catalogo": "Catálogo (árvore)",
-    "produtos": "Produtos e Unidades",
+    "produtos": "Produtos",
     "precos": "Preços",
     "estoque": "Estoque",
     "clientes": "Clientes",
-    "enderecos": "Endereços de clientes",
     "pedidos": "Pedidos (ERP)",
     "pre-cadastros": "Pré-cadastros (ERP)",
     "notas-fiscais": "Notas fiscais (ERP · somente leitura)",
@@ -205,42 +202,6 @@ def _construir_catalogo() -> tuple[EspecificacaoEndpoint, ...]:
 
     for rec in k.RECURSOS_CADASTROS_REST:
         lista.extend(_endpoints_cadastro(rec))
-        if rec == "produtos":
-            lista.extend([
-                EspecificacaoEndpoint(
-                    metodo="GET",
-                    caminho="/produtos/{id}/unidades",
-                    recurso="produtos",
-                    escopo="produtos:ler",
-                    modulo="cadastros",
-                    resumo="Listar unidades/embalagens do produto",
-                    parametros_caminho=("id",),
-                    query_padrao="incluir_inativos=true",
-                    cadastro_local="produto_unidade",
-                ),
-                EspecificacaoEndpoint(
-                    metodo="POST",
-                    caminho="/produtos/{id}/unidades",
-                    recurso="produtos",
-                    escopo="produtos:escrever",
-                    modulo="cadastros",
-                    resumo="Adicionar unidade/embalagem ao produto",
-                    idempotencia="obrigatoria",
-                    tem_corpo=True,
-                    parametros_caminho=("id",),
-                    cadastro_local="produto_unidade",
-                ),
-                EspecificacaoEndpoint(
-                    metodo="DELETE",
-                    caminho="/produtos/{id}/unidades/{unidade_id}",
-                    recurso="produtos",
-                    escopo="produtos:escrever",
-                    modulo="cadastros",
-                    resumo="Exclusão lógica (inativação) de unidade/embalagem do produto",
-                    parametros_caminho=("id", "unidade_id"),
-                    cadastro_local="produto_unidade",
-                ),
-            ])
 
     # Pedidos (7)
     lista.extend([
@@ -552,7 +513,7 @@ def montar_caminho_endpoint(
     params: dict[str, str] | None = None,
     query: str = "",
 ) -> str:
-    """Resolve os placeholders `{id}`, `{unidade_id}` ou `{entidade}` e anexa query string opcional."""
+    """Resolve os placeholders `{id}` ou `{entidade}` e anexa query string opcional."""
     mapa = params or {}
     caminho = spec.caminho
     for nome in spec.parametros_caminho:
@@ -637,8 +598,6 @@ def _linha_exemplo_cadastro(
     for_ext = ctx.get("forma_pagamento_external_id") or (forma or {}).get("external_id") or "SIM-FOR-PIX"
     prod = _primeira_linha(banco, "produto")
     pro_ext = ctx.get("produto_external_id") or (prod or {}).get("external_id") or "SIM-PRO-01"
-    cli = _primeira_linha(banco, "cliente")
-    cli_ext = ctx.get("cliente_external_id") or (cli or {}).get("external_id") or "SIM-CLI-01"
 
     existente = _primeira_linha(banco, cad) if sufixo_sim is None else None
     if existente:
@@ -671,17 +630,14 @@ def _linha_exemplo_cadastro(
         },
         "produto": {
             "external_id": f"SIM-PRO-{tag}", "ativo": "1", "sku": f"SIM-SKU-{tag}",
-            "nome": f"Filtro de Óleo Simulado {tag}", "unidade": "UN", "marca": "BAP SIM",
-            "ncm": "84212300", "cest": "0103700",
-        },
-        "produto_unidade": {
-            "external_id": f"SIM-UNI-{tag}", "ativo": "1", "produto_external_id": pro_ext,
-            "unidade": "CX", "fator": "10", "padrao": "0",
+            "nome": f"Filtro de Óleo Simulado {tag}", "unidade": "UN",
+            "caixa_master_unidade": "CX", "caixa_master_quantidade": "12", "caixa_master_ean": "7891234567895",
+            "marca": "BAP SIM", "ncm": "84212300", "cest": "0103700",
         },
         "preco": {
             "external_id": f"SIM-PRC-{tag}", "ativo": "1", "tabela_external_id": f"TAB-SIM-{tag}",
             "tabela_nome": f"Tabela Simulada {tag}", "vigencia_inicio": hoje,
-            "produto_external_id": pro_ext, "preco_cents": "4990", "filial_external_id": fil_ext,
+            "produto_external_id": pro_ext, "unidade": "UN", "preco_cents": "4990", "filial_external_id": fil_ext,
         },
         "estoque": {
             "external_id": f"SIM-EST-{tag}", "ativo": "1", "deposito_external_id": "DEP-SIM-01",
@@ -693,13 +649,21 @@ def _linha_exemplo_cadastro(
             "nome_fantasia": f"Oficina Simulada {tag}", "documento": _gerar_cpf_ficticio(tag),
             "vendedor_external_id": ven_ext, "filial_external_id": fil_ext,
             "limite_credito_cents": "250000", "formas_pagamento": "PIX|BOLETO",
-            "endereco_logradouro": "Av. Simulada", "endereco_numero": "200", "endereco_bairro": "Centro",
-            "endereco_cidade": "Manaus", "endereco_uf": "AM", "endereco_cep": "69000000",
-        },
-        "cliente_endereco": {
-            "external_id": f"SIM-END-{tag}", "ativo": "1", "cliente_external_id": cli_ext,
-            "logradouro": "Av. Simulada", "numero": "100", "bairro": "Centro",
-            "cidade": "Manaus", "uf": "AM", "cep": "69000000", "tipo": "entrega", "principal": "0",
+            "endereco_principal_codigo_uf": "13", "endereco_principal_uf": "AM",
+            "endereco_principal_codigo_municipio": "1302603", "endereco_principal_municipio": "Manaus",
+            "endereco_principal_bairro": "Flores", "endereco_principal_cep": "69058795",
+            "endereco_principal_logradouro": "Av. Constantino Nery", "endereco_principal_numero": "200",
+            "endereco_principal_complemento": "Sala 1",
+            "endereco_cobranca_codigo_uf": "13", "endereco_cobranca_uf": "AM",
+            "endereco_cobranca_codigo_municipio": "1302603", "endereco_cobranca_municipio": "Manaus",
+            "endereco_cobranca_bairro": "Centro", "endereco_cobranca_cep": "69010001",
+            "endereco_cobranca_logradouro": "Av. Eduardo Ribeiro", "endereco_cobranca_numero": "120",
+            "endereco_cobranca_complemento": "Conj. 3",
+            "endereco_entrega_codigo_uf": "13", "endereco_entrega_uf": "AM",
+            "endereco_entrega_codigo_municipio": "1302603", "endereco_entrega_municipio": "Manaus",
+            "endereco_entrega_bairro": "Aleixo", "endereco_entrega_cep": "69060000",
+            "endereco_entrega_logradouro": "Rua das Flores", "endereco_entrega_numero": "88",
+            "endereco_entrega_complemento": "Galpão B",
         },
     }
     return modelos[cad]
@@ -716,7 +680,6 @@ def _campo_patch_cadastro(cad: str, payload_completo: dict) -> dict:
         "preco": ("preco_cents", int(payload_completo.get("preco_cents") or 4990) + 100),
         "estoque": ("saldo", int(float(payload_completo.get("saldo") or 10)) + 1),
         "cliente": ("nome_fantasia", "Oficina Simulada (PATCH)"),
-        "cliente_endereco": ("complemento", "Sala 2 (PATCH)"),
     }
     campo, valor = candidatos.get(cad, ("ativo", True))
     return {campo: valor}
@@ -726,11 +689,11 @@ def gerar_exemplo_endpoint(
     spec: EspecificacaoEndpoint,
     banco: Banco | None = None,
     conector_id: str = "bancocliente",
-    versao_simulador: str = "1.0.11",
+    versao_simulador: str = "1.0.12",
     sufixo_sim: str | None = None,
     contexto: dict[str, str] | None = None,
 ) -> tuple[dict[str, str], str, dict | None]:
-    """Gera `(params_caminho, query_string, corpo_json)` válidos para qualquer um dos 101 endpoints."""
+    """Gera `(params_caminho, query_string, corpo_json)` válidos para qualquer endpoint do catálogo oficial."""
     ctx = contexto or {}
     params: dict[str, str] = {}
     query = spec.query_padrao
@@ -766,25 +729,7 @@ def gerar_exemplo_endpoint(
         lote_id = ctx.get("lote_id") or _UUID_PLACEHOLDER_LOTE
         return {"id": lote_id}, "", {}
 
-    # Sub-recurso produtos/{id}/unidades
-    if spec.cadastro_local == "produto_unidade":
-        prod_linha = _primeira_linha(banco, "produto")
-        prod_ext = ctx.get("produto_external_id") or (prod_linha or {}).get("external_id") or f"SIM-PRO-{tag}"
-        params["id"] = k.url_external_id(prod_ext)
-        if spec.metodo == "GET":
-            return params, query, None
-        uni_linha = _linha_exemplo_cadastro("produto_unidade", banco, sufixo_sim=sufixo_sim, contexto=ctx)
-        uni_linha["produto_external_id"] = prod_ext
-        if spec.metodo == "POST":
-            reg, _ = k.para_payload_unitario("produto_unidade", uni_linha)
-            reg.pop("produto_external_id", None)
-            return params, "", reg
-        if spec.metodo == "DELETE":
-            uni_ext = ctx.get("unidade_external_id") or uni_linha["external_id"]
-            params["unidade_id"] = k.url_external_id(uni_ext)
-            return params, "", None
-
-    # Os 10 cadastros padrão
+    # Os 9 cadastros padrão
     if spec.cadastro_local and spec.cadastro_local in RECURSO_PARA_CADASTRO_LOCAL.values():
         cad = spec.cadastro_local
         if spec.metodo == "GET" and not spec.parametros_caminho:

@@ -24,8 +24,11 @@ from . import contrato as k
 # Colunas que bases e CSV antigos podem não ter: entram por ALTER TABLE, e o CSV sem o cabeçalho delas não apaga o que já está gravado.
 CAMPOS_OPCIONAIS = {
     "filial": ["regime_pis_cofins"],
-    "produto": ["cest", "catalogo_no_external_id", "categoria", "marca_codigo", "aplicacao", "oferece_junto",
+    "produto": ["caixa_master_unidade", "caixa_master_quantidade", "caixa_master_ean",
+                "cest", "catalogo_no_external_id", "categoria", "marca_codigo", "aplicacao", "oferece_junto",
                 *[f"referencia_{i}" for i in range(1, k.MAX_REFERENCIAS + 1)], *[f"marca_referencia_{i}" for i in range(1, k.MAX_REFERENCIAS + 1)]],
+    "preco": ["unidade"],
+    "cliente": [c.nome for c in k.CAMPOS["cliente"] if c.nome.startswith("endereco_")],
 }
 
 COLUNAS_HISTORICO_EXTRAS: tuple[tuple[str, str], ...] = (

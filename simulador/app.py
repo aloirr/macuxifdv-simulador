@@ -2,10 +2,10 @@
 
 Abas:
 - Empresa: dados da empresa simulada, seletor API REST (/v1) vs. Legado (/v1/entrada) e chave no keyring (8 chars).
-- Dados: cadastros locais (11) + recebidos do ERP (Pedidos, Pré-cadastros, Notas fiscais somente leitura, Títulos) e ações unitárias REST.
-- Integração: quadro de permissões da chave (14 recursos), caixa amigável de HTTP 403, envio em lote e recebimento mão dupla.
-- Endpoints (101): catálogo completo e executor de todos os 101 endpoints do OpenAPI v1 do Macuxi ERP (JSON, XML, PDF DANFE e bateria completa).
-- Histórico: lotes REST/legado, operações unitárias (POST/PATCH/PUT/DELETE), recebimentos (GET), simulações de endpoints, erros por linha e trava 30%.
+- Dados: cadastros locais + recebidos do ERP (Pedidos, Pré-cadastros, Notas fiscais somente leitura, Títulos) e ações unitárias REST.
+- Integração: quadro de permissões da chave, caixa amigável de HTTP 403, envio em lote e recebimento mão dupla.
+- Endpoints: catálogo completo e executor dos endpoints ativos da API REST v1 do Macuxi ERP (JSON, XML, PDF DANFE e bateria completa).
+- Histórico: lotes REST/legado, operações unitárias (POST/PATCH/PUT/DELETE), recebimentos (GET), simulações de endpoints, filtro por data, exportar TXT, erros por linha e trava 30%.
 """
 from __future__ import annotations
 
@@ -159,7 +159,7 @@ class App(tk.Tk):
         info_db.grid(row=len(campos_emp) + 1, column=0, columnspan=2, sticky="ew", pady=(16, 0))
         ttk.Label(
             info_db,
-            text=f"{self.banco.caminho}\n11 cadastros locais (mockup-data) + 4 tabelas de retorno do ERP "
+            text=f"{self.banco.caminho}\n{len(k.ORDEM)} cadastros locais (mockup-data) + {len(k.RECURSOS_RETORNO_ERP)} tabelas de retorno do ERP "
                  "(pedidos_erp, pre_cadastros_erp, notas_fiscais_erp, titulos_erp).",
             foreground=CINZA_TXT,
             justify="left",
@@ -303,7 +303,7 @@ class App(tk.Tk):
         ttk.Label(barra_grupo, text="Grupo:").pack(side="left", padx=(0, 6))
         self.var_grupo = tk.StringVar(value="locais")
         self.rb_locais = ttk.Radiobutton(
-            barra_grupo, text="Cadastros locais (11)", value="locais", variable=self.var_grupo,
+            barra_grupo, text=f"Cadastros locais ({len(k.ORDEM)})", value="locais", variable=self.var_grupo,
             command=self._ao_trocar_grupo,
         )
         self.rb_locais.pack(side="left", padx=(0, 8))
@@ -525,13 +525,8 @@ class App(tk.Tk):
         cad = self._cad()
         if sel:
             ext = sel[0]
-            if cad == "produto_unidade":
-                ln = next((r for r in self.banco.linhas(cad, ext, 50) if r["external_id"] == ext), None)
-                prod_ext = (ln or {}).get("produto_external_id") or "<produto>"
-                ep = f"/v1/produtos/{k.url_external_id(prod_ext)}/unidades/{k.url_external_id(ext)}"
-            else:
-                ep = f"/v1{k.caminho_unitario(cad, ext)}"
-            self.lbl_contexto.config(text=f"Selecionado: {ext} → Endpoint unitário (RN-INF-24): PUT / PATCH / DELETE {ep}")
+            ep_url = f"/v1{k.caminho_unitario(cad, ext)}"
+            self.lbl_contexto.config(text=f"Selecionado: {ext} → Endpoint unitário (RN-INF-24): PUT / PATCH / DELETE {ep_url}")
         else:
             self.lbl_contexto.config(text=f"Cadastro: {k.ROTULOS[cad]} · Endpoint REST: /v1/{k.RECURSO_REST[cad]}")
 
@@ -579,22 +574,31 @@ class App(tk.Tk):
         vs: dict[str, tk.StringVar] = {}
         obrig = {c.nome for c in k.CAMPOS[cad] if c.obrigatorio} | {"external_id"}
         cols_form = [col for col in k.colunas(cad) if col != "alterado_em"]
+        duas_colunas = len(cols_form) > 18
+        linhas_por_col = (len(cols_form) + 1) // 2 if duas_colunas else len(cols_form)
+        colspan_total = 4 if duas_colunas else 2
+        largura_entry = 32 if duas_colunas else 50
         for i, c in enumerate(cols_form):
-            ttk.Label(corpo, text=c + (" *" if c in obrig else "")).grid(row=i, column=0, sticky="w", pady=2, padx=(0, 8))
+            col_bloco = (i // linhas_por_col) if duas_colunas else 0
+            row_i = (i % linhas_por_col) if duas_colunas else i
+            col_base = col_bloco * 2
+            pad_lbl = (16, 8) if col_bloco > 0 else (0, 8)
+            ttk.Label(corpo, text=c + (" *" if c in obrig else "")).grid(row=row_i, column=col_base, sticky="w", pady=2, padx=pad_lbl)
             vs[c] = tk.StringVar(value=linha.get(c) or ("1" if c == "ativo" and novo else ""))
-            ent = ttk.Entry(corpo, textvariable=vs[c], width=50)
-            ent.grid(row=i, column=1, sticky="w")
+            ent = ttk.Entry(corpo, textvariable=vs[c], width=largura_entry)
+            ent.grid(row=row_i, column=col_base + 1, sticky="w", pady=2)
             if c == "external_id" and not novo:
                 ent.state(["disabled"])
-        dica = "Booleanos: 1/0 · Listas: BOLETO|PIX · Datas: AAAA-MM-DD · Valores em centavos (2899 = R$ 28,99)"
-        ttk.Label(corpo, text=dica, foreground=CINZA_TXT).grid(row=98, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        linha_base = linhas_por_col + 1
+        dica = "Booleanos: 1/0 · Listas: BOLETO|PIX · Datas: AAAA-MM-DD · Valores em centavos (2899 = R$ 28,99) · IBGE: codigo_uf (2d) + codigo_municipio (7d)"
+        ttk.Label(corpo, text=dica, foreground=CINZA_TXT).grid(row=linha_base, column=0, columnspan=colspan_total, sticky="w", pady=(8, 0))
         var_enviar = tk.BooleanVar(value=False)
         chk = ttk.Checkbutton(
             corpo,
             text="Enviar também via API REST agora (" + ("POST" if novo else "PATCH") + ")",
             variable=var_enviar,
         )
-        chk.grid(row=99, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        chk.grid(row=linha_base + 1, column=0, columnspan=colspan_total, sticky="w", pady=(4, 0))
         if self.empresa.modo_api != config.MODO_REST_V1:
             chk.state(["disabled"])
 
@@ -614,7 +618,7 @@ class App(tk.Tk):
                 elif campos_alt:
                     self._executar_unitario_patch(cad, dados["external_id"], dados, campos_alt)
 
-        ttk.Button(corpo, text="Gravar", command=gravar).grid(row=100, column=1, sticky="e", pady=10)
+        ttk.Button(corpo, text="Gravar", command=gravar).grid(row=linha_base + 2, column=colspan_total - 1, sticky="e", pady=10)
 
     def _executar_unitario_post(self, cad: str, dados: dict) -> None:
         cli = self._cliente(exigir_rest=True)
@@ -664,14 +668,11 @@ class App(tk.Tk):
         cli = self._cliente(exigir_rest=True)
         if not cli:
             return
-        unidades = None
-        if cad == "produto":
-            unidades = [u for u in self.banco.linhas("produto_unidade", ln["external_id"], 200) if u.get("produto_external_id") == ln["external_id"]]
 
         def rodar() -> None:
             try:
                 op = OperadorUnitario(Banco(self.banco.caminho), cli, ao_erro_403=self._enfileirar_403)
-                ok, resp, err, erros_fmt = op.upsert(cad, ln, unidades=unidades)
+                ok, resp, err, erros_fmt = op.upsert(cad, ln)
                 if erros_fmt:
                     self.fila.put(("log_erro", f"Unitário PUT ({k.ROTULOS[cad]}): corrija antes de enviar ({'; '.join(erros_fmt)})."))
                 elif ok and resp:
@@ -740,12 +741,10 @@ class App(tk.Tk):
             if self.empresa.modo_api == config.MODO_REST_V1 and config.ler_chave(self.empresa.conector_id):
                 cli = self._cliente(exigir_rest=True)
                 if cli:
-                    prod_ext = ln.get("produto_external_id") if cad == "produto_unidade" else None
-
                     def rodar_del() -> None:
                         try:
                             op = OperadorUnitario(Banco(self.banco.caminho), cli, ao_erro_403=self._enfileirar_403)
-                            ok, resp, err = op.inativar(cad, ln["external_id"], produto_external_id=prod_ext)
+                            ok, resp, err = op.inativar(cad, ln["external_id"])
                             if ok:
                                 self.fila.put(f"Unitário DELETE ({k.ROTULOS[cad]}): {ln['external_id']} inativado no ERP (HTTP {resp.status}).")
                             elif err:
@@ -853,7 +852,8 @@ class App(tk.Tk):
 
         q_perm = ttk.LabelFrame(superior, text="Quadro de permissões da chave", padding=8)
         q_perm.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
-        self.lbl_resumo_perm = ttk.Label(q_perm, text="Clique em 'Testar conexão e permissões' para consultar os 14 recursos.", foreground=CINZA_TXT)
+        total_rec = len(k.RECURSOS_CADASTROS_REST) + len(k.RECURSOS_RETORNO_ERP)
+        self.lbl_resumo_perm = ttk.Label(q_perm, text=f"Clique em 'Testar conexão e permissões' para consultar os {total_rec} recursos.", foreground=CINZA_TXT)
         self.lbl_resumo_perm.pack(anchor="w", pady=(0, 4))
 
         wrap_perm = ttk.Frame(q_perm)
@@ -1097,7 +1097,7 @@ class App(tk.Tk):
             self.sim_ep.cancelado = True
         self._log("Parada pedida: a operação em andamento termina no ERP; nada novo é enviado.")
 
-    # ------------------------------------------------------------------------------------------------------- Endpoints (101)
+    # ------------------------------------------------------------------------------------------------------- Endpoints
     def _rotulo_combo_ep_recurso(self, rec: str) -> str:
         if rec == "todos":
             return f"Todos os recursos ({len(ep.CATALOGO_ENDPOINTS_REST)})"
@@ -1207,7 +1207,7 @@ class App(tk.Tk):
         self.ent_ep_param1.grid(row=2, column=1, sticky="ew", pady=2)
         self.ent_ep_param1.bind("<KeyRelease>", lambda _e: self._atualizar_url_endpoint())
 
-        self.lbl_ep_p2 = ttk.Label(dir_, text="Parâmetro {unidade_id}:")
+        self.lbl_ep_p2 = ttk.Label(dir_, text="Parâmetro 2:")
         self.lbl_ep_p2.grid(row=3, column=0, sticky="w", pady=2, padx=(0, 8))
         self.var_ep_param2 = tk.StringVar()
         self.ent_ep_param2 = ttk.Entry(dir_, textvariable=self.var_ep_param2)
@@ -1486,9 +1486,10 @@ class App(tk.Tk):
         if not cli:
             return
         if not somente_leitura:
+            total_ep = len(ep.CATALOGO_ENDPOINTS_REST)
             ok = messagebox.askyesno(
-                "Simular todos (ciclo completo · 101)",
-                "Esta bateria executará todos os 101 endpoints do OpenAPI v1 do Macuxi ERP, "
+                f"Simular todos (ciclo completo · {total_ep})",
+                f"Esta bateria executará todos os {total_ep} endpoints ativos da API REST v1 do Macuxi ERP, "
                 "criando registros fictícios temporários (prefixo SIM*) e inativando-os ao final.\n\nContinuar?",
             )
             if not ok:

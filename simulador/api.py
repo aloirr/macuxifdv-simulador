@@ -20,7 +20,7 @@ from . import contrato as k
 from . import endpoints as ep
 from .banco import Banco, EnvioLote
 
-VERSAO_SIMULADOR = "1.0.11"
+VERSAO_SIMULADOR = "1.0.12"
 
 STATUS_FINAIS_LOTE = ("concluido", "concluido_com_erros", "falhou", "aguardando_confirmacao")
 
@@ -332,12 +332,10 @@ class ClienteApi:
         cadastro: str,
         payload: dict,
         idem: str | None = None,
-        produto_external_id: str | None = None,
     ) -> Resposta:
         self._exigir_rest("Criação unitária (POST)")
         self._bloquear_escrita_fiscal(cadastro)
-        prod_ext = produto_external_id or (str(payload.get("produto_external_id") or "") if cadastro == "produto_unidade" else None)
-        caminho = k.caminho_unitario(cadastro, None, produto_external_id=prod_ext)
+        caminho = k.caminho_unitario(cadastro, None)
         recurso = k.recurso_rest(cadastro)
         chave_idem = idem or f"sim-post-{recurso}-{uuid4().hex}"
         return self._chamar("POST", caminho, payload, idem=chave_idem)
@@ -347,11 +345,10 @@ class ClienteApi:
         cadastro: str,
         external_id: str,
         payload: dict,
-        produto_external_id: str | None = None,
     ) -> Resposta:
         self._exigir_rest("Atualização parcial (PATCH)")
         self._bloquear_escrita_fiscal(cadastro)
-        caminho = k.caminho_unitario(cadastro, external_id, produto_external_id=produto_external_id)
+        caminho = k.caminho_unitario(cadastro, external_id)
         return self._chamar("PATCH", caminho, payload)
 
     def upsert_unitario(
@@ -359,22 +356,20 @@ class ClienteApi:
         cadastro: str,
         external_id: str,
         payload: dict,
-        produto_external_id: str | None = None,
     ) -> Resposta:
         self._exigir_rest("Upsert unitário (PUT)")
         self._bloquear_escrita_fiscal(cadastro)
-        caminho = k.caminho_unitario(cadastro, external_id, produto_external_id=produto_external_id)
+        caminho = k.caminho_unitario(cadastro, external_id)
         return self._chamar("PUT", caminho, payload)
 
     def inativar_unitario(
         self,
         cadastro: str,
         external_id: str,
-        produto_external_id: str | None = None,
     ) -> Resposta:
         self._exigir_rest("Inativação lógica (DELETE)")
         self._bloquear_escrita_fiscal(cadastro)
-        caminho = k.caminho_unitario(cadastro, external_id, produto_external_id=produto_external_id)
+        caminho = k.caminho_unitario(cadastro, external_id)
         return self._chamar("DELETE", caminho)
 
     def atualizar_status_pedido(self, pedido_id: str, payload: dict, usar_ext: bool = False) -> Resposta:
@@ -394,7 +389,7 @@ class ClienteApi:
         chave_idem = idem or f"sim-cancelar-pedido-{uuid4().hex}"
         return self._chamar("POST", f"/pedidos/{seg}/cancelar", {"motivo": motivo}, idem=chave_idem)
 
-    # --------------------------------------------------------------------------------------------- Cobertura 101/101 REST
+    # --------------------------------------------------------------------------------------------- Cobertura completa REST
     def openapi(self) -> Resposta:
         self._exigir_rest("Especificação OpenAPI (GET /v1/openapi.json)")
         return self._chamar("GET", "/openapi.json")
@@ -403,26 +398,12 @@ class ClienteApi:
         self,
         cadastro: str,
         identificador: str,
-        produto_external_id: str | None = None,
         usar_ext: bool = True,
     ) -> Resposta:
         self._exigir_rest("Consulta unitária (GET)")
-        if cadastro == "produto_unidade":
-            return self.listar_unidades_produto(produto_external_id or identificador, usar_ext=usar_ext)
         rec = k.recurso_rest(cadastro)
         seg = k.url_external_id(identificador) if usar_ext else identificador.strip()
         return self._chamar("GET", f"/{rec}/{seg}")
-
-    def listar_unidades_produto(
-        self,
-        produto_id: str,
-        incluir_inativos: bool = True,
-        usar_ext: bool = True,
-    ) -> Resposta:
-        self._exigir_rest("Listar unidades do produto (GET)")
-        seg = k.url_external_id(produto_id) if usar_ext else produto_id.strip()
-        qs = urllib.parse.urlencode([("incluir_inativos", "true" if incluir_inativos else "false")])
-        return self._chamar("GET", f"/produtos/{seg}/unidades?{qs}")
 
     def criar_pedido(self, payload: dict, idem: str | None = None) -> Resposta:
         self._exigir_rest("Criação de pedido (POST /v1/pedidos)")
@@ -539,7 +520,7 @@ class ClienteApi:
 
     # --------------------------------------------------------------------------------------------- Diagnóstico
     def testar_permissoes(self) -> dict:
-        """Valida sinal de vida e sonda permissões de leitura nos 10 cadastros + 4 recursos de retorno."""
+        """Valida sinal de vida e sonda permissões de leitura nos 9 cadastros + 4 recursos de retorno."""
         r_sinal = self.sinal()
         if self.modo_api != config.MODO_REST_V1 or r_sinal.status != 200:
             erro_sinal = None if r_sinal.status == 200 else explicar_resposta(
@@ -677,14 +658,12 @@ class OperadorUnitario:
         self,
         cadastro: str,
         linha: dict[str, str],
-        unidades: list[dict[str, str]] | None = None,
     ) -> tuple[bool, Resposta | None, ErroAmigavel | None, list[str]]:
-        payload, erros = k.para_payload_unitario(cadastro, linha, unidades=unidades)
+        payload, erros = k.para_payload_unitario(cadastro, linha)
         if erros:
             return False, None, None, erros
-        prod_ext = linha.get("produto_external_id") if cadastro == "produto_unidade" else None
-        endpoint = f"POST /v1{k.caminho_unitario(cadastro, None, produto_external_id=prod_ext)}"
-        r = self.cliente.criar_unitario(cadastro, payload, produto_external_id=prod_ext)
+        endpoint = f"POST /v1{k.caminho_unitario(cadastro, None)}"
+        r = self.cliente.criar_unitario(cadastro, payload)
         ok, resp, err = self._registrar_resultado(cadastro, "unitario_post", endpoint, r, (200, 201), "criado", novas=1)
         return ok, resp, err, []
 
@@ -694,14 +673,12 @@ class OperadorUnitario:
         external_id: str,
         linha: dict[str, str],
         campos_alterados: set[str] | list[str] | tuple[str, ...],
-        unidades: list[dict[str, str]] | None = None,
     ) -> tuple[bool, Resposta | None, ErroAmigavel | None, list[str]]:
-        payload, erros = k.para_payload_unitario(cadastro, linha, campos_alterados=campos_alterados, unidades=unidades)
+        payload, erros = k.para_payload_unitario(cadastro, linha, campos_alterados=campos_alterados)
         if erros:
             return False, None, None, erros
-        prod_ext = linha.get("produto_external_id") if cadastro == "produto_unidade" else None
-        endpoint = f"PATCH /v1{k.caminho_unitario(cadastro, external_id, produto_external_id=prod_ext)}"
-        r = self.cliente.atualizar_parcial(cadastro, external_id, payload, produto_external_id=prod_ext)
+        endpoint = f"PATCH /v1{k.caminho_unitario(cadastro, external_id)}"
+        r = self.cliente.atualizar_parcial(cadastro, external_id, payload)
         ok, resp, err = self._registrar_resultado(cadastro, "unitario_patch", endpoint, r, (200,), "atualizado", atualizadas=1)
         return ok, resp, err, []
 
@@ -709,15 +686,13 @@ class OperadorUnitario:
         self,
         cadastro: str,
         linha: dict[str, str],
-        unidades: list[dict[str, str]] | None = None,
     ) -> tuple[bool, Resposta | None, ErroAmigavel | None, list[str]]:
-        payload, erros = k.para_payload_unitario(cadastro, linha, unidades=unidades)
+        payload, erros = k.para_payload_unitario(cadastro, linha)
         if erros:
             return False, None, None, erros
         external_id = (linha.get("external_id") or "").strip()
-        prod_ext = linha.get("produto_external_id") if cadastro == "produto_unidade" else None
-        endpoint = f"PUT /v1{k.caminho_unitario(cadastro, external_id, produto_external_id=prod_ext)}"
-        r = self.cliente.upsert_unitario(cadastro, external_id, payload, produto_external_id=prod_ext)
+        endpoint = f"PUT /v1{k.caminho_unitario(cadastro, external_id)}"
+        r = self.cliente.upsert_unitario(cadastro, external_id, payload)
         status_ok = "criado" if r.status == 201 else "atualizado"
         ok, resp, err = self._registrar_resultado(
             cadastro, "unitario_put", endpoint, r, (200, 201), status_ok,
@@ -729,10 +704,9 @@ class OperadorUnitario:
         self,
         cadastro: str,
         external_id: str,
-        produto_external_id: str | None = None,
     ) -> tuple[bool, Resposta, ErroAmigavel | None]:
-        endpoint = f"DELETE /v1{k.caminho_unitario(cadastro, external_id, produto_external_id=produto_external_id)}"
-        r = self.cliente.inativar_unitario(cadastro, external_id, produto_external_id=produto_external_id)
+        endpoint = f"DELETE /v1{k.caminho_unitario(cadastro, external_id)}"
+        r = self.cliente.inativar_unitario(cadastro, external_id)
         return self._registrar_resultado(cadastro, "unitario_delete", endpoint, r, (200, 204), "inativado (lógico)", atualizadas=1)
 
     def cancelar_pedido(
@@ -1129,7 +1103,7 @@ class ResultadoSimulacaoEndpoint:
 
 @dataclass
 class SimuladorEndpoints:
-    """Executa qualquer um dos 101 endpoints oficiais do OpenAPI v1 (individual ou bateria completa)."""
+    """Executa qualquer endpoint oficial da API REST v1 (individual ou bateria completa)."""
     banco: Banco
     cliente: ClienteApi
     ao_erro_403: Callable[[ErroAmigavel], None] | None = None
@@ -1306,12 +1280,12 @@ class SimuladorEndpoints:
             gets.sort(key=lambda e: (1 if e.parametros_caminho else 0, ep.CATALOGO_ENDPOINTS_REST.index(e)))
             return gets
 
-        # Ciclo completo dos 101 endpoints em ordem segura (cria SIM-* -> consulta -> edita -> lote -> limpa com DELETE).
+        # Ciclo completo de todos os endpoints ativos em ordem segura (cria SIM-* -> consulta -> edita -> lote -> limpa com DELETE).
         ordem: list[ep.EspecificacaoEndpoint] = [
             ep.buscar_endpoint("GET", "/v1/openapi.json"),
             ep.buscar_endpoint("POST", "/v1/sinal"),
         ]
-        # 10 cadastros: POST -> GET lista -> GET {id} -> PATCH -> PUT -> POST /lotes -> (unidades se produto)
+        # 9 cadastros: POST -> GET lista -> GET {id} -> PATCH -> PUT -> POST /lotes
         deletes_finais: list[ep.EspecificacaoEndpoint] = []
         for rec in k.RECURSOS_CADASTROS_REST:
             ordem.extend([
@@ -1322,12 +1296,6 @@ class SimuladorEndpoints:
                 ep.buscar_endpoint("PUT", f"/v1/{rec}/{{id}}"),
                 ep.buscar_endpoint("POST", f"/v1/{rec}/lotes"),
             ])
-            if rec == "produtos":
-                ordem.extend([
-                    ep.buscar_endpoint("POST", "/v1/produtos/{id}/unidades"),
-                    ep.buscar_endpoint("GET", "/v1/produtos/{id}/unidades"),
-                    ep.buscar_endpoint("DELETE", "/v1/produtos/{id}/unidades/{unidade_id}"),
-                ])
             deletes_finais.append(ep.buscar_endpoint("DELETE", f"/v1/{rec}/{{id}}"))
 
         # Lotes e Cursores
@@ -1439,7 +1407,7 @@ class SimuladorEndpoints:
             definir("prazo_pagamento_id", corpo.get("id") or primeiro.get("id"))
         elif spec.recurso == "precos":
             definir("tabela_preco_id", corpo.get("tabela_preco_id") or primeiro.get("tabela_preco_id"))
-        elif spec.recurso == "produtos" and not spec.caminho.endswith("/unidades"):
+        elif spec.recurso == "produtos":
             definir("produto_id", corpo.get("id") or primeiro.get("id"))
         elif spec.recurso == "clientes":
             definir("cliente_id", corpo.get("id") or primeiro.get("id"))
@@ -1480,7 +1448,7 @@ class SimuladorEndpoints:
         somente_leitura: bool = True,
         ao_progresso: Callable[[ResultadoSimulacaoEndpoint, int, int], None] | None = None,
     ) -> dict:
-        """Executa todos os endpoints (36 GETs em modo leitura, ou todos os 101 no ciclo completo)."""
+        """Executa todos os endpoints ativos (somente GETs em modo leitura, ou o catálogo completo)."""
         inicio = time.monotonic()
         fila_specs = self._ordem_bateria(somente_leitura)
         total = len(fila_specs)
@@ -1506,8 +1474,6 @@ class SimuladorEndpoints:
             if not somente_leitura and spec.cadastro_local and spec.cadastro_local in ep.RECURSO_PARA_CADASTRO_LOCAL.values():
                 if spec.metodo == "POST" and not spec.caminho.endswith("/lotes") and isinstance(corpo, dict) and corpo.get("external_id"):
                     ctx[f"{spec.cadastro_local}_external_id"] = str(corpo["external_id"])
-            if not somente_leitura and spec.cadastro_local == "produto_unidade" and spec.metodo == "POST" and isinstance(corpo, dict) and corpo.get("external_id"):
-                ctx["unidade_external_id"] = str(corpo["external_id"])
 
             extras_ep: dict[str, str] | None = None
             if spec.caminho == "/lotes/{id}/confirmar-inativacao":

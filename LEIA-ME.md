@@ -16,7 +16,7 @@ Na primeira abertura, o programa carrega sozinho os CSV da pasta `mockup-data`.
 ## Usar
 - **Empresa**: dados da empresa simulada (padrão: Thathyany Autopeças, AM2808) e da integração:
   endereço do ERP, código do conector (`bancocliente`), **Modo da API** (`API REST (/v1)` padrão ou `Legado (/v1/entrada)`) e a **chave da API**. Digite a chave e clique em **Salvar configurações**. Ela vai para o Gerenciador de Credenciais do Windows (`keyring`), nunca para um arquivo, e a tela mostra só os 8 primeiros caracteres.
-- **Dados**: escolha entre **Cadastros locais (11)** e **Recebidos do ERP (mão dupla: Pedidos, Pré-cadastros, Notas fiscais — somente leitura — e Títulos)**, busque e use a barra única no rodapé: **Novo (POST)**, **Editar (PATCH)** (ou dois cliques), **Enviar só este registro (PUT)**, **Conferir**, **Importar pasta CSV**, **Exportar CSV**, **Simular endpoints**, **Inativar (DELETE)** e **Excluir local**.
+- **Dados**: escolha entre **Cadastros locais (9)** e **Recebidos do ERP (mão dupla: Pedidos, Pré-cadastros, Notas fiscais — somente leitura — e Títulos)**, busque e use a barra única no rodapé: **Novo (POST)**, **Editar (PATCH)** (ou dois cliques), **Enviar só este registro (PUT)**, **Conferir**, **Importar pasta CSV**, **Exportar CSV**, **Simular endpoints**, **Inativar (DELETE)** e **Excluir local**.
   - **Conferir** aplica as mesmas regras de formato do ERP e mostra o que seria recusado.
   - **Importar pasta CSV** relê a `mockup-data`; só o que mudou entra no próximo envio.
   - **Exportar CSV** grava o banco atual em CSV.
@@ -24,12 +24,12 @@ Na primeira abertura, o programa carrega sozinho os CSV da pasta `mockup-data`.
 - **Integração**:
   - **Sincronizar cadastros (Enviar)** manda só o que mudou desde o último envio, em ordem e em lotes de até 5.000 (`POST /v1/<recurso>/lotes`);
   - **Buscar pedidos, notas e títulos (Receber)** sincroniza Pedidos, Pré-cadastros, Notas fiscais e Títulos do ERP por cursor delta (`GET /v1/...`);
-  - **Testar conexão e permissões** manda o sinal ao ERP e preenche o **Quadro de permissões da chave** (14 recursos, exibindo erro amigável de HTTP 403 quando faltar escopo, sem ecoar chave nem corpo);
+  - **Testar conexão e permissões** manda o sinal ao ERP e preenche o **Quadro de permissões da chave** (13 recursos, exibindo erro amigável de HTTP 403 quando faltar escopo, sem ecoar chave nem corpo);
   - **Ver pendências** mostra quantos registros de cada cadastro ainda não foram ao ERP;
   - **Ligar envio automático** repete a cada N minutos (aba Empresa);
   - **Parar** interrompe depois da operação em andamento.
-- **Endpoints (101)**: lista e executa todos os **101 endpoints oficiais** (51 caminhos) do OpenAPI v1 do Macuxi ERP, com filtros por recurso/método/busca, parâmetros e corpo JSON pré-preenchidos com dados fictícios válidos, suporte a resposta JSON, XML (NF-e) e PDF (DANFE), e baterias **Simular todos · Leitura (36)** e **Ciclo completo (101)**.
-- **Histórico**: mostra lotes REST/legado, operações unitárias (`POST`/`PATCH`/`PUT`/`DELETE`), recebimentos (`GET`) e simulações de endpoints, com filtros, erros por linha e confirmação explícita da trava de 30% (`aguardando_confirmacao`).
+- **Endpoints (91)**: lista e executa todos os **91 endpoints oficiais** (46 caminhos) da API REST v1 do Macuxi ERP, com filtros por recurso/método/busca, parâmetros e corpo JSON pré-preenchidos com dados fictícios válidos, suporte a resposta JSON, XML (NF-e) e PDF (DANFE), e baterias **Simular todos · Leitura (33)** e **Ciclo completo (91)**.
+- **Histórico**: mostra lotes REST/legado, operações unitárias (`POST`/`PATCH`/`PUT`/`DELETE`), recebimentos (`GET`) e simulações de endpoints, com filtro por data (`De:`/`Até:` em `DD/MM/AAAA`), botão **Exportar TXT**, erros por linha e confirmação explícita da trava de 30% (`aguardando_confirmacao`).
 
 **Excluir × Inativar**: **Excluir local** tira só do banco simulado. Para o registro ficar inativo no ERP, use **Inativar (DELETE)** (exclusão lógica).
 
@@ -45,12 +45,10 @@ Um CSV por cadastro, com o nome que a API usa, separado por `;`, em UTF-8 (abre 
 | `forma_pagamento.csv` | Formas de pagamento (`DINHEIRO`, `PIX`, `BOLETO`, `CARTAO_CREDITO`, `CARTAO_DEBITO`) |
 | `prazo_pagamento.csv` | Prazos (parcelas em dias: `30/60/90`; à vista = `0`) |
 | `catalogo_no.csv` | Árvore do catálogo (CATEGORIA › SISTEMA › FAMILIA › LINHA): `pai_external_id` vazio na raiz, `nivel` de 1 a 8; o pai vem antes do filho |
-| `produto.csv` | Produtos (unidade de 1 a 4 letras maiúsculas; NCM com 8 dígitos); catálogo: `catalogo_no_external_id` (nó folha), `categoria`, `aplicacao`, `referencia_1..3` + `marca_referencia_1..3` e `oferece_junto` (até 3 códigos de produto separados por `\|`) |
-| `produto_unidade.csv` | Embalagens (caixa com 10 etc.) |
-| `preco.csv` | Preços (em centavos: `2899` = R$ 28,99) |
+| `produto.csv` | Produtos (`unidade` base + Caixa Master embutida `caixa_master_unidade`, `caixa_master_quantidade`, `caixa_master_ean`; NCM 8 dígitos); catálogo: `catalogo_no_external_id`, `categoria`, `aplicacao`, `referencia_1..3` + `marca_referencia_1..3` e `oferece_junto` |
+| `preco.csv` | Preços por unidade obrigatória (`UN`, `CX`, etc.), em centavos (`2899` = R$ 28,99) |
 | `estoque.csv` | Saldos por depósito |
-| `cliente.csv` | Clientes (o endereço principal nas colunas `endereco_*`; formas em `BOLETO|PIX`) |
-| `cliente_endereco.csv` | Endereços extras (entrega, cobrança) |
+| `cliente.csv` | Clientes com os 3 endereços IBGE embutidos (`endereco_principal_*`, `endereco_cobranca_*`, `endereco_entrega_*` com `codigo_uf` 2d e `codigo_municipio` 7d); formas em `BOLETO|PIX` |
 
 As três primeiras colunas são sempre `external_id` (o código do registro, estável), `ativo` (1 ou 0) e `alterado_em` (pode ficar vazio: o programa preenche).
 
