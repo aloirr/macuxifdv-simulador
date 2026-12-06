@@ -1,14 +1,14 @@
 """Catálogo oficial e gerador de exemplos dos endpoints da API REST Central (/v1) do Macuxi ERP.
 
-Espelho fiel do contrato REST v1 do Macuxi ERP (ADR 0027 + Frente B):
+Espelho fiel do contrato REST v1 do Macuxi ERP v0.3.58 (ADR 0027 + Frente B + Fases 1–3 + Benchmark Mercos):
 - 9 cadastros × 7 operações = 63 operações (sem `/v1/enderecos` e sem `/v1/produtos/{id}/unidades`)
-- `pedidos` = 7 operações
+- `pedidos` = 9 operações (inclui `POST /v1/pedidos/{id}/retorno` e `POST /v1/pedidos/simular-impostos`)
 - `pre-cadastros` = 5 operações
 - `notas-fiscais` (somente leitura, RN-INF-19) = 5 operações
 - `titulos` = 6 operações
 - `lotes` e `cursores` = 3 operações
 - `plataforma` (`/sinal`) e `documentacao` (`/openapi.json`) = 2 operações
-Total: 91 operações em 46 caminhos únicos.
+Total: 93 operações em 47 caminhos únicos.
 
 Todos os exemplos gerados utilizam exclusivamente registros fictícios (Regra 2).
 """
@@ -203,7 +203,7 @@ def _construir_catalogo() -> tuple[EspecificacaoEndpoint, ...]:
     for rec in k.RECURSOS_CADASTROS_REST:
         lista.extend(_endpoints_cadastro(rec))
 
-    # Pedidos (7)
+    # Pedidos (9)
     lista.extend([
         EspecificacaoEndpoint(
             metodo="GET",
@@ -269,8 +269,30 @@ def _construir_catalogo() -> tuple[EspecificacaoEndpoint, ...]:
             recurso="pedidos",
             escopo="pedidos:ler",
             modulo="pedido",
-            resumo="Consultar retorno de faturamento do pedido",
+            resumo="Consultar retorno operacional e de faturamento do pedido",
             parametros_caminho=("id",),
+        ),
+        EspecificacaoEndpoint(
+            metodo="POST",
+            caminho="/pedidos/{id}/retorno",
+            recurso="pedidos",
+            escopo="pedidos:escrever",
+            modulo="pedido",
+            resumo="Registrar retorno operacional do pedido (estágio, críticas e cortes)",
+            idempotencia="opcional",
+            tem_corpo=True,
+            parametros_caminho=("id",),
+        ),
+        EspecificacaoEndpoint(
+            metodo="POST",
+            caminho="/pedidos/simular-impostos",
+            recurso="pedidos",
+            escopo="pedidos:ler",
+            modulo="pedido",
+            resumo="Simular impostos por fora do pedido (ICMS-ST, IPI e Desconto SUFRAMA)",
+            idempotencia="nenhuma",
+            tem_corpo=True,
+            somente_leitura=True,
         ),
     ])
 
@@ -333,7 +355,7 @@ def _construir_catalogo() -> tuple[EspecificacaoEndpoint, ...]:
             recurso="notas-fiscais",
             escopo="notas-fiscais:ler",
             modulo="faturamento",
-            resumo="Listar notas-fiscais (paginação delta por cursor)",
+            resumo="Listar notas-fiscais (paginação delta por cursor; filtros incluir_itens, dias e emitida_desde)",
             query_padrao="limite=50&incluir_inativos=true",
             somente_leitura=True,
         ),
@@ -689,7 +711,7 @@ def gerar_exemplo_endpoint(
     spec: EspecificacaoEndpoint,
     banco: Banco | None = None,
     conector_id: str = "bancocliente",
-    versao_simulador: str = "1.0.12",
+    versao_simulador: str = "1.0.13",
     sufixo_sim: str | None = None,
     contexto: dict[str, str] | None = None,
 ) -> tuple[dict[str, str], str, dict | None]:
@@ -759,6 +781,31 @@ def gerar_exemplo_endpoint(
             params["id"] = ped_id
         if spec.metodo == "GET":
             return params, query if not params else "", None
+        if spec.metodo == "POST" and spec.caminho == "/pedidos/simular-impostos":
+            item_sim: dict = {
+                "sequencia": 1,
+                "codigo": f"SIM-SKU-{tag}",
+                "quantidade_escala4": 20000,  # Qtd4 (× 10^4): 2 UN (RN-PED-12)
+                "valor_unitario_cents": 4990,
+                "desconto_cents": 0,
+                "mva_bp": 4000,
+                "aliquota_icms_proprio_bp": 1200,
+                "aliquota_icms_st_bp": 2000,
+                "aliquota_ipi_bp": 300,
+                "desconto_suframa_bp": 700,
+            }
+            if ctx.get("produto_id"):
+                item_sim["produto_id"] = ctx["produto_id"]
+            corpo_sim: dict = {
+                "uf_destino": "AM",
+                "suframa_ativo": True,
+                "itens": [item_sim],
+            }
+            if ctx.get("filial_emissora_id") or ctx.get("filial_id"):
+                corpo_sim["filial_id"] = ctx.get("filial_emissora_id") or ctx["filial_id"]
+            if ctx.get("cliente_id"):
+                corpo_sim["cliente_id"] = ctx["cliente_id"]
+            return {}, "", corpo_sim
         if spec.metodo == "POST" and spec.caminho == "/pedidos":
             corpo_ped: dict = {
                 "origem": "bko",
@@ -780,6 +827,31 @@ def gerar_exemplo_endpoint(
             if ctx.get("tabela_preco_id"):
                 corpo_ped["tabela_preco_id"] = ctx["tabela_preco_id"]
             return {}, "", corpo_ped
+        if spec.metodo == "POST" and spec.caminho == "/pedidos/{id}/retorno":
+            prod_local = _primeira_linha(banco, "produto")
+            prod_ext = ctx.get("produto_external_id") or (prod_local or {}).get("external_id") or f"SIM-PRO-{tag}"
+            return params, "", {
+                "posicao_operacional": "em_separacao",
+                "criticas": [
+                    {
+                        "codigo": "SIM_AVISO_ESTOQUE",
+                        "severidade": "aviso",
+                        "mensagem": f"Validação operacional simulada via API REST ({tag})",
+                        "sequencia_item": 1,
+                        "registrado_em": k.agora_utc(),
+                    }
+                ],
+                "itens_cortados": [
+                    {
+                        "sequencia": 1,
+                        "produto_external_id": prod_ext,
+                        "quantidade_pedida": 2,
+                        "quantidade_atendida": 1,
+                        "quantidade_cortada": 1,
+                        "motivo": "Corte parcial simulado via API REST",
+                    }
+                ],
+            }
         if spec.metodo == "PATCH":
             # RN-PED-02 / RN-PED-03: aprova apenas quando em análise sem pendência bloqueante; senão atualiza observação.
             if ctx.get("pedido_status") == "em_analise" and ctx.get("pedido_tem_bloqueante") != "1":

@@ -574,15 +574,15 @@ class App(tk.Tk):
         vs: dict[str, tk.StringVar] = {}
         obrig = {c.nome for c in k.CAMPOS[cad] if c.obrigatorio} | {"external_id"}
         cols_form = [col for col in k.colunas(cad) if col != "alterado_em"]
-        duas_colunas = len(cols_form) > 18
-        linhas_por_col = (len(cols_form) + 1) // 2 if duas_colunas else len(cols_form)
-        colspan_total = 4 if duas_colunas else 2
-        largura_entry = 32 if duas_colunas else 50
+        num_colunas = 3 if len(cols_form) > 36 else (2 if len(cols_form) > 18 else 1)
+        linhas_por_col = (len(cols_form) + num_colunas - 1) // num_colunas
+        colspan_total = num_colunas * 2
+        largura_entry = 22 if num_colunas == 3 else (32 if num_colunas == 2 else 50)
         for i, c in enumerate(cols_form):
-            col_bloco = (i // linhas_por_col) if duas_colunas else 0
-            row_i = (i % linhas_por_col) if duas_colunas else i
+            col_bloco = (i // linhas_por_col) if num_colunas > 1 else 0
+            row_i = (i % linhas_por_col) if num_colunas > 1 else i
             col_base = col_bloco * 2
-            pad_lbl = (16, 8) if col_bloco > 0 else (0, 8)
+            pad_lbl = (14, 6) if col_bloco > 0 else (0, 6)
             ttk.Label(corpo, text=c + (" *" if c in obrig else "")).grid(row=row_i, column=col_base, sticky="w", pady=2, padx=pad_lbl)
             vs[c] = tk.StringVar(value=linha.get(c) or ("1" if c == "ativo" and novo else ""))
             ent = ttk.Entry(corpo, textvariable=vs[c], width=largura_entry)

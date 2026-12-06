@@ -248,22 +248,28 @@ def test_polimento_r2_url_contextual_cliente_3_enderecos_e_textos_enxutos(app):
     app._selecionar_grupo("locais")
 
 
-def test_aba_endpoints_91_e_titulos_na_aba_dados(app):
+def test_aba_endpoints_93_e_titulos_na_aba_dados(app):
     from simulador import endpoints as ep
     from simulador.api import Resposta, ResultadoSimulacaoEndpoint
 
     total_eps = len(ep.CATALOGO_ENDPOINTS_REST)
+    total_caminhos = len({e.caminho_completo for e in ep.CATALOGO_ENDPOINTS_REST})
     total_gets = sum(1 for e in ep.CATALOGO_ENDPOINTS_REST if e.metodo == "GET")
-    assert total_eps == 91
+    assert total_eps == 93
+    assert total_caminhos == 47
     assert total_gets == 33
 
-    # 91 endpoints carregados na aba Endpoints (sem enderecos nem produtos/{id}/unidades)
+    # 93 endpoints carregados na aba Endpoints (sem enderecos nem produtos/{id}/unidades)
     ids_ep = list(app.grade_ep.get_children())
     assert len(ids_ep) == total_eps
     assert str(total_eps) in str(app.lbl_ep_cont.cget("text"))
     assert all("/v1/enderecos" not in i and "/unidades" not in i for i in ids_ep)
 
-    # Filtro por recurso: titulos = 6, notas-fiscais = 5
+    # Filtro por recurso: pedidos = 9, titulos = 6, notas-fiscais = 5
+    app.var_ep_recurso.set(app._rotulo_combo_ep_recurso("pedidos"))
+    app._listar_endpoints()
+    assert len(app.grade_ep.get_children()) == 9
+
     app.var_ep_recurso.set(app._rotulo_combo_ep_recurso("titulos"))
     app._listar_endpoints()
     assert len(app.grade_ep.get_children()) == 6
@@ -278,8 +284,18 @@ def test_aba_endpoints_91_e_titulos_na_aba_dados(app):
     app._listar_endpoints()
     assert len(app.grade_ep.get_children()) == total_gets
 
-    # Busca livre por baixas
+    # Busca livre por simular-impostos e retorno operacional (v1.0.13)
     app.var_ep_metodo.set("Todos")
+    app.var_ep_busca.set("simular-impostos")
+    app._listar_endpoints()
+    assert list(app.grade_ep.get_children()) == ["POST /v1/pedidos/simular-impostos"]
+    assert "suframa_ativo" in app.txt_ep_corpo.get("1.0", "end")
+
+    app.var_ep_busca.set("/retorno")
+    app._listar_endpoints()
+    assert set(app.grade_ep.get_children()) == {"GET /v1/pedidos/{id}/retorno", "POST /v1/pedidos/{id}/retorno"}
+
+    # Busca livre por baixas
     app.var_ep_busca.set("baixas")
     app._listar_endpoints()
     assert list(app.grade_ep.get_children()) == ["POST /v1/titulos/{id}/baixas"]
@@ -385,6 +401,46 @@ def test_aba_historico_filtro_por_data_zero_presets_e_exportar_txt(app, tmp_path
     app.var_chave.set("")
     app._limpar_filtros_hist()
     assert app.var_data_de.get() == "" and app.var_data_ate.get() == ""
+
+
+def test_formulario_cliente_v1_0_13_campos_aditivos_e_limite_160(app, monkeypatch):
+    from tkinter import messagebox, ttk
+    from simulador import contrato as k
+
+    def sem_confirmacao(*_args, **_kwargs):
+        raise AssertionError("Aviso inesperado ao gravar cliente v1.0.13 válido")
+
+    monkeypatch.setattr(messagebox, "askyesno", sem_confirmacao)
+    app._selecionar_grupo("locais")
+    app.var_cad.set(k.ROTULOS["cliente"])
+    app._formulario({
+        "external_id": "CLI-V1013-UI",
+        "razao_social": "Auto Peças " + "A" * 100,
+        "filial_external_id": "F1",
+        "limite_credito_cents": "100000",
+        "credito_disponivel_cents": "75000",
+        "credito_devolucao_cents": "5000",
+        "inscricao_suframa": "200123456",
+        "restringir_categorias": "1",
+        "categorias_liberadas": "CAT-1|CAT-2",
+    }, novo=True)
+    janela = _janela_do_formulario(app)
+    try:
+        app.update_idletasks()
+        assert janela.winfo_reqheight() <= janela.winfo_screenheight()
+        corpo = janela.winfo_children()[0]
+        gravar = next(w for w in corpo.winfo_children()
+                      if isinstance(w, ttk.Button) and str(w.cget("text")) == "Gravar")
+        gravar.invoke()
+        assert not janela.winfo_exists()
+        [gravada] = [r for r in app.banco.linhas("cliente") if r["external_id"] == "CLI-V1013-UI"]
+        assert gravada["inscricao_suframa"] == "200123456"
+        assert gravada["credito_disponivel_cents"] == "75000"
+        assert gravada["restringir_categorias"] == "1"
+    finally:
+        if janela.winfo_exists():
+            janela.destroy()
+
 
 
 

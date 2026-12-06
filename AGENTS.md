@@ -1,6 +1,6 @@
-# Macuxi FDV · Simulador do banco do cliente: guia para agentes (Codex)
+# Macuxi FDV · Simulador do banco do cliente: guia para agentes
 
-Programa para Windows que faz o papel do **banco de dados do cliente** numa demonstração do **Macuxi ERP**: guarda os cadastros num SQLite, mostra e edita tudo numa tela (Tkinter) e envia ao ERP pela API de entrada `/v1/entrada`, como o sistema de um cliente real faria. Guia do usuário: [LEIA-ME.md](LEIA-ME.md).
+Programa para Windows (`v1.0.13`) que faz o papel do **banco de dados do cliente** numa demonstração do **Macuxi ERP** (`v0.3.58`): guarda os 9 cadastros locais e os retornos operacionais/fiscais num SQLite, mostra e edita tudo numa tela (Tkinter), sincroniza via **API REST central `/v1/...`** (**93 endpoints em 47 caminhos**, ADR 0027 — mantendo compatibilidade com o modo legado `/v1/entrada`) e executa simulações individuais ou em bateria completa. Guia do usuário: [LEIA-ME.md](LEIA-ME.md).
 
 Tudo em **português do Brasil**: respostas, commits, docs e textos de tela. Horário para pessoas: **Manaus (UTC−4)**; confira com `TZ=America/Manaus date`.
 
@@ -8,11 +8,12 @@ Tudo em **português do Brasil**: respostas, commits, docs e textos de tela. Hor
 - `iniciar.py`: ponto de entrada (roda pelo Python no pacote sem `.exe` e é o que vira o `.exe`).
 - `Iniciar Simulador.bat`: abre o `iniciar.py` pelo Python instalado (`pyw`/`pythonw`), no pacote sem `.exe`.
 - `simulador/`
-  - `app.py`: a tela (abas Empresa, Dados, Integração e Histórico);
-  - `banco.py`: o SQLite (`%APPDATA%\MacuxiFDV-Simulador\banco_cliente.sqlite3`);
-  - `config.py`: a configuração da empresa (`empresa.json`, sem a chave);
-  - `contrato.py`: o contrato da `/v1/entrada`, espelhado do Macuxi ERP (`packages/platform-sdk/src/hub-v1.ts` e `entrada.ts`);
-  - `api.py`: o cliente HTTP e o sincronizador (envio por delta, um lote por vez, até 5.000 registros), com `VERSAO_SIMULADOR`.
+  - `app.py`: a tela (abas Empresa, Dados, Integração, Endpoints (93) e Histórico);
+  - `banco.py`: o SQLite (`%APPDATA%\MacuxiFDV-Simulador\banco_cliente.sqlite3`), com migração automática `ALTER TABLE` para colunas opcionais e tabelas de retorno (`pedidos_erp`, `pre_cadastros_erp`, `notas_fiscais_erp`, `titulos_erp`);
+  - `config.py`: a configuração da empresa (`empresa.json`, sem a chave) e o modo da API (`rest_v1` padrão ou `entrada_legado`);
+  - `contrato.py`: o contrato da API REST `/v1` (e modo legado `/v1/entrada`), espelhado do Macuxi ERP `v0.3.58` (`packages/platform-sdk/openapi/v1.openapi.json`, `src/hub-v1.ts` e `src/api-v1.ts`);
+  - `endpoints.py`: catálogo oficial dos **93 endpoints em 47 caminhos** da API REST v1 e gerador de payloads fictícios válidos (incluindo `POST /v1/pedidos/{id}/retorno` e `POST /v1/pedidos/simular-impostos`);
+  - `api.py`: cliente HTTP REST/legado, `OperadorUnitario`, `Sincronizador` (lotes até 5.000 e trava de 30%), `SincronizadorRecebimento` (delta + filtros `incluir_itens`, `dias`, `emitida_desde` em `GET /v1/notas-fiscais`) e `SimuladorEndpoints`, com `VERSAO_SIMULADOR` (`"1.0.13"`).
 - `mockup-data/`: um CSV por cadastro (`;`, UTF-8), com a massa de uma autopeças simulada.
 - `ferramentas/gerar_mockup.py`: refaz a massa a partir do catálogo do BAP.
 - `tests/`: `test_simulador.py` e `test_tela.py` (pytest).
@@ -28,9 +29,9 @@ python iniciar.py
 ## Regras
 1. **A chave da API** fica só no Gerenciador de Credenciais do Windows (`keyring`). Nunca em arquivo, log, tela (só os 8 primeiros caracteres), commit ou chat. As mensagens de erro do ERP não ecoam o corpo do envio.
 2. **Sem dado pessoal real** na `mockup-data`: nomes, CPF/CNPJ e endereços são inventados; preço e estoque são fictícios. A massa se refaz com `python ferramentas/gerar_mockup.py --catalogo <BASE_BAP_UNIFICADA_PRODUTOS_BAP.xlsx>`.
-3. **O contrato segue o do ERP.** `contrato.py` aplica só as regras de formato que o ERP confere antes de aceitar a linha; as regras de negócio o ERP confere depois e devolve por linha. Mudança de contrato acompanha o Macuxi ERP; não invente campo nem regra.
-4. **CSV:** as três primeiras colunas são sempre `external_id`, `ativo` (1 ou 0) e `alterado_em`. Dinheiro em centavos (`2899` = R$ 28,99).
-5. **Excluir × inativar:** excluir tira só do banco simulado; para sumir no ERP, inative (`ativo = 0`).
+3. **O contrato segue o do ERP.** `contrato.py` e `endpoints.py` espelham `v1.openapi.json`, `hub-v1.ts` e `api-v1.ts` do Macuxi ERP; aplicam só as regras de formato que o ERP confere antes de aceitar a linha; as regras de negócio o ERP confere depois. Mudança de contrato acompanha o Macuxi ERP; não invente campo nem regra.
+4. **CSV:** as três primeiras colunas são sempre `external_id`, `ativo` (1 ou 0) e `alterado_em`. Dinheiro em centavos (`2899` = R$ 28,99). Novos campos aditivos entram em `CAMPOS_OPCIONAIS` (`banco.py`) para 100% de retrocompatibilidade.
+5. **Excluir × inativar:** excluir tira só do banco simulado; para sumir no ERP, inative (`ativo = 0` / `DELETE /v1/<recurso>/{id}`). Notas fiscais são estritamente somente leitura (`RN-INF-19`).
 6. **Versão e Release:** quando o `VERSAO_SIMULADOR` (em `simulador/api.py`) muda e chega ao `main`, a automação cria a tag `vX.Y.Z` e a Release com o `.zip`. Suba a versão só quando a mudança for para o usuário baixar.
 7. **Testes antes do PR:** `python -m pytest -q tests` verde. Mudança de tela vai antes como simulação (prints) para aprovação do Alexandre.
 8. **Git:** só por branch e PR; nada direto no `main`; sem force push.

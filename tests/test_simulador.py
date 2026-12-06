@@ -754,7 +754,7 @@ def test_aba_dados_mostra_alterado_em_na_hora_local():
 # ---------------------------------------------------------------------------------------------- API REST /v1 (ADR 0027)
 def test_versao_simulador_nao_sobe_antes_da_release():
     from simulador.api import VERSAO_SIMULADOR
-    assert VERSAO_SIMULADOR == "1.0.12"
+    assert VERSAO_SIMULADOR == "1.0.13"
 
 
 def test_config_modo_api_retrocompativel_e_sem_chave_no_json(tmp_path, monkeypatch):
@@ -1254,7 +1254,7 @@ def test_esperar_usa_prefixo_do_cliente_em_erro_403_legado(monkeypatch):
     from simulador import config
     from simulador.api import ClienteApi, VERSAO_SIMULADOR
 
-    assert VERSAO_SIMULADOR == "1.0.12"
+    assert VERSAO_SIMULADOR == "1.0.13"
     assert not hasattr(ClienteApi, "testar_conexao_e_permissoes")
     assert not hasattr(ClienteApi, "listar_unidades_produto")
 
@@ -1274,14 +1274,19 @@ def test_esperar_usa_prefixo_do_cliente_em_erro_403_legado(monkeypatch):
     assert not hasattr(sinc, "_ultimo_cursor_enviado")
 
 
-def test_catalogo_91_endpoints_completo_e_exemplos_validos():
+def test_catalogo_93_endpoints_completo_e_exemplos_validos():
     from simulador import endpoints as ep
 
-    assert len(ep.CATALOGO_ENDPOINTS_REST) == 91
-    assert len(ep.ENDPOINTS_POR_ID) == 91
-    assert len({e.caminho_completo for e in ep.CATALOGO_ENDPOINTS_REST}) == 46
+    assert len(ep.CATALOGO_ENDPOINTS_REST) == 93
+    assert len(ep.ENDPOINTS_POR_ID) == 93
+    assert len({e.caminho_completo for e in ep.CATALOGO_ENDPOINTS_REST}) == 47
     assert sum(1 for e in ep.CATALOGO_ENDPOINTS_REST if e.eh_leitura) == 33
     assert all(e.metodo == "GET" and e.somente_leitura for e in ep.CATALOGO_ENDPOINTS_REST if e.recurso == "notas-fiscais")
+    # Novos endpoints do Macuxi ERP v0.3.58
+    spec_ret = ep.buscar_endpoint("POST", "/v1/pedidos/{id}/retorno")
+    assert spec_ret.escopo == "pedidos:escrever" and spec_ret.idempotencia == "opcional" and spec_ret.tem_corpo is True
+    spec_imp = ep.buscar_endpoint("POST", "/v1/pedidos/simular-impostos")
+    assert spec_imp.escopo == "pedidos:ler" and spec_imp.idempotencia == "nenhuma" and spec_imp.tem_corpo is True
     # Endpoints aposentados na Frente B do ERP removidos do catálogo
     assert not any(e.caminho.startswith("/enderecos") for e in ep.CATALOGO_ENDPOINTS_REST)
     assert not any("/unidades" in e.caminho for e in ep.CATALOGO_ENDPOINTS_REST)
@@ -1299,11 +1304,11 @@ def test_catalogo_91_endpoints_completo_e_exemplos_validos():
             assert corpo is None, spec.id
 
 
-def test_simulador_endpoints_leitura_33_e_ciclo_completo_91(tmp_path, monkeypatch):
+def test_simulador_endpoints_leitura_33_e_ciclo_completo_93(tmp_path, monkeypatch):
     from simulador import endpoints as ep
     from simulador.api import SimuladorEndpoints
 
-    chave_secreta = "mk_live_SEGREDO_BATERIA_91_NAO_VAZAR"
+    chave_secreta = "mk_live_SEGREDO_BATERIA_93_NAO_VAZAR"
     xml_exemplo = '<?xml version="1.0" encoding="UTF-8"?><nfeProc><NFe/></nfeProc>'
     pdf_exemplo = b"%PDF-1.4\n%DANFE SIMULADO\n%%EOF"
 
@@ -1322,6 +1327,8 @@ def test_simulador_endpoints_leitura_33_e_ciclo_completo_91(tmp_path, monkeypatc
             return Resposta(202, {"lote_id": "00000000-0000-4000-8000-000000009999", "status": "recebido"})
         if metodo == "POST" and caminho == "/titulos":
             return Resposta(403, {"codigo": "ESCOPO_INSUFICIENTE", "detalhes": {"escopo_requerido": "titulos:escrever"}, "request_id": "req_tit_403"})
+        if metodo == "POST" and caminho == "/pedidos/simular-impostos":
+            return Resposta(200, {"subtotal_cents": 9980, "icms_st_cents": 1681, "ipi_cents": 299, "desconto_suframa_cents": 699, "total_com_impostos_cents": 11261, "itens": []})
         if metodo == "POST":
             return Resposta(201, {"id": "00000000-0000-4000-8000-000000001234", "external_id": (corpo or {}).get("external_id", "SIM")})
         if metodo == "GET" and "?" in caminho:
@@ -1329,7 +1336,7 @@ def test_simulador_endpoints_leitura_33_e_ciclo_completo_91(tmp_path, monkeypatc
         return Resposta(200, {"id": "00000000-0000-4000-8000-000000005555", "ok": True})
 
     cli, calls = ClienteRestGravador.criar(monkeypatch, handler, chave=chave_secreta)
-    caminho_db = tmp_path / "bateria91.sqlite3"
+    caminho_db = tmp_path / "bateria93.sqlite3"
     banco = Banco(caminho_db)
     erros_403 = []
     sim = SimuladorEndpoints(banco, cli, ao_erro_403=erros_403.append)
@@ -1339,11 +1346,11 @@ def test_simulador_endpoints_leitura_33_e_ciclo_completo_91(tmp_path, monkeypatc
     assert res_get["total"] == 33 and res_get["esperado"] == 33
     assert res_get["sucesso_2xx"] == 33 and res_get["erros"] == 0
 
-    # Bateria completa (todos os 91 endpoints)
+    # Bateria completa (todos os 93 endpoints)
     res_full = sim.simular_todos(somente_leitura=False)
-    assert res_full["total"] == 91 and res_full["esperado"] == 91
-    assert len({r.spec.id for r in res_full["resultados"]}) == 91
-    assert res_full["sucesso_2xx"] == 89
+    assert res_full["total"] == 93 and res_full["esperado"] == 93
+    assert len({r.spec.id for r in res_full["resultados"]}) == 93
+    assert res_full["sucesso_2xx"] == 91
     assert res_full["bloqueado_403"] == 1
     assert res_full["pre_condicao"] == 1
     assert res_full["erros"] == 0
@@ -1357,7 +1364,7 @@ def test_simulador_endpoints_leitura_33_e_ciclo_completo_91(tmp_path, monkeypatc
 
     # Histórico filtra simulações e nunca grava a chave
     hist_sim = banco.historico(limite=300, operacao="simulacao")
-    assert len(hist_sim) == 124  # 33 + 91
+    assert len(hist_sim) == 126  # 33 + 93
     banco.con.close()
     assert chave_secreta.encode() not in caminho_db.read_bytes()
 
@@ -1386,10 +1393,14 @@ def test_cliente_api_metodos_novos_e_decodificacao_xml_pdf(monkeypatch):
     assert cli.obter_pedido("ped-1").json["caminho"] == "/pedidos/ped-1"
     assert cli.inativar_pedido("ped-1").json["caminho"] == "/pedidos/ped-1"
     assert cli.obter_retorno_pedido("ped-1").json["caminho"] == "/pedidos/ped-1/retorno"
+    assert cli.registrar_retorno_pedido("ped-1", {"posicao_operacional": "em_separacao"}).json["caminho"] == "/pedidos/ped-1/retorno"
+    assert cli.simular_impostos_pedido({"itens": [{"valor_unitario_cents": 1000}]}).json["caminho"] == "/pedidos/simular-impostos"
     assert cli.criar_pre_cadastro({"razao_social": "Oficina"}).json["idem"] is True
     assert cli.obter_pre_cadastro("pre-1").json["caminho"] == "/pre-cadastros/pre-1"
     assert cli.atualizar_pre_cadastro("pre-1", {"status": "recusado", "motivo": "Teste"}).json["caminho"] == "/pre-cadastros/pre-1"
     assert cli.inativar_pre_cadastro("pre-1").json["caminho"] == "/pre-cadastros/pre-1"
+    nf_filtros = cli.listar_notas_fiscais(incluir_itens=True, dias=90, emitida_desde="2026-09-01").json["caminho"]
+    assert "incluir_itens=true" in nf_filtros and "dias=90" in nf_filtros and "emitida_desde=2026-09-01" in nf_filtros
     assert cli.obter_nota_fiscal("nf-1").json["caminho"] == "/notas-fiscais/nf-1"
     assert cli.listar_eventos_nota_fiscal("nf-1").json["caminho"] == "/notas-fiscais/nf-1/eventos"
     assert cli.baixar_xml_nota_fiscal("nf-1").json["extras"]["Accept"] == "application/xml"
@@ -1399,7 +1410,7 @@ def test_cliente_api_metodos_novos_e_decodificacao_xml_pdf(monkeypatch):
     assert cli.atualizar_titulo("tit-1", {"vencimento": "2027-01-10"}).json["caminho"] == "/titulos/tit-1"
     assert cli.inativar_titulo("tit-1").json["caminho"] == "/titulos/tit-1"
     assert cli.registrar_baixa_titulo("tit-1", {"valor_cents": 100}).json["idem"] is True
-    assert len(calls) == 19
+    assert len(calls) == 22
 
 
 def test_delete_e_get_nao_enviam_content_type_application_json(monkeypatch):
@@ -1511,7 +1522,7 @@ def test_payloads_rest_conformes_ao_contrato_real_do_erp():
     assert isinstance(est_patch["saldo"], int)
 
 
-def test_bateria_91_encadeia_contexto_criado_no_erp_sem_vazar_ids_locais(monkeypatch):
+def test_bateria_93_encadeia_contexto_criado_no_erp_sem_vazar_ids_locais(monkeypatch):
     """Com mockup-data carregado no SQLite (THA-*), a bateria completa deve encadear os SIM-* criados no ERP."""
     from simulador.api import SimuladorEndpoints
 
@@ -1581,6 +1592,12 @@ def test_bateria_91_encadeia_contexto_criado_no_erp_sem_vazar_ids_locais(monkeyp
             assert corpo["endereco_entrega"]["codigo_municipio"] == "1302603"
             criados["cliente"] = corpo
             return Resposta(201, {"id": uuid_cli, "external_id": corpo["external_id"]})
+        if metodo == "POST" and caminho == "/pedidos/simular-impostos":
+            assert corpo["filial_id"] == uuid_fil
+            assert corpo["cliente_id"] == uuid_cli
+            assert corpo["itens"][0]["produto_id"] == uuid_pro
+            assert corpo["itens"][0]["quantidade_escala4"] == 20000
+            return Resposta(200, {"subtotal_cents": 9980, "icms_st_cents": 1681, "ipi_cents": 299, "desconto_suframa_cents": 699, "total_com_impostos_cents": 11261, "itens": []})
         if metodo == "POST" and caminho == "/pedidos":
             assert corpo["filial_id"] == uuid_fil
             assert corpo["cliente_id"] == uuid_cli
@@ -1589,6 +1606,10 @@ def test_bateria_91_encadeia_contexto_criado_no_erp_sem_vazar_ids_locais(monkeyp
             assert corpo["itens"][0]["produto_id"] == uuid_pro
             assert corpo["itens"][0]["quantidade"] == 20000
             return Resposta(201, {"id": uuid_ped, "external_id": corpo["external_id"], "status": "em_analise"})
+        if metodo == "POST" and caminho == f"/pedidos/{uuid_ped}/retorno":
+            assert corpo["posicao_operacional"] == "em_separacao"
+            assert corpo["itens_cortados"][0]["produto_external_id"] == criados["produto"]["external_id"]
+            return Resposta(200, {"id": uuid_ped, "posicao_operacional": "em_separacao", "criticas": corpo["criticas"], "itens_cortados": corpo["itens_cortados"]})
         if metodo == "PATCH" and caminho == f"/pedidos/{uuid_ped}":
             assert corpo["status"] == "aprovado"
             return Resposta(200, {"id": uuid_ped, "status": "aprovado"})
@@ -1617,8 +1638,8 @@ def test_bateria_91_encadeia_contexto_criado_no_erp_sem_vazar_ids_locais(monkeyp
 
     cli, _ = ClienteRestGravador.criar(monkeypatch, handler)
     res = SimuladorEndpoints(banco, cli).simular_todos(somente_leitura=False)
-    assert res["total"] == 91
-    assert res["sucesso_2xx"] == 90
+    assert res["total"] == 93
+    assert res["sucesso_2xx"] == 92
     assert res["pre_condicao"] == 1
     assert res["erros"] == 0
 
@@ -1675,7 +1696,7 @@ def test_formatar_historico_txt_e_seguranca_sem_segredos():
     from simulador.api import VERSAO_SIMULADOR
     from simulador.banco import Banco, formatar_historico_txt
 
-    assert VERSAO_SIMULADOR == "1.0.12"
+    assert VERSAO_SIMULADOR == "1.0.13"
     tz_manaus = timezone(timedelta(hours=-4))
     banco = Banco(":memory:")
     segredo_custom = "SEGREDO_EXTERNO_NAO_VAZAR_999"
@@ -1801,6 +1822,8 @@ def test_v1_0_11_prazos_rn_cad_15_pedidos_filial_emissora_e_precondicoes(monkeyp
         if metodo == "POST" and caminho == "/prazos-pagamento":
             assert corpo["parcelas_dias"] == "0"
             return Resposta(201, {"id": "11000000-0000-4000-8000-000000000002", "external_id": corpo["external_id"]})
+        if metodo == "POST" and caminho == "/pedidos/simular-impostos":
+            return Resposta(200, {"subtotal_cents": 9980, "icms_st_cents": 1681, "ipi_cents": 299, "desconto_suframa_cents": 699, "total_com_impostos_cents": 11261, "itens": []})
         if metodo == "POST" and caminho == "/pedidos":
             # Deve usar a filial emissora ativa encontrada em GET /v1/filiais!
             assert corpo["filial_id"] == uuid_fil_emissora
@@ -1810,6 +1833,9 @@ def test_v1_0_11_prazos_rn_cad_15_pedidos_filial_emissora_e_precondicoes(monkeyp
                 "status": "em_analise",
                 "pendencias": [{"codigo": "preco_sem_tabela", "bloqueante": False}],
             })
+        if metodo == "POST" and caminho == f"/pedidos/{uuid_ped}/retorno":
+            assert status_pedido["atual"] == "em_analise"
+            return Resposta(200, {"id": uuid_ped, "posicao_operacional": corpo["posicao_operacional"]})
         if metodo == "PATCH" and caminho == f"/pedidos/{uuid_ped}":
             assert corpo["status"] == "aprovado" and corpo.get("justificativa")
             status_pedido["atual"] = "aprovado"
@@ -1832,11 +1858,11 @@ def test_v1_0_11_prazos_rn_cad_15_pedidos_filial_emissora_e_precondicoes(monkeyp
 
     cli, _ = ClienteRestGravador.criar(monkeypatch, handler)
     res = SimuladorEndpoints(banco_bat, cli).simular_todos(somente_leitura=False)
-    assert res["total"] == 91
+    assert res["total"] == 93
     assert res["erros"] == 0
     assert res["bloqueado_403"] == 5  # 5 GETs de notas-fiscais
     assert res["pre_condicao"] == 6   # 1 confirmar-inativacao (412) + 5 titulos sem NF-e (404)
-    assert res["sucesso_2xx"] == 80
+    assert res["sucesso_2xx"] == 82
 
     # Confere que pré-condições esperadas gravaram com_erro=0 e status explicativo no Histórico
     hist = banco_bat.historico(limite=200)
@@ -1949,6 +1975,217 @@ def test_v1_0_12_tres_enderecos_ibge_caixa_master_e_precos_duas_unidades():
     assert all(len(c["endereco_principal_codigo_uf"]) == 2 and len(c["endereco_principal_codigo_municipio"]) == 7 for c in clis)
     assert any(c["endereco_cobranca_codigo_municipio"] for c in clis)
     assert any(c["endereco_entrega_codigo_municipio"] for c in clis)
+
+
+def test_v1_0_13_limites_ampliados_e_campos_aditivos_fases_1_a_3_mercos():
+    """Alinhamento ao Macuxi ERP v0.3.58: novos limites (160/200/80) e campos aditivos opcionais."""
+    # 1. Novos limites de tamanho (160 / 200 / 80)
+    cli_base = {"external_id": "CLI-LIM", "ativo": "1", "filial_external_id": "F1", "limite_credito_cents": "50000"}
+    _, err_cli_ok = k.para_registro("cliente", {**cli_base, "razao_social": "R" * 160, "nome_fantasia": "F" * 160})
+    assert err_cli_ok == []
+    _, err_cli_ext = k.para_registro("cliente", {**cli_base, "razao_social": "R" * 161, "nome_fantasia": "F" * 161})
+    assert any("razao_social: acima de 160" in e for e in err_cli_ext)
+    assert any("nome_fantasia: acima de 160" in e for e in err_cli_ext)
+
+    prod_base = {"external_id": "PRO-LIM", "ativo": "1", "sku": "SKU-LIM", "unidade": "UN"}
+    _, err_prod_ok = k.para_registro("produto", {**prod_base, "nome": "N" * 200, "marca": "M" * 80})
+    assert err_prod_ok == []
+    _, err_prod_ext = k.para_registro("produto", {**prod_base, "nome": "N" * 201, "marca": "M" * 81})
+    assert any("nome: acima de 200" in e for e in err_prod_ext)
+    assert any("marca: acima de 80" in e for e in err_prod_ext)
+
+    # 2. prazo_pagamento: valor_minimo_cents
+    pra, err_pra = k.para_payload_unitario("prazo_pagamento", {
+        "external_id": "PRA-1", "ativo": "1", "forma_external_id": "FOR-1",
+        "codigo": "30D", "parcelas_dias": "30", "valor_minimo_cents": "15000",
+    })
+    assert err_pra == [] and pra["valor_minimo_cents"] == 15000
+    _, err_pra_neg = k.para_registro("prazo_pagamento", {
+        "external_id": "PRA-2", "forma_external_id": "FOR-1",
+        "codigo": "30D", "parcelas_dias": "30", "valor_minimo_cents": "-1",
+    })
+    assert any("valor_minimo_cents" in e for e in err_pra_neg)
+
+    # 3. produto: desconto_maximo_pct, etiquetas, similares
+    prod, err_p = k.para_payload_unitario("produto", {
+        **prod_base, "nome": "Pastilha de Freio", "desconto_maximo_pct": "12.5",
+        "etiquetas": "Lançamento|Curva A|Linha Pesada", "similares": "PRO-ALT-1|PRO-ALT-2",
+    })
+    assert err_p == []
+    assert prod["desconto_maximo_pct"] == 12.5
+    assert prod["etiquetas"] == ["Lançamento", "Curva A", "Linha Pesada"]
+    assert prod["similares"] == ["PRO-ALT-1", "PRO-ALT-2"]
+
+    _, err_desc = k.para_registro("produto", {**prod_base, "nome": "X", "desconto_maximo_pct": "101"})
+    assert any("desconto_maximo_pct" in e for e in err_desc)
+    _, err_etiq = k.para_registro("produto", {**prod_base, "nome": "X", "etiquetas": "|".join(f"E{i}" for i in range(11))})
+    assert any("etiquetas: máximo de 10" in e for e in err_etiq)
+    _, err_sim = k.para_registro("produto", {**prod_base, "nome": "X", "similares": "|".join(f"S{i}" for i in range(51))})
+    assert any("similares: máximo de 50" in e for e in err_sim)
+
+    # 4. estoque: previsao_chegada_em, oc_numero, oc_quantidade_escala4 (unitário e lote com espelho oc_quantidade)
+    est_linha = {
+        "external_id": "EST-OC-1", "ativo": "1", "deposito_external_id": "DEP-1",
+        "produto_external_id": "PRO-1", "saldo": "10", "filial_external_id": "F1",
+        "previsao_chegada_em": "2026-12-20", "oc_numero": "OC-2026-0091", "oc_quantidade_escala4": "4000000",
+    }
+    est_lote, err_el = k.para_registro("estoque", est_linha)
+    assert err_el == []
+    assert est_lote["previsao_chegada_em"] == "2026-12-20"
+    assert est_lote["oc_numero"] == "OC-2026-0091"
+    assert est_lote["oc_quantidade_escala4"] == 4000000
+    assert est_lote["oc_quantidade"] == 400
+    est_unit, err_eu = k.para_payload_unitario("estoque", est_linha)
+    assert err_eu == []
+    assert est_unit["oc_quantidade_escala4"] == 4000000
+    assert "oc_quantidade" not in est_unit
+
+    # 5. filial: minimo_cif_cents, minimo_faturamento_cents, modalidade_frete_padrao
+    fil, err_fil = k.para_payload_unitario("filial", {
+        "external_id": "FIL-FRETE", "ativo": "1", "codigo": "01", "nome": "Matriz",
+        "minimo_cif_cents": "150000", "minimo_faturamento_cents": "50000", "modalidade_frete_padrao": "cif",
+    })
+    assert err_fil == []
+    assert fil["minimo_cif_cents"] == 150000
+    assert fil["minimo_faturamento_cents"] == 50000
+    assert fil["modalidade_frete_padrao"] == "cif"
+    _, err_frete = k.para_registro("filial", {
+        "external_id": "FIL-ERR", "codigo": "01", "nome": "Matriz", "modalidade_frete_padrao": "expresso",
+    })
+    assert any("modalidade_frete_padrao" in e for e in err_frete)
+
+    # 6. cliente: credito_disponivel_cents, credito_devolucao_cents, inscricao_suframa, restringir_categorias, categorias_liberadas
+    cli, err_c = k.para_payload_unitario("cliente", {
+        **cli_base, "razao_social": "Auto Peças ZFM Ltda",
+        "credito_disponivel_cents": "35000", "credito_devolucao_cents": "4200",
+        "inscricao_suframa": "200123456", "restringir_categorias": "1",
+        "categorias_liberadas": "CAT-FREIOS|CAT-FILTROS",
+    })
+    assert err_c == []
+    assert cli["credito_disponivel_cents"] == 35000
+    assert cli["credito_devolucao_cents"] == 4200
+    assert cli["inscricao_suframa"] == "200123456"
+    assert cli["restringir_categorias"] is True
+    assert cli["categorias_liberadas"] == ["CAT-FREIOS", "CAT-FILTROS"]
+
+    _, err_suf = k.para_registro("cliente", {**cli_base, "razao_social": "X", "inscricao_suframa": "12345"})
+    assert any("inscricao_suframa" in e for e in err_suf)
+
+
+def test_v1_0_13_payloads_novos_endpoints_e_filtros_notas_fiscais(monkeypatch):
+    """Valida payloads de POST /v1/pedidos/{id}/retorno, POST /v1/pedidos/simular-impostos e filtros de GET /v1/notas-fiscais."""
+    from simulador import endpoints as ep
+    from simulador.api import SincronizadorRecebimento
+
+    # POST /v1/pedidos/{id}/retorno conforme RetornoOperacionalPedidoEntrada
+    params_ret, qs_ret, corpo_ret = ep.gerar_exemplo_endpoint(
+        ep.buscar_endpoint("POST", "/v1/pedidos/{id}/retorno"),
+        sufixo_sim="V13A",
+        contexto={"pedido_id": "10000000-0000-4000-8000-000000000006", "produto_external_id": "SIM-PRO-V13A"},
+    )
+    assert params_ret == {"id": "10000000-0000-4000-8000-000000000006"} and qs_ret == ""
+    assert corpo_ret["posicao_operacional"] == "em_separacao"
+    assert len(corpo_ret["criticas"]) == 1
+    assert {"codigo", "severidade", "mensagem", "registrado_em"} <= set(corpo_ret["criticas"][0])
+    assert corpo_ret["itens_cortados"][0]["produto_external_id"] == "SIM-PRO-V13A"
+    assert corpo_ret["itens_cortados"][0]["quantidade_atendida"] + corpo_ret["itens_cortados"][0]["quantidade_cortada"] == corpo_ret["itens_cortados"][0]["quantidade_pedida"]
+
+    # POST /v1/pedidos/simular-impostos conforme SimulacaoImpostosEntrada
+    params_sim, qs_sim, corpo_sim = ep.gerar_exemplo_endpoint(
+        ep.buscar_endpoint("POST", "/v1/pedidos/simular-impostos"),
+        sufixo_sim="V13B",
+        contexto={
+            "filial_emissora_id": "10000000-0000-4000-8000-000000000001",
+            "cliente_id": "10000000-0000-4000-8000-000000000005",
+            "produto_id": "10000000-0000-4000-8000-000000000003",
+        },
+    )
+    assert params_sim == {} and qs_sim == ""
+    assert corpo_sim["uf_destino"] == "AM" and corpo_sim["suframa_ativo"] is True
+    assert corpo_sim["filial_id"] == "10000000-0000-4000-8000-000000000001"
+    assert corpo_sim["cliente_id"] == "10000000-0000-4000-8000-000000000005"
+    assert len(corpo_sim["itens"]) == 1
+    item = corpo_sim["itens"][0]
+    assert item["produto_id"] == "10000000-0000-4000-8000-000000000003"
+    assert item["quantidade_escala4"] == 20000 and item["valor_unitario_cents"] == 4990
+    assert item["mva_bp"] == 4000 and item["desconto_suframa_bp"] == 700
+
+    # GET /v1/notas-fiscais com incluir_itens, dias e emitida_desde + validação de intervalo dias
+    caminhos_vistos: list[str] = []
+
+    def handler(metodo, caminho, corpo, idem, extras):
+        caminhos_vistos.append(caminho)
+        return Resposta(200, {
+            "itens": [{
+                "id": "30000000-0000-4000-8000-000000000001", "pedido_id": "ped-1",
+                "numero": "1050", "serie": "1", "status": "autorizada",
+                "valor_total_cents": 9980, "emitida_em": "2026-12-05T10:00:00.000Z",
+                "itens": [{"sequencia": 1, "codigo": "SKU-1", "quantidade_escala4": 20000, "valor_unitario_cents": 4990, "subtotal_cents": 9980}],
+            }],
+            "tem_mais": False,
+            "servidor_em": "2026-12-06T12:00:00.000Z",
+        })
+
+    cli, _ = ClienteRestGravador.criar(monkeypatch, handler)
+    banco = Banco(":memory:")
+    rec = SincronizadorRecebimento(banco, cli, aviso=lambda _m: None)
+    r_nf = rec.receber_recurso("notas-fiscais", incluir_itens=True, dias=90, emitida_desde="2026-09-07")
+    assert r_nf["ok"] is True and r_nf["recebidos"] == 1
+    assert any("incluir_itens=true" in c and "dias=90" in c and "emitida_desde=2026-09-07" in c for c in caminhos_vistos)
+    salvas = banco.listar_recebidos("notas_fiscais_erp")
+    assert len(salvas) == 1 and '"SKU-1"' in (salvas[0]["resumo_json"] or "")
+
+    with pytest.raises(ValueError, match="1 e 3650"):
+        cli.listar_notas_fiscais(dias=0)
+    with pytest.raises(ValueError, match="1 e 3650"):
+        cli.listar_notas_fiscais(dias=4000)
+
+
+def test_v1_0_13_migracao_sqlite_antigo_e_retrocompatibilidade_csv(tmp_path):
+    """Garante migração ALTER TABLE automática e preservação de dados ao reimportar CSVs antigos (sem colunas novas)."""
+    import sqlite3
+
+    db_path = tmp_path / "legado_v1012.sqlite3"
+    con = sqlite3.connect(db_path)
+    con.execute("CREATE TABLE filial (external_id TEXT PRIMARY KEY, ativo TEXT, alterado_em TEXT, codigo TEXT, nome TEXT)")
+    con.execute("CREATE TABLE prazo_pagamento (external_id TEXT PRIMARY KEY, ativo TEXT, alterado_em TEXT, forma_external_id TEXT, codigo TEXT, parcelas_dias TEXT, descricao TEXT)")
+    con.execute("CREATE TABLE produto (external_id TEXT PRIMARY KEY, ativo TEXT, alterado_em TEXT, sku TEXT, nome TEXT, unidade TEXT)")
+    con.execute("CREATE TABLE estoque (external_id TEXT PRIMARY KEY, ativo TEXT, alterado_em TEXT, deposito_external_id TEXT, deposito_nome TEXT, produto_external_id TEXT, saldo TEXT, filial_external_id TEXT)")
+    con.execute("CREATE TABLE cliente (external_id TEXT PRIMARY KEY, ativo TEXT, alterado_em TEXT, razao_social TEXT, filial_external_id TEXT, limite_credito_cents TEXT)")
+    con.commit()
+    con.close()
+
+    banco = Banco(db_path)
+    for cad, esperadas in [
+        ("filial", {"minimo_cif_cents", "minimo_faturamento_cents", "modalidade_frete_padrao"}),
+        ("prazo_pagamento", {"valor_minimo_cents"}),
+        ("produto", {"desconto_maximo_pct", "etiquetas", "similares"}),
+        ("estoque", {"previsao_chegada_em", "oc_numero", "oc_quantidade_escala4"}),
+        ("cliente", {"credito_disponivel_cents", "credito_devolucao_cents", "inscricao_suframa", "restringir_categorias", "categorias_liberadas"}),
+    ]:
+        cols = {r["name"] for r in banco.con.execute(f"PRAGMA table_info({cad})")}
+        assert esperadas <= cols, (cad, esperadas - cols)
+
+    # Grava um registro com coluna nova preenchida e reimporta CSV antigo sem essa coluna: o valor gravado deve ser preservado
+    banco.gravar("estoque", {
+        "external_id": "EST-1", "ativo": "1", "deposito_external_id": "DEP-1",
+        "deposito_nome": "Central", "produto_external_id": "PRO-1", "saldo": "10",
+        "filial_external_id": "FIL-1", "oc_numero": "OC-777", "oc_quantidade_escala4": "50000",
+    })
+    csv_est = tmp_path / "estoque.csv"
+    csv_est.write_text(
+        "external_id;ativo;alterado_em;deposito_external_id;deposito_nome;produto_external_id;saldo;filial_external_id\n"
+        "EST-1;1;;DEP-1;Central;PRO-1;15;FIL-1\n",
+        encoding="utf-8-sig",
+    )
+    res = banco.importar_csv("estoque", csv_est)
+    assert res["alteradas"] == 1
+    [linha] = banco.linhas("estoque")
+    assert linha["saldo"] == "15"
+    assert linha["oc_numero"] == "OC-777"
+    assert linha["oc_quantidade_escala4"] == "50000"
+    banco.con.close()
+
 
 
 
