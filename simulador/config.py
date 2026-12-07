@@ -51,6 +51,7 @@ class Empresa:
     erp_url: str = "https://erp.macuxifdv.com.br"
     conector_id: str = "bancocliente"
     modo_api: str = MODO_REST_V1
+    envio_automatico: bool = False
     intervalo_min: int = 15
     pasta_mockup: str = ""
     pasta_bap_central: str = PASTA_BAP_CENTRAL_PADRAO
@@ -59,6 +60,7 @@ class Empresa:
     def __post_init__(self) -> None:
         if self.modo_api not in MODOS_API:
             self.modo_api = MODO_REST_V1
+        self.envio_automatico = bool(self.envio_automatico)
 
     @property
     def pasta_csv(self) -> Path:

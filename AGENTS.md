@@ -8,7 +8,7 @@ Tudo em **português do Brasil**: respostas, commits, docs e textos de tela. Hor
 - `iniciar.py`: ponto de entrada (roda pelo Python no pacote sem `.exe` e é o que vira o `.exe`).
 - `Iniciar Simulador.bat`: abre o `iniciar.py` pelo Python instalado (`pyw`/`pythonw`), no pacote sem `.exe`.
 - `simulador/`
-  - `app.py`: a tela (abas Empresa, Dados, Integração, Endpoints (86) e Histórico);
+  - `app.py`: a tela (abas Empresa, Endpoints e Log);
   - `banco.py`: o SQLite (`%APPDATA%\MacuxiFDV-Simulador\banco_cliente.sqlite3`), com migração automática `ALTER TABLE` para colunas opcionais (incluindo `arvore_catalogo` em `produto`) e tabelas de retorno (`pedidos_erp`, `pre_cadastros_erp`, `notas_fiscais_erp`, `titulos_erp`);
   - `config.py`: a configuração da empresa (`empresa.json`, sem a chave) e o modo da API (`rest_v1` padrão ou `entrada_legado`);
   - `contrato.py`: o contrato da API REST `/v1` (e modo legado `/v1/entrada`), espelhado do Macuxi ERP (`packages/platform-sdk/openapi/v1.openapi.json`, `src/hub-v1.ts` e `src/api-v1.ts`), com 8 cadastros locais e 12 recursos REST;
