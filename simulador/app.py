@@ -1099,7 +1099,7 @@ class App(tk.Tk):
         )
         tk.Label(
             self.faixa_aviso_completa,
-            text="⚠ Carga completa ativa: registros que não estiverem na BAP Central serão inativados no ERP (sujeito à trava de 30%).",
+            text="⚠ Carga completa ativa: registros fora desta carga serão inativados no ERP (sujeito à trava de 30%).",
             bg=AMBAR_BG,
             fg=AMBAR,
             font=("Segoe UI", 9, "bold"),
@@ -1133,15 +1133,8 @@ class App(tk.Tk):
         # Barra única no rodapé (ação principal à esquerda, Parar à direita)
         rodape = ttk.Frame(f)
         rodape.pack(fill="x")
-        self.bt_bap_central = ttk.Button(
-            rodape,
-            text="BAP Central → ERP",
-            style="Primary.TButton",
-            command=self._sincronizar_bap_central,
-        )
-        self.bt_bap_central.pack(side="left")
-        self.bt_enviar = ttk.Button(rodape, text="Enviar", command=self._enviar)
-        self.bt_enviar.pack(side="left", padx=(6, 0))
+        self.bt_enviar = ttk.Button(rodape, text="Enviar", style="Primary.TButton", command=self._enviar)
+        self.bt_enviar.pack(side="left")
         self.bt_receber = ttk.Button(rodape, text="Receber", command=self._receber)
         self.bt_receber.pack(side="left", padx=(6, 0))
         self.bt_testar = ttk.Button(rodape, text="Testar conexão", command=self._testar)
@@ -1277,12 +1270,15 @@ class App(tk.Tk):
                 self.fila.put(("log_erro", str(e)))
         self._em_fundo(rodar)
 
-    def _pasta_bap_central_ativa(self) -> str:
-        pasta = (
+    def _pasta_bap_central_configurada(self) -> str:
+        return (
             self.vars["pasta_bap_central"].get().strip()
             if hasattr(self, "vars") and "pasta_bap_central" in self.vars
             else self.empresa.pasta_bap_central
         )
+
+    def _pasta_bap_central_ativa(self) -> str:
+        pasta = self._pasta_bap_central_configurada()
         if not pasta:
             pasta = filedialog.askdirectory(title="Selecione a pasta da BAP Central (com RELATORIOS/DADOS)") or ""
             if pasta:
@@ -1313,61 +1309,7 @@ class App(tk.Tk):
         self._em_fundo(rodar)
 
     def _sincronizar_bap_central(self) -> None:
-        if self.rodando:
-            return
-        pasta = self._pasta_bap_central_ativa()
-        if not pasta:
-            return
-        repo = self._repo_bap_central_ativo()
-        cli = self._cliente()
-        if not cli:
-            return
-        carga_completa = bool(self.var_carga_completa_bap.get())
-        zerar_local = True if carga_completa else bool(self.var_zerar_bap.get())
-        if carga_completa:
-            ok = messagebox.askyesno(
-                "Confirmar carga completa",
-                "A carga completa vai:\n"
-                "1. Zerar o banco local e importar todos os cadastros da BAP Central;\n"
-                "2. Enviar ao Macuxi ERP em modo completo, inativando registros antigos que não estiverem na carga.\n\n"
-                "Se mais de 30% de algum cadastro for inativado, o ERP pausa o lote para confirmação na aba Histórico.\n\n"
-                "Deseja continuar?",
-            )
-            if not ok:
-                return
-        self.rodando = True
-        self._atualizar_estado_execucao()
-        self.sinc_bap = SincronizadorBapCentral(
-            Banco(self.banco.caminho),
-            cli,
-            pasta,
-            url_repo_bap_central=repo,
-            aviso=self.fila.put,
-            ao_erro_403=self._enfileirar_403,
-        )
-
-        def rodar() -> None:
-            try:
-                res = self.sinc_bap.executar(
-                    zerar_local=zerar_local,
-                    enviar_erp=True,
-                    salvar_pacote_vm=True,
-                    codigo_empresa=self.empresa.codigo_empresa_erp or "AM2808",
-                    modo_envio="completo" if carga_completa else "delta",
-                )
-                envio = res.get("envio") or {}
-                parados = envio.get("parados") or []
-                rot_modo = "carga completa" if carga_completa else "delta"
-                self.fila.put(
-                    f"BAP Central → ERP ({rot_modo}) concluído."
-                    + (f" Parados: {', '.join(k.ROTULOS[c] for c in parados)}." if parados else "")
-                )
-            except (ErroRede, FileNotFoundError, ValueError) as e:
-                self.fila.put(("log_erro", f"BAP Central → ERP: {e}"))
-            finally:
-                self.rodando = False
-                self.fila.put(("estado", None))
-        self._em_fundo(rodar)
+        self._enviar()
 
     def _gerar_pacote_vm(self) -> None:
         if self.rodando:
@@ -1402,22 +1344,81 @@ class App(tk.Tk):
                 self.fila.put(("estado", None))
         self._em_fundo(rodar)
 
-    def _enviar(self) -> None:
+    def _enviar(self, confirmar: bool = True) -> None:
         if self.rodando:
             return
         cli = self._cliente()
         if not cli:
             return
+        pasta_bap = self._pasta_bap_central_configurada()
+        repo_bap = self._repo_bap_central_ativo()
+        carga_completa = bool(self.var_carga_completa_bap.get())
+        zerar_local = True if carga_completa else bool(self.var_zerar_bap.get())
+        modo_envio = "completo" if carga_completa else "delta"
+
+        if carga_completa and confirmar:
+            passo_1 = (
+                "1. Zerar o banco local e importar todos os cadastros da BAP Central;\n"
+                if pasta_bap
+                else "1. Enviar todos os cadastros ativos do banco local;\n"
+            )
+            ok = messagebox.askyesno(
+                "Confirmar carga completa",
+                "A carga completa vai:\n"
+                + passo_1
+                + "2. Enviar ao Macuxi ERP em modo completo, inativando registros antigos fora desta carga.\n\n"
+                "Se mais de 30% de algum cadastro for inativado, o ERP pausa o lote para confirmação na aba Histórico.\n\n"
+                "Deseja continuar?",
+            )
+            if not ok:
+                return
+
         self.rodando = True
         self._atualizar_estado_execucao()
+
+        if pasta_bap:
+            self.sinc_bap = SincronizadorBapCentral(
+                Banco(self.banco.caminho),
+                cli,
+                pasta_bap,
+                url_repo_bap_central=repo_bap,
+                aviso=self.fila.put,
+                ao_erro_403=self._enfileirar_403,
+            )
+
+            def rodar_bap() -> None:
+                try:
+                    res = self.sinc_bap.executar(
+                        zerar_local=zerar_local,
+                        enviar_erp=True,
+                        salvar_pacote_vm=True,
+                        codigo_empresa=self.empresa.codigo_empresa_erp or "AM2808",
+                        modo_envio=modo_envio,
+                    )
+                    envio = res.get("envio") or {}
+                    parados = envio.get("parados") or []
+                    rot_modo = "carga completa" if carga_completa else "delta"
+                    self.fila.put(
+                        f"Envio concluído ({rot_modo} · BAP Central)."
+                        + (f" Parados: {', '.join(k.ROTULOS[c] for c in parados)}." if parados else "")
+                    )
+                except (ErroRede, FileNotFoundError, ValueError) as e:
+                    self.fila.put(("log_erro", f"Envio: {e}"))
+                finally:
+                    self.rodando = False
+                    self.fila.put(("estado", None))
+            self._em_fundo(rodar_bap)
+            return
+
         self.sinc = Sincronizador(
             Banco(self.banco.caminho), cli, aviso=self.fila.put, ao_erro_403=self._enfileirar_403
         )
 
         def rodar() -> None:
             try:
-                self.fila.put(f"Sincronização de cadastros iniciada ({cli.prefixo}).")
-                res = self.sinc.rodada()
+                rot_modo = "carga completa" if carga_completa else "delta"
+                self.fila.put(f"Envio iniciado ({rot_modo} · {cli.prefixo}).")
+                res = self.sinc.rodada(modo=modo_envio)
                 self.fila.put("Envio concluído." + (f" Parados: {', '.join(k.ROTULOS[c] for c in res['parados'])}." if res["parados"] else ""))
             except ErroRede as e:
                 self.fila.put(("log_erro", str(e)))
@@ -1465,7 +1466,7 @@ class App(tk.Tk):
     def _tique(self) -> None:
         if not self.automatico:
             return
-        self._enviar()
+        self._enviar(confirmar=False)
         self.after(max(1, int(self.empresa.intervalo_min)) * 60_000, self._tique)
 
     def _parar(self) -> None:

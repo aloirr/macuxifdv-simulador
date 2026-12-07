@@ -461,12 +461,13 @@ def test_aba_integracao_carga_completa_aviso_e_trava_zerar(app, monkeypatch):
     assert app.chk_zerar_bap.instate(("disabled",))
     assert app.faixa_aviso_completa.winfo_manager() == "pack"
 
-    # Cancelar na confirmação impede o disparo da carga completa
+    # Cancelar na confirmação impede o disparo da carga completa pelo botão Enviar
+    assert not hasattr(app, "bt_bap_central")
     confirmacoes = []
-    monkeypatch.setattr(app, "_pasta_bap_central_ativa", lambda: "/tmp/fake-bap")
+    monkeypatch.setattr(app, "_pasta_bap_central_configurada", lambda: "/tmp/fake-bap")
     monkeypatch.setattr(app, "_cliente", lambda **_kw: object())
     monkeypatch.setattr(messagebox, "askyesno", lambda titulo, msg: confirmacoes.append((titulo, msg)) or False)
-    app._sincronizar_bap_central()
+    app._enviar()
     assert len(confirmacoes) == 1
     assert "carga completa" in confirmacoes[0][0].lower()
     assert app.rodando is False
