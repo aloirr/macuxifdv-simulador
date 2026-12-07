@@ -20,7 +20,7 @@ from . import contrato as k
 from . import endpoints as ep
 from .banco import Banco, EnvioLote
 
-VERSAO_SIMULADOR = "1.0.14"
+VERSAO_SIMULADOR = "1.0.15"
 
 STATUS_FINAIS_LOTE = ("concluido", "concluido_com_erros", "falhou", "aguardando_confirmacao")
 
@@ -1466,6 +1466,7 @@ class SimuladorEndpoints:
             definir("prazo_pagamento_id", corpo.get("id") or primeiro.get("id"))
         elif spec.recurso == "precos":
             definir("tabela_preco_id", corpo.get("tabela_preco_id") or primeiro.get("tabela_preco_id"))
+            definir("tabela_preco_external_id", corpo.get("tabela_external_id") or primeiro.get("tabela_external_id"))
         elif spec.recurso == "produtos":
             definir("produto_id", corpo.get("id") or primeiro.get("id"))
         elif spec.recurso == "clientes":

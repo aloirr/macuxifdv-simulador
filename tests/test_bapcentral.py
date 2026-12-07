@@ -1,0 +1,175 @@
+"""Testes do novo campo tabela_preco_external_id e do motor 1-clique BAP Central (100% dados fictícios)."""
+from __future__ import annotations
+
+import gzip
+import json
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from simulador import contrato as k
+from simulador.api import ClienteApi, Resposta
+from simulador.banco import Banco
+from simulador.bapcentral import SincronizadorBapCentral, extrair_bap_central, gravar_pacote_vm
+
+
+def _gravar_gz(arquivo: Path, linhas: list[str]) -> None:
+    arquivo.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(arquivo, "wt", encoding="utf-8", newline="") as f:
+        f.write("\n".join(linhas) + "\n")
+
+
+def _criar_pasta_bap_ficticia(raiz: Path) -> Path:
+    dados = raiz / "RELATORIOS" / "DADOS"
+    dados.mkdir(parents=True, exist_ok=True)
+
+    _gravar_gz(dados / "ftTabelaPreco.csv.gz", [
+        "DA1_FILIAL;DA1_FILIAL;DA1_CODTAB;DA1_CODPRO;B1_DESC;DA1_PRCVEN",
+        "s;s;s;s;s;f",
+        "40101002;0101002;AM1;SKU001;FILTRO FICTICIO 01;~i:49.90",
+        "40101005;0101005;PA1;SKU001;FILTRO FICTICIO 01;52.50",
+    ])
+    _gravar_gz(dados / "ftEstoqueBap.csv.gz", [
+        "B2_FILIAL;ID_PRODUTO;CONCAT;B2_FILIAL_ORIGINAL;B2_LOCAL;B2_COD;B1_DESC;B2_QATU;B2_RESERVA;B2_QPEDVEN;B2_CM1;B2_VATU1",
+        "s;s;s;s;s;s;s;f;f;f;f;f",
+        "40101002;1;x;0101002;01;SKU001;FILTRO FICTICIO 01;~i:35;0;0;10;350",
+    ])
+    _gravar_gz(dados / "ftNCC.csv.gz", [
+        "E1_FILIAL;E1_PREFIXO;E1_NUM;E1_PARCELA;E1_TIPO;E1_CLIENTE;E1_LOJA;E1_NOMCLI;E1_EMISSAO;E1_VENCTO;E1_VENCREA;E1_VALOR;E1_SALDO",
+        "s;s;s;s;s;s;s;s;s;s;s;f;f",
+        "0101002;1;9001;1;NCC;000001;01;OFICINA FICTICIA 1;01/11/2026;01/12/2026;01/12/2026;150.00;150.00",
+    ])
+    _gravar_gz(dados / "dClientesBap.csv.gz", [
+        "Limite;Saldo Disponivel;Valores em aberto;Valor  em atraso;A1_FILIAL;A1_COD;A1_LOJA;A1_NOME;A1_NREDUZ;A1_CGC;A1_INSCR;A1_SUFRAMA;A1_VEND;A1_TABELA;A1_COND;A1_EST;A1_COD_MUN;A1_MUN;A1_CEP;A1_END;A1_BAIRRO;A1_COMPLEM;A1_DDD;A1_TEL;A1_EMAIL;A1_MSBLQL;STATUS",
+        "f;f;f;f;s;s;s;s;s;s;s;s;s;s;s;s;s;s;s;s;s;s;s;s;s;s;s",
+        "5000.00;3500.00;1500.00;0;0101;000001;01;OFICINA FICTICIA 1 LTDA;OFICINA 1;11222333000181;ISENTO;123456789;000101;AM1;016;AM;02603;MANAUS;69000000;AV FICTICIA, 100;CENTRO;SALA 1;92;999990001;cli1@exemplo.invalid;2;ATIVO",
+        "2000.00;2000.00;0;0;0101;000002;01;AUTO CENTER FICTICIO 2 LTDA;AUTO 2;70000001000111;; ;000101;MAN;001;AM;02603;MANAUS;69010000;RUA FICTICIA 50;FLORES;;92;999990002;cli2@exemplo.invalid;2;ATIVO",
+    ])
+    _gravar_gz(dados / "ftPedidos.csv.gz", [
+        "D2FILIAL;D2_FILIAL;D2_CLIENTE;C5_VEND1;D2_EMISSAO;C5_CONDPAG;D2_DOC;D2_COD;D2_PEDIDO;D2_SERIE;PRECO_TABELA;PRECO_VENDA;D2_QUANT;VALOR TOTAL;TIPO;STATUS VENDA",
+        "s;s;s;s;s;s;s;s;s;s;f;f;f;f;s;s",
+        "0101002;0101002;000001;000101;15-11-2026;016;000001234;SKU001;000501;1;49.90;45.00;2;90.00;VND;CONCLUIDO",
+    ])
+    _gravar_gz(dados / "ftTitulos.csv.gz", [
+        "E1_FILIAL;E1_CLIENTE;E1_LOJA;E1_EMISSAO;E1_VENCREA;E1_PREFIXO;E1_NUM;E1_PARCELA;E1_TIPO;E1_VALOR;E1_SALDO;ATRASO",
+        "s;s;s;s;s;s;s;s;s;f;f;i",
+        "0101002;000001;01;15/11/2026;15/12/2026;1;000001234;1;NF;90.00;90.00;5",
+    ])
+
+    (raiz / "RELATORIOS" / "COORDENADAS_CLIENTES.json").write_text(
+        json.dumps({"000001-01": {"LATITUDE": -3.119028, "LONGITUDE": -60.021731}}),
+        encoding="utf-8",
+    )
+    (raiz / "planner_config.json").write_text(
+        json.dumps({
+            "pessoas": [
+                {"cod_protheus": "000001", "nome": "Gerente Ficticio", "cargo": "GERENTE", "uf_base": "AM", "responde_a": "", "ativo": True},
+                {"cod_protheus": "000010", "nome": "Supervisor Ficticio", "cargo": "SUPERVISOR", "uf_base": "AM", "responde_a": "Gerente Ficticio", "ativo": True},
+                {"cod_protheus": "000101", "nome": "Vendedor Ficticio 101", "cargo": "VENDEDOR", "uf_base": "AM", "responde_a": "Supervisor Ficticio", "ativo": True},
+            ]
+        }),
+        encoding="utf-8",
+    )
+    return raiz
+
+
+def test_cliente_aceita_tabela_preco_e_migracao_aditiva(tmp_path: Path):
+    arq = tmp_path / "antigo.sqlite3"
+    # Cria banco antigo sem tabela_preco_external_id
+    con = sqlite3.connect(arq)
+    con.execute("CREATE TABLE cliente (external_id TEXT PRIMARY KEY, ativo TEXT, alterado_em TEXT, razao_social TEXT, filial_external_id TEXT, limite_credito_cents TEXT)")
+    con.execute("INSERT INTO cliente VALUES ('CLI-1', '1', '2026-11-01T00:00:00.000Z', 'Cliente Antigo', 'FIL-1', '10000')")
+    con.commit()
+    con.close()
+
+    banco = Banco(arq)
+    cols = {r["name"] for r in banco.con.execute("PRAGMA table_info(cliente)")}
+    assert {"tabela_preco_external_id", "telefone", "email", "latitude", "longitude", "observacao"} <= cols
+
+    reg, erros = k.para_registro("cliente", {
+        "external_id": "CLI-2", "ativo": "1", "razao_social": "Oficina Teste Ltda",
+        "filial_external_id": "THA-FIL-0101001", "tabela_preco_external_id": "THA-TAB-AM1",
+        "limite_credito_cents": "50000", "telefone": "92999990001", "email": "teste@exemplo.invalid",
+        "latitude": "-3.119", "longitude": "-60.021", "observacao": "Cliente com tabela",
+    })
+    assert erros == []
+    assert reg["tabela_preco_external_id"] == "THA-TAB-AM1"
+    assert reg["telefone"] == "92999990001"
+
+
+def test_extrair_bap_central_e_pacote_vm_fora_do_repo(tmp_path: Path):
+    pasta = _criar_pasta_bap_ficticia(tmp_path / "bapcentral_fake")
+    ext = extrair_bap_central(pasta)
+    assert ext.avisos == []
+    assert len(ext.cadastros["filial"]) == 7
+    assert len(ext.cadastros["preco"]) == 2
+    assert len(ext.cadastros["estoque"]) == 1
+    assert len(ext.cadastros["cliente"]) == 2
+
+    # 100% dos clientes com tabela_preco_external_id válido (incluindo apelido legado MAN -> AM1)
+    clis = {c["external_id"]: c for c in ext.cadastros["cliente"]}
+    assert clis["BAP-CLI-000001-01"]["tabela_preco_external_id"] == "BAP-TAB-AM1"
+    assert clis["BAP-CLI-000002-01"]["tabela_preco_external_id"] == "BAP-TAB-AM1"
+    assert clis["BAP-CLI-000001-01"]["credito_devolucao_cents"] == "15000"
+    assert clis["BAP-CLI-000001-01"]["endereco_principal_codigo_municipio"] == "1302603"
+    assert clis["BAP-CLI-000001-01"]["latitude"].startswith("-3.119")
+
+    # Hierarquia + Histórico (pedidos, notas, títulos)
+    assert len(ext.hierarquia) == 3
+    assert len(ext.pedidos_historicos) == 1
+    assert len(ext.notas_historicas) == 1
+    assert len(ext.titulos_historicos) == 1
+    assert ext.titulos_historicos[0]["status"] == "aberto"
+
+    # Gravar pacote fora do repo funciona
+    salvo = gravar_pacote_vm(ext, tmp_path / "saida_privada" / "pacote.json", codigo_empresa="AM2808")
+    assert salvo.exists()
+    dados = json.loads(salvo.read_text(encoding="utf-8"))
+    assert dados["codigo_empresa"] == "AM2808"
+    assert len(dados["pedidos_historicos"]) == 1
+
+    # Tentativa de gravar dentro do repositório é bloqueada (proteção LGPD)
+    repo_root = Path(__file__).resolve().parent.parent
+    with pytest.raises(ValueError, match="não pode ser gravado"):
+        gravar_pacote_vm(ext, repo_root / "mockup-data" / "vazamento.json")
+
+
+def test_sincronizador_bap_central_um_clique(tmp_path: Path):
+    pasta = _criar_pasta_bap_ficticia(tmp_path / "bapcentral_fake")
+    banco = Banco(tmp_path / "sim.sqlite3")
+    enviados: list[str] = []
+
+    class ClienteFake(ClienteApi):
+        def __init__(self) -> None:
+            super().__init__("https://erp.exemplo.invalid", "sim", "mk_test_12345678")
+            self._cursores: dict[str, dict | None] = {}
+
+        def cursor(self, cad: str) -> Resposta:
+            return Resposta(200, {"cursor": self._cursores.get(cad)}, "")
+
+        def enviar(self, corpo: dict, chave: str) -> Resposta:
+            cad = corpo["entidade"]
+            regs = corpo["registros"]
+            enviados.append(f"{cad}:{len(regs)}")
+            if regs:
+                ultimo = regs[-1]
+                self._cursores[cad] = {"alterado_em": ultimo["alterado_em"], "external_id": ultimo["external_id"]}
+            return Resposta(202, {"lote_id": f"lote-{cad}"}, "")
+
+        def lote(self, lote_id: str, limite_erros: int = 100) -> Resposta:
+            cad = lote_id.replace("lote-", "", 1)
+            return Resposta(200, {"status": "concluido", "cursor": self._cursores.get(cad), "contagens": {"novas": 1}, "erros": []}, "")
+
+    sinc = SincronizadorBapCentral(banco, ClienteFake(), pasta, aviso=lambda _m: None)
+    res = sinc.executar(
+        zerar_local=True,
+        enviar_erp=True,
+        salvar_pacote_vm=True,
+        arquivo_pacote_vm=tmp_path / "carga_vm" / "pacote.json",
+    )
+    assert res["cancelado"] is False
+    assert res["envio"]["parados"] == []
+    assert any(x.startswith("cliente:2") for x in enviados)
+    assert Path(res["pacote_vm"]).exists()
+    assert banco.contar("cliente") == 2
