@@ -20,7 +20,7 @@ from . import contrato as k
 from . import endpoints as ep
 from .banco import Banco, EnvioLote
 
-VERSAO_SIMULADOR = "1.0.13"
+VERSAO_SIMULADOR = "1.0.14"
 
 STATUS_FINAIS_LOTE = ("concluido", "concluido_com_erros", "falhou", "aguardando_confirmacao")
 
@@ -568,7 +568,7 @@ class ClienteApi:
 
     # --------------------------------------------------------------------------------------------- Diagnóstico
     def testar_permissoes(self) -> dict:
-        """Valida sinal de vida e sonda permissões de leitura nos 9 cadastros + 4 recursos de retorno."""
+        """Valida sinal de vida e sonda permissões de leitura nos 8 cadastros + 4 recursos de retorno."""
         r_sinal = self.sinal()
         if self.modo_api != config.MODO_REST_V1 or r_sinal.status != 200:
             erro_sinal = None if r_sinal.status == 200 else explicar_resposta(
@@ -1342,7 +1342,7 @@ class SimuladorEndpoints:
             ep.buscar_endpoint("GET", "/v1/openapi.json"),
             ep.buscar_endpoint("POST", "/v1/sinal"),
         ]
-        # 9 cadastros: POST -> GET lista -> GET {id} -> PATCH -> PUT -> POST /lotes
+        # 8 cadastros: POST -> GET lista -> GET {id} -> PATCH -> PUT -> POST /lotes
         deletes_finais: list[ep.EspecificacaoEndpoint] = []
         for rec in k.RECURSOS_CADASTROS_REST:
             ordem.extend([

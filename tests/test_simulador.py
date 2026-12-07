@@ -601,35 +601,77 @@ def _carregar_gerador():
     return modulo
 
 
-def test_catalogo_no_entra_antes_do_produto_na_ordem():
-    assert k.ORDEM.index("catalogo_no") < k.ORDEM.index("produto")
-    assert k.colunas("catalogo_no") == ["external_id", "ativo", "alterado_em", "codigo", "nome", "pai_external_id", "nivel", "ordem"]
+def test_catalogo_no_removido_e_arvore_catalogo_embutida_em_produto():
+    assert "catalogo_no" not in k.ORDEM
+    assert "catalogo_no" not in k.ROTULOS
+    assert "catalogo_no" not in k.RECURSO_REST
+    assert "catalogo_no" not in k.CAMPOS
+    assert "catalogo" not in k.RECURSOS_CADASTROS_REST
+    assert "catalogo" not in k.ROTULOS_RECURSOS_REST
+    cols_prod = k.colunas("produto")
+    assert "arvore_catalogo" in cols_prod
+    assert "catalogo_no_external_id" not in cols_prod
 
 
-def test_catalogo_no_converte_e_confere():
-    reg, erros = k.para_registro("catalogo_no", {"external_id": "THA-CAT-A", "ativo": "1", "alterado_em": "2026-11-30T12:00:00.000Z", "codigo": "A", "nome": "Freios",
-                                                "pai_external_id": "", "nivel": "1", "ordem": "0"})
+def test_produto_arvore_catalogo_converte_preserva_virgulas_e_confere():
+    # Split por | e > preservando vírgulas em nomes de categorias (ADR 0035)
+    reg, erros = k.para_registro("produto", {
+        "external_id": "P1", "sku": "S1", "nome": "N", "unidade": "UN",
+        "arvore_catalogo": "Peças, Acessórios | Freios > Pastilhas, Discos | Linha Leve",
+    })
     assert erros == []
-    assert reg == {"external_id": "THA-CAT-A", "ativo": True, "alterado_em": "2026-11-30T12:00:00.000Z", "codigo": "A", "nome": "Freios", "nivel": 1, "ordem": 0}
-    reg, erros = k.para_registro("catalogo_no", {"external_id": "THA-CAT-A/B", "codigo": "B", "nome": "Pastilhas", "pai_external_id": "THA-CAT-A", "nivel": "2", "ordem": "3"})
-    assert erros == [] and reg["pai_external_id"] == "THA-CAT-A" and reg["nivel"] == 2 and reg["ordem"] == 3
+    assert reg["arvore_catalogo"] == ["Peças, Acessórios", "Freios", "Pastilhas, Discos", "Linha Leve"]
+
+    # 8 níveis exatos e segmento com 120 caracteres são aceitos
+    oito_niveis = "|".join(f"Nivel {i}" for i in range(1, 9))
+    reg8, erros8 = k.para_registro("produto", {
+        "external_id": "P8", "sku": "S8", "nome": "N", "unidade": "UN", "arvore_catalogo": oito_niveis,
+    })
+    assert erros8 == [] and len(reg8["arvore_catalogo"]) == 8
+
+    reg120, erros120 = k.para_registro("produto", {
+        "external_id": "P120", "sku": "S120", "nome": "N", "unidade": "UN", "arvore_catalogo": "A" * 120,
+    })
+    assert erros120 == [] and reg120["arvore_catalogo"] == ["A" * 120]
+
+    # Lista vazia explícita ("[]") desvincula no ERP; campo vazio é omitido
+    reg_limpa, erros_limpa = k.para_registro("produto", {
+        "external_id": "P0", "sku": "S0", "nome": "N", "unidade": "UN", "arvore_catalogo": "[]",
+    })
+    assert erros_limpa == [] and reg_limpa["arvore_catalogo"] == []
+
+    # PATCH limpando arvore_catalogo envia [] para desvincular no ERP
+    patch_limpa, erros_patch = k.para_payload_unitario(
+        "produto",
+        {"external_id": "P0", "sku": "S0", "nome": "N", "unidade": "UN", "arvore_catalogo": ""},
+        campos_alterados={"arvore_catalogo"},
+    )
+    assert erros_patch == [] and patch_limpa == {"arvore_catalogo": []}
 
 
-@pytest.mark.parametrize("campo, valor", [("nivel", "0"), ("nivel", "9"), ("ordem", "-1"), ("codigo", "X" * 61), ("nome", "X" * 121), ("pai_external_id", "X" * 201), ("nivel", "")])
-def test_catalogo_no_recusa_fora_dos_tetos(campo, valor):
-    linha = {"external_id": "N1", "codigo": "C", "nome": "N", "nivel": "1", "ordem": "0", campo: valor}
-    _, erros = k.para_registro("catalogo_no", linha)
-    assert any(e.startswith(campo) for e in erros), erros
-    assert valor not in "".join(erros) or valor == ""  # o erro não ecoa o valor
+@pytest.mark.parametrize("valor", [
+    "|".join(f"N{i}" for i in range(1, 10)),  # 9 níveis (> 8)
+    "Freios||Pastilhas",                      # segmento vazio no meio
+    "|",                                      # somente separador
+    "Freios|   |Leve",                        # segmento só espaços
+    "X" * 121,                                # segmento acima de 120 caracteres
+    "Freios|" + "Y" * 121,                    # segundo segmento acima de 120 caracteres
+])
+def test_produto_arvore_catalogo_recusa_fora_dos_tetos(valor):
+    _, erros = k.para_registro("produto", {"external_id": "P-ERR", "sku": "S", "nome": "N", "unidade": "UN", "arvore_catalogo": valor})
+    assert any(e.startswith("arvore_catalogo:") for e in erros), erros
+    assert valor not in "".join(erros)  # o erro não ecoa o valor
 
 
 def test_produto_monta_referencias_e_oferece_junto():
     reg, erros = k.para_registro("produto", {
-        "external_id": "P1", "sku": "S1", "nome": "N", "unidade": "UN", "catalogo_no_external_id": "THA-CAT-A/B", "categoria": "Freios", "marca_codigo": "BAP01",
+        "external_id": "P1", "sku": "S1", "nome": "N", "unidade": "UN",
+        "arvore_catalogo": "Freios|Disco|Pastilha|Linha Leve", "categoria": "Freios", "marca_codigo": "BAP01",
         "aplicacao": "Gol 1.0 2010 a 2014", "referencia_1": "123", "marca_referencia_1": "Bosch", "referencia_3": "789", "marca_referencia_3": "Cobreq",
         "oferece_junto": "THA-PRO-A|THA-PRO-B"})
     assert erros == []
-    assert reg["catalogo_no_external_id"] == "THA-CAT-A/B" and reg["categoria"] == "Freios" and reg["marca_codigo"] == "BAP01" and reg["aplicacao"] == "Gol 1.0 2010 a 2014"
+    assert reg["arvore_catalogo"] == ["Freios", "Disco", "Pastilha", "Linha Leve"]
+    assert reg["categoria"] == "Freios" and reg["marca_codigo"] == "BAP01" and reg["aplicacao"] == "Gol 1.0 2010 a 2014"
     assert reg["referencias"] == [{"marca_nome": "Bosch", "codigo": "123"}, {"marca_nome": "Cobreq", "codigo": "789"}]
     assert reg["oferece_junto"] == ["THA-PRO-A", "THA-PRO-B"]
     assert not any(c.startswith(("referencia_", "marca_referencia_")) for c in reg)
@@ -637,10 +679,10 @@ def test_produto_monta_referencias_e_oferece_junto():
 
 def test_produto_sem_catalogo_continua_valido_e_sem_arrays():
     reg, erros = k.para_registro("produto", {"external_id": "P2", "sku": "S2", "nome": "N", "unidade": "UN"})
-    assert erros == [] and "referencias" not in reg and "oferece_junto" not in reg and "catalogo_no_external_id" not in reg
+    assert erros == [] and "referencias" not in reg and "oferece_junto" not in reg and "arvore_catalogo" not in reg
 
 
-@pytest.mark.parametrize("campo, valor", [("categoria", "X" * 81), ("marca_codigo", "X" * 31), ("referencia_2", "X" * 31), ("catalogo_no_external_id", "X" * 201)])
+@pytest.mark.parametrize("campo, valor", [("categoria", "X" * 81), ("marca_codigo", "X" * 31), ("referencia_2", "X" * 31), ("arvore_catalogo", "X" * 121)])
 def test_produto_catalogo_recusa_acima_do_teto(campo, valor):
     _, erros = k.para_registro("produto", {"external_id": "P3", "sku": "S", "nome": "N", "unidade": "UN", campo: valor})
     assert any(e.startswith(campo) for e in erros), erros
@@ -655,40 +697,31 @@ def test_banco_antigo_ganha_as_colunas_novas_e_o_csv_antigo_nao_apaga_o_catalogo
     con.close()
     b = Banco(caminho)
     cols = {r["name"] for r in b.con.execute("PRAGMA table_info(produto)")}
-    assert {"catalogo_no_external_id", "categoria", "marca_codigo", "aplicacao", "oferece_junto", "referencia_1", "marca_referencia_3"} <= cols
-    b.con.execute("UPDATE produto SET categoria='Freios', catalogo_no_external_id='THA-CAT-FREIOS' WHERE external_id='P1'")
+    assert {"arvore_catalogo", "categoria", "marca_codigo", "aplicacao", "oferece_junto", "referencia_1", "marca_referencia_3"} <= cols
+    b.con.execute("UPDATE produto SET categoria='Freios', arvore_catalogo='Freios|Pastilhas' WHERE external_id='P1'")
     b.con.commit()
     csv_antigo = tmp_path / "produto.csv"
     csv_antigo.write_text("external_id;ativo;alterado_em;sku;nome;unidade;ean;marca;ncm;cest\nP1;1;;S1;Nome;UN;;BAP;87089990;0107500\n", encoding="utf-8-sig")
     assert b.importar_csv("produto", csv_antigo)["iguais"] == 1
     p1 = b.linhas("produto")[0]
-    assert p1["categoria"] == "Freios" and p1["catalogo_no_external_id"] == "THA-CAT-FREIOS"
+    assert p1["categoria"] == "Freios" and p1["arvore_catalogo"] == "Freios|Pastilhas"
 
 
 def test_gerador_monta_a_arvore_do_catalogo():
     g = _carregar_gerador()
-    assert g.id_no(["Freios e Suspensão", "Sistema/Hidráulico"]) == "THA-CAT-FREIOS-E-SUSPENSAO/SISTEMA-HIDRAULICO"
-    assert len(g.id_no(["X" * 150, "Y" * 150])) == 200
     base = [
         {"CODIGO_BAP": "A1", "CATEGORIA": "Freios", "SISTEMA": "Disco", "FAMILIA": "Pastilha", "LINHA": "Linha Leve", "DESCRICAO": "Pastilha A1"},
         {"CODIGO_BAP": "A2", "CATEGORIA": "Freios", "SISTEMA": "Disco", "FAMILIA": "Disco", "LINHA": "Linha Leve", "DESCRICAO": "Disco A2"},
         {"CODIGO_BAP": "B1", "CATEGORIA": "Motor", "SISTEMA": "", "FAMILIA": "Ignorada", "DESCRICAO": "Sem sistema"},
         {"CODIGO_BAP": "C1", "DESCRICAO": "Sem catálogo"},
     ]
-    produtos, nos = g.montar_produtos_e_nos(base)
-    ids = [n["external_id"] for n in nos]
-    assert ids == sorted(ids) and len(ids) == len(set(ids)) == 7  # Freios, Disco, 2 famílias, 2 linhas e Motor
-    por_id = {n["external_id"]: n for n in nos}
-    for n in nos:
-        assert not n["pai_external_id"] or ids.index(n["pai_external_id"]) < ids.index(n["external_id"])
-        assert int(n["nivel"]) == (1 if not n["pai_external_id"] else int(por_id[n["pai_external_id"]]["nivel"]) + 1)
-    assert por_id["THA-CAT-MOTOR"]["nivel"] == "1" and por_id["THA-CAT-MOTOR"]["pai_external_id"] == ""
-    assert {n["ordem"] for n in nos if n["pai_external_id"] == "THA-CAT-FREIOS/DISCO"} == {"0", "1"}
+    produtos = g.montar_produtos(base)
     p = {x["sku"]: x for x in produtos}
-    assert p["A1"]["catalogo_no_external_id"] == "THA-CAT-FREIOS/DISCO/PASTILHA/LINHA-LEVE" and p["A1"]["categoria"] == "Freios"
-    assert p["B1"]["catalogo_no_external_id"] == "THA-CAT-MOTOR" and p["C1"]["catalogo_no_external_id"] == ""
-    for ln in nos:
-        assert k.para_registro("catalogo_no", ln)[1] == []
+    assert p["A1"]["arvore_catalogo"] == "Freios|Disco|Pastilha|Linha Leve" and p["A1"]["categoria"] == "Freios"
+    assert p["A2"]["arvore_catalogo"] == "Freios|Disco|Disco|Linha Leve"
+    assert p["B1"]["arvore_catalogo"] == "Motor" and p["C1"]["arvore_catalogo"] == ""
+    for ln in produtos:
+        assert k.para_registro("produto", ln)[1] == []
 
 
 def test_gerador_separa_referencias_e_oferece_junto():
@@ -701,45 +734,38 @@ def test_gerador_separa_referencias_e_oferece_junto():
     existentes = {"THA-PRO-A", "THA-PRO-B", "THA-PRO-C", "THA-PRO-D", "THA-PRO-E"}
     assert g.parse_oferece_junto("A, B / Z; C D E", existentes, "THA-PRO-E") == ["THA-PRO-A", "THA-PRO-B", "THA-PRO-C"]
     assert g.parse_oferece_junto("E;A;A", existentes, "THA-PRO-E") == ["THA-PRO-A"]
-    produtos, _ = g.montar_produtos_e_nos([
+    produtos = g.montar_produtos([
         {"CODIGO_BAP": "A", "CATEGORIA": "Freios", "REFERENCIAS_CRUZADAS": "REFERENCIAS CRUZADAS - BOSCH: 1; TRW: 2", "OFERECA_JUNTO": "B,Z", "APLICACAO": "  Gol   1.0 " + "x" * 3000},
         {"CODIGO_BAP": "B", "CATEGORIA": "Freios"}])
     a = produtos[0]
     assert (a["referencia_1"], a["marca_referencia_1"], a["referencia_2"], a["marca_referencia_2"]) == ("1", "BOSCH", "2", "TRW") and "referencia_3" not in a
     assert a["oferece_junto"] == "THA-PRO-B" and a["aplicacao"].startswith("Gol 1.0 x") and len(a["aplicacao"]) == 2000
+    assert a["arvore_catalogo"] == "Freios"
     assert k.para_registro("produto", a)[1] == []
 
 
 def test_massa_do_catalogo_respeita_o_contrato_e_os_tetos():
     import csv
     pasta = RAIZ / "mockup-data"
-    ler = lambda n: list(csv.DictReader(open(pasta / f"{n}.csv", encoding="utf-8-sig"), delimiter=";"))
-    nos, produtos = ler("catalogo_no"), ler("produto")
-    assert nos and produtos
-    ids_nos = [n["external_id"] for n in nos]
-    assert len(ids_nos) == len(set(ids_nos))
-    posicao = {e: i for i, e in enumerate(ids_nos)}
-    assert ids_nos == sorted(ids_nos)  # a ordem do envio (alterado_em igual, depois external_id) põe o pai antes do filho
-    for n in nos:
-        assert k.para_registro("catalogo_no", n)[1] == [], n["external_id"]
-        assert 1 <= len(n["external_id"]) <= 200 and 1 <= int(n["nivel"]) <= k.NIVEL_MAXIMO_CATALOGO and int(n["ordem"]) >= 0
-        if n["pai_external_id"]:
-            assert n["pai_external_id"] in posicao and posicao[n["pai_external_id"]] < posicao[n["external_id"]], n["external_id"]
-            assert int(n["nivel"]) == int(nos[posicao[n["pai_external_id"]]]["nivel"]) + 1
-        else:
-            assert n["nivel"] == "1"
+    assert not (pasta / "catalogo_no.csv").exists()
+    with open(pasta / "produto.csv", encoding="utf-8-sig") as f:
+        produtos = list(csv.DictReader(f, delimiter=";"))
+    assert produtos
     existentes = {p["external_id"] for p in produtos}
-    com_no = 0
+    com_arvore = 0
     for p in produtos:
         reg, erros = k.para_registro("produto", p)
         assert erros == [], p["external_id"]
-        if p["catalogo_no_external_id"]:
-            com_no += 1
-            assert p["catalogo_no_external_id"] in posicao, p["external_id"]
+        if p["arvore_catalogo"]:
+            com_arvore += 1
+            niveis = reg["arvore_catalogo"]
+            assert 1 <= len(niveis) <= k.NIVEL_MAXIMO_CATALOGO, p["external_id"]
+            assert all(1 <= len(seg) <= k.MAX_ARVORE_CATALOGO_CHARS for seg in niveis), p["external_id"]
+            assert niveis[0][:80] == p["categoria"], p["external_id"]
         juntos = [x for x in p["oferece_junto"].split("|") if x]
         assert len(juntos) <= k.MAX_OFERECE_JUNTO and set(juntos) <= existentes and p["external_id"] not in juntos
         assert len(reg.get("referencias", [])) <= k.MAX_REFERENCIAS and len(p["aplicacao"]) <= 2000
-    assert com_no == len(produtos)  # todo produto da massa tem nó
+    assert com_arvore == len(produtos)  # todo produto da massa tem árvore do catálogo embutida
 
 
 def test_aba_dados_mostra_alterado_em_na_hora_local():
@@ -754,7 +780,7 @@ def test_aba_dados_mostra_alterado_em_na_hora_local():
 # ---------------------------------------------------------------------------------------------- API REST /v1 (ADR 0027)
 def test_versao_simulador_nao_sobe_antes_da_release():
     from simulador.api import VERSAO_SIMULADOR
-    assert VERSAO_SIMULADOR == "1.0.13"
+    assert VERSAO_SIMULADOR == "1.0.14"
 
 
 def test_config_modo_api_retrocompativel_e_sem_chave_no_json(tmp_path, monkeypatch):
@@ -788,13 +814,15 @@ def test_config_modo_api_retrocompativel_e_sem_chave_no_json(tmp_path, monkeypat
 
 
 def test_contrato_mapeamento_rest_url_external_id_e_envelope_completo():
-    assert len(k.RECURSO_REST) == 9
+    assert len(k.RECURSO_REST) == 8
     assert set(k.RECURSO_REST.keys()) == set(k.ORDEM)
     assert set(k.RECURSO_REST.values()) == set(k.RECURSOS_CADASTROS_REST)
-    assert len(k.RECURSOS_CADASTROS_REST) == 9
+    assert len(k.RECURSOS_CADASTROS_REST) == 8
     assert "enderecos" not in k.RECURSOS_CADASTROS_REST
+    assert "catalogo" not in k.RECURSOS_CADASTROS_REST
     assert "produto_unidade" not in k.ORDEM
     assert "cliente_endereco" not in k.ORDEM
+    assert "catalogo_no" not in k.ORDEM
     assert set(k.RECURSOS_RETORNO_ERP.keys()) == {"pedidos", "pre-cadastros", "notas-fiscais", "titulos"}
     assert k.RECURSOS_RETORNO_ERP["notas-fiscais"]["somente_leitura"] is True
 
@@ -1171,7 +1199,7 @@ def test_http_403_explicar_resposta_e_testar_permissoes_sem_vazamento(monkeypatc
     e3 = explicar_resposta(Resposta(403, {"codigo": "EMPRESA_INATIVA"}))
     assert e3.codigo == "EMPRESA_INATIVA" and "inativa" in e3.mensagem.lower()
 
-    # testar_permissoes sondando sinal + 13 recursos (9 cadastros + 4 retornos incluindo titulos, sem /v1/enderecos)
+    # testar_permissoes sondando sinal + 12 recursos (8 cadastros + 4 retornos incluindo titulos, sem /v1/enderecos nem /v1/catalogo)
     def handler(metodo, caminho, _corpo, _idem, _extras):
         if metodo == "POST" and caminho == "/sinal":
             return Resposta(200, {"ok": True})
@@ -1182,8 +1210,8 @@ def test_http_403_explicar_resposta_e_testar_permissoes_sem_vazamento(monkeypatc
     cli, _ = ClienteRestGravador.criar(monkeypatch, handler, chave=chave_secreta)
     diag = cli.testar_permissoes()
     assert diag["sinal_ok"] is True
-    assert len(diag["permissoes"]) == 13
-    assert sum(1 for p in diag["permissoes"] if p["liberado"]) == 12
+    assert len(diag["permissoes"]) == 12
+    assert sum(1 for p in diag["permissoes"] if p["liberado"]) == 11
     assert len(diag["erros_403"]) == 1 and diag["erros_403"][0].escopo_requerido == "notas-fiscais:ler"
     assert chave_secreta not in json.dumps([p["situacao"] for p in diag["permissoes"]])
 
@@ -1254,7 +1282,7 @@ def test_esperar_usa_prefixo_do_cliente_em_erro_403_legado(monkeypatch):
     from simulador import config
     from simulador.api import ClienteApi, VERSAO_SIMULADOR
 
-    assert VERSAO_SIMULADOR == "1.0.13"
+    assert VERSAO_SIMULADOR == "1.0.14"
     assert not hasattr(ClienteApi, "testar_conexao_e_permissoes")
     assert not hasattr(ClienteApi, "listar_unidades_produto")
 
@@ -1274,22 +1302,23 @@ def test_esperar_usa_prefixo_do_cliente_em_erro_403_legado(monkeypatch):
     assert not hasattr(sinc, "_ultimo_cursor_enviado")
 
 
-def test_catalogo_93_endpoints_completo_e_exemplos_validos():
+def test_catalogo_86_endpoints_completo_e_exemplos_validos():
     from simulador import endpoints as ep
 
-    assert len(ep.CATALOGO_ENDPOINTS_REST) == 93
-    assert len(ep.ENDPOINTS_POR_ID) == 93
-    assert len({e.caminho_completo for e in ep.CATALOGO_ENDPOINTS_REST}) == 47
-    assert sum(1 for e in ep.CATALOGO_ENDPOINTS_REST if e.eh_leitura) == 33
+    assert len(ep.CATALOGO_ENDPOINTS_REST) == 86
+    assert len(ep.ENDPOINTS_POR_ID) == 86
+    assert len({e.caminho_completo for e in ep.CATALOGO_ENDPOINTS_REST}) == 44
+    assert sum(1 for e in ep.CATALOGO_ENDPOINTS_REST if e.eh_leitura) == 31
     assert all(e.metodo == "GET" and e.somente_leitura for e in ep.CATALOGO_ENDPOINTS_REST if e.recurso == "notas-fiscais")
     # Novos endpoints do Macuxi ERP v0.3.58
     spec_ret = ep.buscar_endpoint("POST", "/v1/pedidos/{id}/retorno")
     assert spec_ret.escopo == "pedidos:escrever" and spec_ret.idempotencia == "opcional" and spec_ret.tem_corpo is True
     spec_imp = ep.buscar_endpoint("POST", "/v1/pedidos/simular-impostos")
     assert spec_imp.escopo == "pedidos:ler" and spec_imp.idempotencia == "nenhuma" and spec_imp.tem_corpo is True
-    # Endpoints aposentados na Frente B do ERP removidos do catálogo
+    # Endpoints aposentados na Frente B e ADR 0035 removidos do catálogo
     assert not any(e.caminho.startswith("/enderecos") for e in ep.CATALOGO_ENDPOINTS_REST)
     assert not any("/unidades" in e.caminho for e in ep.CATALOGO_ENDPOINTS_REST)
+    assert not any(e.caminho.startswith("/catalogo") for e in ep.CATALOGO_ENDPOINTS_REST)
 
     banco = Banco(":memory:")
     banco.importar_pasta(RAIZ / "mockup-data")
@@ -1304,11 +1333,11 @@ def test_catalogo_93_endpoints_completo_e_exemplos_validos():
             assert corpo is None, spec.id
 
 
-def test_simulador_endpoints_leitura_33_e_ciclo_completo_93(tmp_path, monkeypatch):
+def test_simulador_endpoints_leitura_31_e_ciclo_completo_86(tmp_path, monkeypatch):
     from simulador import endpoints as ep
     from simulador.api import SimuladorEndpoints
 
-    chave_secreta = "mk_live_SEGREDO_BATERIA_93_NAO_VAZAR"
+    chave_secreta = "mk_live_SEGREDO_BATERIA_86_NAO_VAZAR"
     xml_exemplo = '<?xml version="1.0" encoding="UTF-8"?><nfeProc><NFe/></nfeProc>'
     pdf_exemplo = b"%PDF-1.4\n%DANFE SIMULADO\n%%EOF"
 
@@ -1336,21 +1365,21 @@ def test_simulador_endpoints_leitura_33_e_ciclo_completo_93(tmp_path, monkeypatc
         return Resposta(200, {"id": "00000000-0000-4000-8000-000000005555", "ok": True})
 
     cli, calls = ClienteRestGravador.criar(monkeypatch, handler, chave=chave_secreta)
-    caminho_db = tmp_path / "bateria93.sqlite3"
+    caminho_db = tmp_path / "bateria86.sqlite3"
     banco = Banco(caminho_db)
     erros_403 = []
     sim = SimuladorEndpoints(banco, cli, ao_erro_403=erros_403.append)
 
-    # Bateria de leitura (33 GETs)
+    # Bateria de leitura (31 GETs)
     res_get = sim.simular_todos(somente_leitura=True)
-    assert res_get["total"] == 33 and res_get["esperado"] == 33
-    assert res_get["sucesso_2xx"] == 33 and res_get["erros"] == 0
+    assert res_get["total"] == 31 and res_get["esperado"] == 31
+    assert res_get["sucesso_2xx"] == 31 and res_get["erros"] == 0
 
-    # Bateria completa (todos os 93 endpoints)
+    # Bateria completa (todos os 86 endpoints)
     res_full = sim.simular_todos(somente_leitura=False)
-    assert res_full["total"] == 93 and res_full["esperado"] == 93
-    assert len({r.spec.id for r in res_full["resultados"]}) == 93
-    assert res_full["sucesso_2xx"] == 91
+    assert res_full["total"] == 86 and res_full["esperado"] == 86
+    assert len({r.spec.id for r in res_full["resultados"]}) == 86
+    assert res_full["sucesso_2xx"] == 84
     assert res_full["bloqueado_403"] == 1
     assert res_full["pre_condicao"] == 1
     assert res_full["erros"] == 0
@@ -1364,7 +1393,7 @@ def test_simulador_endpoints_leitura_33_e_ciclo_completo_93(tmp_path, monkeypatc
 
     # Histórico filtra simulações e nunca grava a chave
     hist_sim = banco.historico(limite=300, operacao="simulacao")
-    assert len(hist_sim) == 126  # 33 + 93
+    assert len(hist_sim) == 117  # 31 + 86
     banco.con.close()
     assert chave_secreta.encode() not in caminho_db.read_bytes()
 
@@ -1522,7 +1551,7 @@ def test_payloads_rest_conformes_ao_contrato_real_do_erp():
     assert isinstance(est_patch["saldo"], int)
 
 
-def test_bateria_93_encadeia_contexto_criado_no_erp_sem_vazar_ids_locais(monkeypatch):
+def test_bateria_86_encadeia_contexto_criado_no_erp_sem_vazar_ids_locais(monkeypatch):
     """Com mockup-data carregado no SQLite (THA-*), a bateria completa deve encadear os SIM-* criados no ERP."""
     from simulador.api import SimuladorEndpoints
 
@@ -1543,6 +1572,7 @@ def test_bateria_93_encadeia_contexto_criado_no_erp_sem_vazar_ids_locais(monkeyp
     def handler(metodo, caminho, corpo, idem, extras):
         assert not caminho.startswith("/enderecos"), f"Endpoint aposentado chamado: {caminho}"
         assert "/unidades" not in caminho, f"Endpoint aposentado chamado: {caminho}"
+        assert not caminho.startswith("/catalogo"), f"Endpoint aposentado chamado: {caminho}"
         if metodo == "GET" and caminho == "/openapi.json":
             return Resposta(200, {"openapi": "3.1.0", "paths": {}})
         if metodo == "POST" and caminho == "/sinal":
@@ -1571,6 +1601,7 @@ def test_bateria_93_encadeia_contexto_criado_no_erp_sem_vazar_ids_locais(monkeyp
         if metodo == "POST" and caminho == "/produtos":
             assert corpo["ncm"] == "84212300" and corpo["cest"] == "0103700"
             assert corpo["caixa_master_unidade"] == "CX" and corpo["caixa_master_quantidade"] == 12
+            assert corpo["arvore_catalogo"] == ["PEÇAS", "FILTRAÇÃO", "FILTROS DE ÓLEO", "LEVE"]
             criados["produto"] = corpo
             return Resposta(201, {"id": uuid_pro, "external_id": corpo["external_id"]})
         if metodo == "POST" and caminho == "/precos":
@@ -1638,8 +1669,8 @@ def test_bateria_93_encadeia_contexto_criado_no_erp_sem_vazar_ids_locais(monkeyp
 
     cli, _ = ClienteRestGravador.criar(monkeypatch, handler)
     res = SimuladorEndpoints(banco, cli).simular_todos(somente_leitura=False)
-    assert res["total"] == 93
-    assert res["sucesso_2xx"] == 92
+    assert res["total"] == 86
+    assert res["sucesso_2xx"] == 85
     assert res["pre_condicao"] == 1
     assert res["erros"] == 0
 
@@ -1696,7 +1727,7 @@ def test_formatar_historico_txt_e_seguranca_sem_segredos():
     from simulador.api import VERSAO_SIMULADOR
     from simulador.banco import Banco, formatar_historico_txt
 
-    assert VERSAO_SIMULADOR == "1.0.13"
+    assert VERSAO_SIMULADOR == "1.0.14"
     tz_manaus = timezone(timedelta(hours=-4))
     banco = Banco(":memory:")
     segredo_custom = "SEGREDO_EXTERNO_NAO_VAZAR_999"
@@ -1858,11 +1889,11 @@ def test_v1_0_11_prazos_rn_cad_15_pedidos_filial_emissora_e_precondicoes(monkeyp
 
     cli, _ = ClienteRestGravador.criar(monkeypatch, handler)
     res = SimuladorEndpoints(banco_bat, cli).simular_todos(somente_leitura=False)
-    assert res["total"] == 93
+    assert res["total"] == 86
     assert res["erros"] == 0
     assert res["bloqueado_403"] == 5  # 5 GETs de notas-fiscais
     assert res["pre_condicao"] == 6   # 1 confirmar-inativacao (412) + 5 titulos sem NF-e (404)
-    assert res["sucesso_2xx"] == 82
+    assert res["sucesso_2xx"] == 75
 
     # Confere que pré-condições esperadas gravaram com_erro=0 e status explicativo no Histórico
     hist = banco_bat.historico(limite=200)
