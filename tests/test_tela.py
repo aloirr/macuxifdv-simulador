@@ -442,5 +442,38 @@ def test_formulario_cliente_v1_0_13_campos_aditivos_e_limite_160(app, monkeypatc
             janela.destroy()
 
 
+def test_aba_integracao_carga_completa_aviso_e_trava_zerar(app, monkeypatch):
+    from tkinter import messagebox
 
+    app.abas.select(app.aba_integ)
+    app.var_carga_completa_bap.set(False)
+    app.var_zerar_bap.set(False)
+    app._ao_alternar_carga_completa()
+    app.update_idletasks()
+    assert app.faixa_aviso_completa.winfo_manager() == ""
+    assert not app.chk_zerar_bap.instate(("disabled",))
 
+    # Marcar Carga completa marca e trava Zerar banco local e mostra aviso âmbar
+    app.var_carga_completa_bap.set(True)
+    app._ao_alternar_carga_completa()
+    app.update_idletasks()
+    assert app.var_zerar_bap.get() is True
+    assert app.chk_zerar_bap.instate(("disabled",))
+    assert app.faixa_aviso_completa.winfo_manager() == "pack"
+
+    # Cancelar na confirmação impede o disparo da carga completa
+    confirmacoes = []
+    monkeypatch.setattr(app, "_pasta_bap_central_ativa", lambda: "/tmp/fake-bap")
+    monkeypatch.setattr(app, "_cliente", lambda **_kw: object())
+    monkeypatch.setattr(messagebox, "askyesno", lambda titulo, msg: confirmacoes.append((titulo, msg)) or False)
+    app._sincronizar_bap_central()
+    assert len(confirmacoes) == 1
+    assert "carga completa" in confirmacoes[0][0].lower()
+    assert app.rodando is False
+
+    # Desmarcar restaura estado padrão
+    app.var_carga_completa_bap.set(False)
+    app._ao_alternar_carga_completa()
+    app.update_idletasks()
+    assert not app.chk_zerar_bap.instate(("disabled",))
+    assert app.faixa_aviso_completa.winfo_manager() == ""

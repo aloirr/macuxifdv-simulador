@@ -1,11 +1,11 @@
-"""Tela do Macuxi FDV · Simulador do banco do cliente (Tkinter, sem dependência além do Python).
+"""Tela do Macuxi ERP · Simulador do banco do cliente (Tkinter, sem dependência além do Python).
 
 Abas:
-- Empresa: dados da empresa simulada, seletor API REST (/v1) vs. Legado (/v1/entrada) e chave no keyring (8 chars).
+- Empresa: dados da empresa simulada, seletor API REST (/v1) vs. Legado (/v1/entrada) e chave no cofre (8 chars).
 - Dados: cadastros locais + recebidos do ERP (Pedidos, Pré-cadastros, Notas fiscais somente leitura, Títulos) e ações unitárias REST.
-- Integração: quadro de permissões da chave, caixa amigável de HTTP 403, envio em lote e recebimento mão dupla.
-- Endpoints: catálogo completo e executor dos endpoints ativos da API REST v1 do Macuxi ERP (JSON, XML, PDF DANFE e bateria completa).
-- Histórico: lotes REST/legado, operações unitárias (POST/PATCH/PUT/DELETE), recebimentos (GET), simulações de endpoints, filtro por data, exportar TXT, erros por linha e trava 30%.
+- Integração: permissões da chave, diagnóstico HTTP 403, carga BAP Central (delta ou completa) e sincronização mão dupla.
+- Endpoints: catálogo e executor dos endpoints ativos da API REST v1 do Macuxi ERP (JSON, XML, PDF DANFE e bateria completa).
+- Histórico: lotes REST/legado, operações unitárias, recebimentos, simulações, filtro por data, exportar TXT e trava 30%.
 """
 from __future__ import annotations
 
@@ -37,11 +37,29 @@ from .api import (
 from .banco import Banco, formatar_historico_txt, parsear_data_filtro
 from .bapcentral import SincronizadorBapCentral, extrair_bap_central, garantir_repo_bap_central, gravar_pacote_vm
 
-AZUL = "#0B3B5C"
-VERDE = "#166534"
-VERMELHO = "#B91C1C"
-AMBAR = "#92400E"
-CINZA_TXT = "#555555"
+# Paleta oficial da marca Macuxi (Manual da Marca v1 §3)
+AZUL_NOITE = "#1E3350"
+GRAFITE_HOVER = "#2B3743"
+PEROLA = "#F8F6F1"
+BRANCO = "#FFFFFF"
+GRAFITE = "#16202A"
+TEXTO_SEC = "#4A5562"
+TEXTO_APOIO = "#5B6673"
+TEXTO_FAIXA = "#C9CED5"
+SOL_CLARO = "#F59A52"
+AZUL_SUAVE = "#DFE2E6"
+NEVOA = "#ECEEF1"
+BORDA_CAMPO = "#7A8593"
+VERDE = "#1D6B4F"
+VERDE_BG = "#E2F1EA"
+AMBAR = "#7A4F00"
+AMBAR_BG = "#FFF1D6"
+VERMELHO = "#A8261B"
+VERMELHO_BG = "#FDE8E6"
+
+# Aliases de compatibilidade interna
+AZUL = AZUL_NOITE
+CINZA_TXT = TEXTO_APOIO
 
 ROTULO_OPERACAO = {
     "lote": "Lote REST",
@@ -60,7 +78,7 @@ ROTULO_OPERACAO = {
 }
 
 FILTRO_OPERACAO = {
-    "Todas (Lote, Unitário, Recebimento e Simulação)": "todas",
+    "Todas": "todas",
     "Lote": "lote",
     "Unitário": "unitario",
     "Recebimento": "recebimento",
@@ -71,9 +89,10 @@ FILTRO_OPERACAO = {
 class App(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
-        self.title(f"Macuxi FDV · Simulador do banco do cliente {VERSAO_SIMULADOR}")
+        self.title(f"Macuxi ERP · Simulador v{VERSAO_SIMULADOR}")
         self.geometry("1200x720")
         self.minsize(980, 600)
+        self.configure(bg=PEROLA)
         self.empresa = config.carregar()
         self.banco = Banco(config.pasta_dados() / "banco_cliente.sqlite3")
         self.fila: queue.Queue[object] = queue.Queue()
@@ -88,17 +107,19 @@ class App(tk.Tk):
         self._resultados_endpoints: dict[str, ResultadoSimulacaoEndpoint] = {}
         self._endpoint_atual: ep.EspecificacaoEndpoint | None = None
         self._estilo()
+        self._montar_cabecalho_marca()
+
         self.abas = ttk.Notebook(self)
-        self.abas.pack(fill="both", expand=True, padx=8, pady=8)
+        self.abas.pack(fill="both", expand=True, padx=10, pady=(8, 10))
         self.aba_empresa = ttk.Frame(self.abas, padding=12)
-        self.aba_dados = ttk.Frame(self.abas, padding=8)
-        self.aba_integ = ttk.Frame(self.abas, padding=12)
-        self.aba_endpoints = ttk.Frame(self.abas, padding=8)
-        self.aba_hist = ttk.Frame(self.abas, padding=8)
+        self.aba_dados = ttk.Frame(self.abas, padding=10)
+        self.aba_integ = ttk.Frame(self.abas, padding=10)
+        self.aba_endpoints = ttk.Frame(self.abas, padding=10)
+        self.aba_hist = ttk.Frame(self.abas, padding=10)
         self.abas.add(self.aba_empresa, text="Empresa")
         self.abas.add(self.aba_dados, text="Dados")
         self.abas.add(self.aba_integ, text="Integração")
-        self.abas.add(self.aba_endpoints, text=f"Endpoints ({len(ep.CATALOGO_ENDPOINTS_REST)})")
+        self.abas.add(self.aba_endpoints, text="Endpoints")
         self.abas.add(self.aba_hist, text="Histórico")
         self._montar_empresa()
         self._montar_dados()
@@ -106,6 +127,7 @@ class App(tk.Tk):
         self._montar_endpoints()
         self._montar_historico()
         self._atualizar_cabecalhos_modo()
+        self._atualizar_estado_execucao()
         self.after(300, self._ler_fila)
         if all(self.banco.contar(c) == 0 for c in k.ORDEM) and self.empresa.pasta_csv.exists():
             self.after(500, self._importar_pasta)
@@ -114,134 +136,252 @@ class App(tk.Tk):
 
     def _estilo(self) -> None:
         s = ttk.Style(self)
-        try:
-            s.theme_use("vista")
-        except tk.TclError:
-            s.theme_use("clam")
-        s.configure("Titulo.TLabel", font=("Segoe UI", 13, "bold"), foreground=AZUL)
-        s.configure("Subtitulo.TLabel", font=("Segoe UI", 10, "bold"), foreground=AZUL)
-        s.configure("Badge.TLabel", font=("Segoe UI", 9, "bold"), foreground=AZUL)
-        s.configure("Erro403Titulo.TLabel", font=("Segoe UI", 10, "bold"), foreground=VERMELHO)
-        s.configure("OkTitulo.TLabel", font=("Segoe UI", 10, "bold"), foreground=VERDE)
-        s.configure("Treeview", rowheight=22)
+        # Sempre usar "clam" para respeitar a paleta oficial da marca em Windows e Linux
+        s.theme_use("clam")
+
+        fonte_base = ("Segoe UI", 10)
+        fonte_bold = ("Segoe UI", 10, "bold")
+        fonte_apoio = ("Segoe UI", 9)
+
+        s.configure(".", font=fonte_base, background=PEROLA, foreground=GRAFITE)
+        s.configure("TFrame", background=PEROLA)
+        s.configure("TLabel", background=PEROLA, foreground=GRAFITE, font=fonte_base)
+        s.configure("Apoio.TLabel", background=PEROLA, foreground=TEXTO_APOIO, font=fonte_apoio)
+        s.configure("Sec.TLabel", background=PEROLA, foreground=TEXTO_SEC, font=fonte_bold)
+        s.configure("Ctx.TLabel", background=PEROLA, foreground=AZUL_NOITE, font=fonte_apoio)
+        s.configure("Titulo.TLabel", background=PEROLA, font=("Segoe UI", 12, "bold"), foreground=AZUL_NOITE)
+        s.configure("Subtitulo.TLabel", background=BRANCO, font=fonte_bold, foreground=AZUL_NOITE)
+        s.configure("Badge.TLabel", background=PEROLA, font=("Segoe UI", 9, "bold"), foreground=AZUL_NOITE)
+        s.configure("Erro403Titulo.TLabel", background=BRANCO, font=fonte_bold, foreground=VERMELHO)
+        s.configure("OkTitulo.TLabel", background=BRANCO, font=fonte_bold, foreground=VERDE)
+
+        # Cartões brancos sobre fundo Pérola
+        s.configure("TLabelframe", background=BRANCO, bordercolor=AZUL_SUAVE, lightcolor=AZUL_SUAVE, darkcolor=AZUL_SUAVE, relief="solid", borderwidth=1)
+        s.configure("TLabelframe.Label", background=BRANCO, foreground=AZUL_NOITE, font=fonte_bold)
+        s.configure("Card.TFrame", background=BRANCO)
+        s.configure("Card.TLabel", background=BRANCO, foreground=GRAFITE, font=fonte_base)
+        s.configure("CardBold.TLabel", background=BRANCO, foreground=GRAFITE, font=fonte_bold)
+        s.configure("CardApoio.TLabel", background=BRANCO, foreground=TEXTO_APOIO, font=fonte_apoio)
+        s.configure("Card.TRadiobutton", background=BRANCO, foreground=GRAFITE, font=fonte_base)
+        s.map("Card.TRadiobutton", background=[("active", BRANCO)])
+        s.configure("Card.TCheckbutton", background=BRANCO, foreground=GRAFITE, font=fonte_base)
+        s.map("Card.TCheckbutton", background=[("active", BRANCO)])
+
+        s.configure("TRadiobutton", background=PEROLA, foreground=GRAFITE, font=fonte_base)
+        s.map("TRadiobutton", background=[("active", PEROLA)])
+        s.configure("TCheckbutton", background=PEROLA, foreground=GRAFITE, font=fonte_base)
+        s.map("TCheckbutton", background=[("active", PEROLA)], foreground=[("disabled", TEXTO_APOIO)])
+        s.configure("TSeparator", background=AZUL_SUAVE)
+
+        # Campos de entrada e Combobox
+        s.configure("TEntry", fieldbackground=BRANCO, foreground=GRAFITE, bordercolor=BORDA_CAMPO, lightcolor=BORDA_CAMPO, darkcolor=BORDA_CAMPO, padding=(6, 4))
+        s.map("TEntry", bordercolor=[("focus", AZUL_NOITE)], fieldbackground=[("disabled", NEVOA)], foreground=[("disabled", TEXTO_APOIO)])
+        s.configure("TCombobox", fieldbackground=BRANCO, background=NEVOA, foreground=GRAFITE, bordercolor=BORDA_CAMPO, arrowcolor=GRAFITE, padding=(6, 4))
+        s.map("TCombobox", fieldbackground=[("readonly", BRANCO), ("disabled", NEVOA)], foreground=[("disabled", TEXTO_APOIO)], bordercolor=[("focus", AZUL_NOITE)])
+
+        # Hierarquia de botões (Manual §3 e §4)
+        s.configure("TButton", background=BRANCO, foreground=GRAFITE, bordercolor=BORDA_CAMPO, lightcolor=BORDA_CAMPO, darkcolor=BORDA_CAMPO, focuscolor=AZUL_NOITE, padding=(8, 5), font=fonte_base)
+        s.map("TButton", background=[("disabled", NEVOA), ("active", NEVOA)], foreground=[("disabled", TEXTO_APOIO)], bordercolor=[("disabled", AZUL_SUAVE)])
+
+        s.configure("Primary.TButton", background=AZUL_NOITE, foreground=BRANCO, bordercolor=AZUL_NOITE, lightcolor=AZUL_NOITE, darkcolor=AZUL_NOITE, focuscolor=SOL_CLARO, padding=(11, 5), font=fonte_bold)
+        s.map("Primary.TButton", background=[("disabled", NEVOA), ("active", GRAFITE_HOVER)], foreground=[("disabled", TEXTO_APOIO), ("active", BRANCO)], bordercolor=[("disabled", AZUL_SUAVE), ("active", GRAFITE_HOVER)])
+
+        s.configure("Danger.TButton", background=BRANCO, foreground=VERMELHO, bordercolor=VERMELHO, lightcolor=VERMELHO, darkcolor=VERMELHO, focuscolor=VERMELHO, padding=(8, 5), font=fonte_base)
+        s.map("Danger.TButton", background=[("disabled", NEVOA), ("active", VERMELHO_BG)], foreground=[("disabled", TEXTO_APOIO), ("active", VERMELHO)], bordercolor=[("disabled", AZUL_SUAVE), ("active", VERMELHO)])
+
+        # Abas (Manual §4.3 F9 A: ativa em Branco + Azul noite bold, nunca laranja)
+        s.configure("TNotebook", background=PEROLA, bordercolor=AZUL_SUAVE, tabmargins=(2, 2, 2, 0))
+        s.configure("TNotebook.Tab", background=NEVOA, foreground=TEXTO_SEC, bordercolor=AZUL_SUAVE, padding=(14, 6), font=fonte_base)
+        s.map("TNotebook.Tab", background=[("selected", BRANCO), ("active", BRANCO)], foreground=[("selected", AZUL_NOITE)], font=[("selected", fonte_bold)])
+
+        # Tabelas (Treeview)
+        s.configure("Treeview", background=BRANCO, fieldbackground=BRANCO, foreground=GRAFITE, bordercolor=AZUL_SUAVE, rowheight=26, font=fonte_base)
+        s.configure("Treeview.Heading", background=NEVOA, foreground=GRAFITE, bordercolor=AZUL_SUAVE, relief="flat", padding=(4, 5), font=("Segoe UI", 9, "bold"))
+        s.map("Treeview.Heading", background=[("active", AZUL_SUAVE)])
+        s.map("Treeview", background=[("selected", AZUL_NOITE)], foreground=[("selected", BRANCO)])
+
+        s.configure("TScrollbar", background=NEVOA, troughcolor=PEROLA, bordercolor=AZUL_SUAVE, arrowcolor=TEXTO_SEC)
+
+    def _montar_cabecalho_marca(self) -> None:
+        faixa = tk.Frame(self, bg=AZUL_NOITE, height=44)
+        faixa.pack(fill="x", side="top")
+        faixa.pack_propagate(False)
+
+        esq = tk.Frame(faixa, bg=AZUL_NOITE)
+        esq.pack(side="left", padx=14, pady=6)
+        self.lbl_titulo_integ = tk.Label(
+            esq,
+            text="Macuxi ERP · Simulador",
+            bg=AZUL_NOITE,
+            fg=BRANCO,
+            font=("Segoe UI", 12, "bold"),
+        )
+        self.lbl_titulo_integ.pack(side="left")
+        tk.Label(
+            esq,
+            text="Banco local do cliente",
+            bg=AZUL_NOITE,
+            fg=TEXTO_FAIXA,
+            font=("Segoe UI", 9),
+        ).pack(side="left", padx=(10, 0), pady=(2, 0))
+
+        dir_ = tk.Frame(faixa, bg=AZUL_NOITE)
+        dir_.pack(side="right", padx=14, pady=6)
+        self.lbl_modo_badge = tk.Label(
+            dir_,
+            text="",
+            bg=AZUL_NOITE,
+            fg=TEXTO_FAIXA,
+            font=("Segoe UI", 9),
+        )
+        self.lbl_modo_badge.pack(side="left", padx=(0, 12))
+        tk.Label(
+            dir_,
+            text=f"v{VERSAO_SIMULADOR}",
+            bg=SOL_CLARO,
+            fg=GRAFITE,
+            font=("Segoe UI", 9, "bold"),
+            padx=8,
+            pady=2,
+        ).pack(side="left")
+
+        # Filete institucional fino em Sol claro sob a faixa Azul noite
+        tk.Frame(self, bg=SOL_CLARO, height=2).pack(fill="x", side="top")
 
     # ------------------------------------------------------------------------------------------------------- Empresa
     def _montar_empresa(self) -> None:
         f = self.aba_empresa
-        topo = ttk.Frame(f)
-        topo.pack(fill="x", pady=(0, 8))
-        ttk.Label(topo, text="Configuração da empresa simulada e da integração com o Macuxi ERP", style="Titulo.TLabel").pack(side="left")
-        self.lbl_contrato_badge = ttk.Label(topo, text="", style="Badge.TLabel")
-        self.lbl_contrato_badge.pack(side="right")
-
         colunas = ttk.Frame(f)
-        colunas.pack(fill="both", expand=True)
+        colunas.pack(fill="x", anchor="n")
         colunas.columnconfigure(0, weight=1, uniform="emp")
         colunas.columnconfigure(1, weight=1, uniform="emp")
-        colunas.rowconfigure(0, weight=1)
 
-        esq = ttk.LabelFrame(colunas, text="Empresa simulada (o cliente do ERP)", padding=10)
-        esq.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        esq = ttk.LabelFrame(colunas, text="Empresa simulada", padding=12)
+        esq.grid(row=0, column=0, sticky="new", padx=(0, 8))
         esq.columnconfigure(1, weight=1)
 
-        dir_ = ttk.LabelFrame(colunas, text="Integração com o Macuxi ERP", padding=10)
-        dir_.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+        dir_ = ttk.LabelFrame(colunas, text="Integração com o Macuxi ERP", padding=12)
+        dir_.grid(row=0, column=1, sticky="new", padx=(8, 0))
         dir_.columnconfigure(1, weight=1)
 
         self.vars: dict[str, tk.StringVar] = {}
-        campos_emp = [
-            ("razao_social", "Razão social"),
-            ("nome_fantasia", "Nome fantasia"),
-            ("cnpj", "CNPJ"),
-            ("codigo_empresa_erp", "Código da empresa no ERP"),
-            ("cidade", "Cidade"),
-            ("uf", "UF"),
-        ]
-        for linha, (nome, rot) in enumerate(campos_emp):
-            self._campo(esq, linha, nome, rot)
+        self._campo(esq, 0, "razao_social", "Razão social")
+        self._campo(esq, 1, "nome_fantasia", "Nome fantasia")
 
-        info_db = ttk.LabelFrame(esq, text="Banco local (SQLite)", padding=8)
-        info_db.grid(row=len(campos_emp) + 1, column=0, columnspan=2, sticky="ew", pady=(16, 0))
+        # Campos curtos lado a lado: CNPJ + Código ERP
+        ttk.Label(esq, text="CNPJ", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=4, padx=(0, 10))
+        linha_cnpj = ttk.Frame(esq, style="Card.TFrame")
+        linha_cnpj.grid(row=2, column=1, sticky="ew", pady=4)
+        linha_cnpj.columnconfigure(0, weight=3)
+        linha_cnpj.columnconfigure(2, weight=2)
+        self.vars["cnpj"] = tk.StringVar(value=str(self.empresa.cnpj))
+        ttk.Entry(linha_cnpj, textvariable=self.vars["cnpj"]).grid(row=0, column=0, sticky="ew")
+        ttk.Label(linha_cnpj, text="Código ERP", style="Card.TLabel").grid(row=0, column=1, sticky="w", padx=(12, 6))
+        self.vars["codigo_empresa_erp"] = tk.StringVar(value=str(self.empresa.codigo_empresa_erp))
+        ttk.Entry(linha_cnpj, textvariable=self.vars["codigo_empresa_erp"], width=12).grid(row=0, column=2, sticky="ew")
+
+        # Campos curtos lado a lado: Cidade + UF
+        ttk.Label(esq, text="Cidade", style="Card.TLabel").grid(row=3, column=0, sticky="w", pady=4, padx=(0, 10))
+        linha_cid = ttk.Frame(esq, style="Card.TFrame")
+        linha_cid.grid(row=3, column=1, sticky="ew", pady=4)
+        linha_cid.columnconfigure(0, weight=1)
+        self.vars["cidade"] = tk.StringVar(value=str(self.empresa.cidade))
+        ttk.Entry(linha_cid, textvariable=self.vars["cidade"]).grid(row=0, column=0, sticky="ew")
+        ttk.Label(linha_cid, text="UF", style="Card.TLabel").grid(row=0, column=1, sticky="w", padx=(12, 6))
+        self.vars["uf"] = tk.StringVar(value=str(self.empresa.uf))
+        ttk.Entry(linha_cid, textvariable=self.vars["uf"], width=5).grid(row=0, column=2, sticky="w")
+
+        # Banco local discreto dentro do mesmo bloco (sem cartão dentro de cartão)
+        ttk.Separator(esq, orient="horizontal").grid(row=4, column=0, columnspan=2, sticky="ew", pady=(12, 8))
+        ttk.Label(esq, text="Banco local", style="CardApoio.TLabel").grid(row=5, column=0, sticky="nw", pady=2, padx=(0, 10))
         ttk.Label(
-            info_db,
-            text=f"{self.banco.caminho}\n{len(k.ORDEM)} cadastros locais (mockup-data) + {len(k.RECURSOS_RETORNO_ERP)} tabelas de retorno do ERP "
-                 "(pedidos_erp, pre_cadastros_erp, notas_fiscais_erp, titulos_erp).",
-            foreground=CINZA_TXT,
+            esq,
+            text=str(self.banco.caminho),
+            style="CardApoio.TLabel",
             justify="left",
-            wraplength=500,
-        ).pack(anchor="w")
+            wraplength=420,
+        ).grid(row=5, column=1, sticky="w", pady=2)
 
+        # Coluna direita: Integração
         self._campo(dir_, 0, "erp_url", "Endereço do ERP")
-        self._campo(dir_, 1, "conector_id", "Código do conector")
 
-        ttk.Label(dir_, text="Modo da API").grid(row=2, column=0, sticky="nw", pady=4, padx=(0, 12))
-        quadro_modo = ttk.Frame(dir_)
+        # Conector + Intervalo automático lado a lado
+        ttk.Label(dir_, text="Conector", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4, padx=(0, 10))
+        linha_con = ttk.Frame(dir_, style="Card.TFrame")
+        linha_con.grid(row=1, column=1, sticky="ew", pady=4)
+        linha_con.columnconfigure(0, weight=1)
+        self.vars["conector_id"] = tk.StringVar(value=str(self.empresa.conector_id))
+        ttk.Entry(linha_con, textvariable=self.vars["conector_id"]).grid(row=0, column=0, sticky="ew")
+        ttk.Label(linha_con, text="Auto (min)", style="Card.TLabel").grid(row=0, column=1, sticky="w", padx=(12, 6))
+        self.vars["intervalo_min"] = tk.StringVar(value=str(self.empresa.intervalo_min))
+        ttk.Entry(linha_con, textvariable=self.vars["intervalo_min"], width=6).grid(row=0, column=2, sticky="w")
+
+        # Modo da API em 1 linha sem corte
+        ttk.Label(dir_, text="Modo da API", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=4, padx=(0, 10))
+        quadro_modo = ttk.Frame(dir_, style="Card.TFrame")
         quadro_modo.grid(row=2, column=1, sticky="ew", pady=4)
         self.var_modo_api = tk.StringVar(value=self.empresa.modo_api)
         ttk.Radiobutton(
             quadro_modo,
-            text="API REST (/v1) — padrão (Lotes + Unitário + Mão dupla)",
+            text="API REST (/v1)",
             value=config.MODO_REST_V1,
             variable=self.var_modo_api,
+            style="Card.TRadiobutton",
             command=self._atualizar_cabecalhos_modo,
-        ).pack(anchor="w")
+        ).pack(side="left", padx=(0, 16))
         ttk.Radiobutton(
             quadro_modo,
-            text="Legado (/v1/entrada — transição · somente lotes)",
+            text="Legado (/v1/entrada)",
             value=config.MODO_ENTRADA_LEGADO,
             variable=self.var_modo_api,
+            style="Card.TRadiobutton",
             command=self._atualizar_cabecalhos_modo,
-        ).pack(anchor="w")
+        ).pack(side="left")
 
-        self._campo(dir_, 3, "intervalo_min", "Envio automático a cada (min)")
-        self._campo(dir_, 4, "pasta_mockup", "Pasta dos CSV (vazio = mockup-data)")
-        self._campo(dir_, 5, "pasta_bap_central", "Pasta BAP Central (atualização 1 clique)")
-        self._campo(dir_, 6, "repo_bap_central", "Repositório Git BAP Central (clone/pull)")
+        self._campo(dir_, 3, "pasta_mockup", "Pasta dos CSV")
+        self._campo(dir_, 4, "pasta_bap_central", "Pasta BAP Central")
+        self._campo(dir_, 5, "repo_bap_central", "Repo Git BAP Central")
 
-        ttk.Label(dir_, text="Nova chave da API").grid(row=7, column=0, sticky="w", pady=4, padx=(0, 12))
+        # Nova chave + Chave guardada lado a lado
+        ttk.Label(dir_, text="Nova chave", style="Card.TLabel").grid(row=6, column=0, sticky="w", pady=4, padx=(0, 10))
+        linha_chave = ttk.Frame(dir_, style="Card.TFrame")
+        linha_chave.grid(row=6, column=1, sticky="ew", pady=4)
+        linha_chave.columnconfigure(0, weight=1)
         self.var_chave = tk.StringVar()
-        ttk.Entry(dir_, textvariable=self.var_chave, show="•").grid(row=7, column=1, sticky="ew", pady=4)
-
-        ttk.Label(dir_, text="Chave guardada").grid(row=8, column=0, sticky="w", pady=4, padx=(0, 12))
+        ttk.Entry(linha_chave, textvariable=self.var_chave, show="•").grid(row=0, column=0, sticky="ew")
         self.lbl_chave = ttk.Label(
-            dir_,
+            linha_chave,
             text=self._texto_chave_guardada(),
-            foreground=AZUL,
+            background=BRANCO,
+            foreground=AZUL_NOITE,
             font=("Consolas", 9, "bold"),
         )
-        self.lbl_chave.grid(row=8, column=1, sticky="w", pady=4)
+        self.lbl_chave.grid(row=0, column=1, sticky="e", padx=(10, 0))
 
-        self.lbl_cabecalhos_info = ttk.Label(
-            dir_,
-            text="",
-            foreground=CINZA_TXT,
-            wraplength=500,
-            justify="left",
-        )
-        self.lbl_cabecalhos_info.grid(row=9, column=0, columnspan=2, sticky="ew", pady=(10, 0))
-
-        faixa_seg = ttk.Frame(f)
-        faixa_seg.pack(fill="x", pady=(8, 6))
         ttk.Label(
-            faixa_seg,
-            text="Segurança (Regra 1): a chave fica somente no Gerenciador de Credenciais do Windows (keyring), "
-                 "nunca em empresa.json, log ou erro. A tela exibe só os 8 primeiros caracteres.",
-            foreground=CINZA_TXT,
-        ).pack(side="left")
+            dir_,
+            text="Chave protegida no cofre do Windows (exibe só os 8 primeiros caracteres).",
+            style="CardApoio.TLabel",
+            justify="left",
+            wraplength=540,
+        ).grid(row=7, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
+        # Espaçador flexível para manter os cartões na altura justa e o rodapé fixo embaixo
+        ttk.Frame(f).pack(fill="both", expand=True)
 
         # Barra única no rodapé (ação principal à esquerda, destrutiva à direita)
         rodape = ttk.Frame(f)
-        rodape.pack(fill="x", pady=(4, 0))
-        ttk.Button(rodape, text="Salvar configurações", command=self._salvar_empresa).pack(side="left")
-        ttk.Button(rodape, text="Escolher pasta dos CSV…", command=self._escolher_pasta).pack(side="left", padx=6)
-        ttk.Button(rodape, text="Escolher pasta BAP Central…", command=self._escolher_pasta_bap_central).pack(side="left", padx=6)
-        ttk.Button(rodape, text="Limpar chave do cofre", command=self._limpar_chave).pack(side="right")
+        rodape.pack(fill="x", pady=(8, 0))
+        ttk.Button(rodape, text="Salvar configurações", style="Primary.TButton", command=self._salvar_empresa).pack(side="left")
+        ttk.Button(rodape, text="Pasta CSV…", command=self._escolher_pasta).pack(side="left", padx=6)
+        ttk.Button(rodape, text="Pasta BAP Central…", command=self._escolher_pasta_bap_central).pack(side="left")
+        ttk.Button(rodape, text="Limpar chave", style="Danger.TButton", command=self._limpar_chave).pack(side="right")
 
     def _texto_chave_guardada(self) -> str:
         return config.prefixo(config.ler_chave(self.empresa.conector_id))
 
     def _campo(self, f, linha: int, nome: str, rotulo: str) -> None:
-        ttk.Label(f, text=rotulo).grid(row=linha, column=0, sticky="w", pady=4, padx=(0, 12))
+        ttk.Label(f, text=rotulo, style="Card.TLabel").grid(row=linha, column=0, sticky="w", pady=4, padx=(0, 10))
         v = tk.StringVar(value=str(getattr(self.empresa, nome)))
         self.vars[nome] = v
         ttk.Entry(f, textvariable=v).grid(row=linha, column=1, sticky="ew", pady=4)
@@ -250,23 +390,11 @@ class App(tk.Tk):
         modo = self.var_modo_api.get() if hasattr(self, "var_modo_api") else self.empresa.modo_api
         rot_modo = "API REST (/v1)" if modo == config.MODO_REST_V1 else "Legado (/v1/entrada)"
         conector = self.vars["conector_id"].get().strip() if hasattr(self, "vars") and "conector_id" in self.vars else self.empresa.conector_id
-        pref = config.prefixo(config.ler_chave(conector or self.empresa.conector_id))
-
-        if hasattr(self, "lbl_contrato_badge"):
-            self.lbl_contrato_badge.config(text=f"Contrato oficial: ADR 0027 · Modo {rot_modo}")
-        if hasattr(self, "lbl_cabecalhos_info"):
-            self.lbl_cabecalhos_info.config(
-                text=f"Cabeçalhos enviados: Authorization: Bearer <chave> · X-Macuxi-Conector-Id: {conector or self.empresa.conector_id} · Idempotency-Key (escritas e lotes)."
-            )
         if hasattr(self, "lbl_modo_badge"):
-            self.lbl_modo_badge.config(text=f"Modo: {rot_modo}")
-        if hasattr(self, "lbl_conector_badge"):
-            self.lbl_conector_badge.config(text=f"Conector: {conector or self.empresa.conector_id}")
-        if hasattr(self, "lbl_chave_badge"):
-            self.lbl_chave_badge.config(text=f"Chave: {pref}")
-        if hasattr(self, "lbl_auto_info"):
-            estado_auto = "ligado" if self.automatico else "desligado"
-            self.lbl_auto_info.config(text=f"Envio automático: {estado_auto} (intervalo: {self.empresa.intervalo_min} min)")
+            self.lbl_modo_badge.config(text=f"Modo: {rot_modo}  ·  Conector: {conector or self.empresa.conector_id}")
+        if hasattr(self, "bt_auto"):
+            intervalo = self.vars["intervalo_min"].get().strip() if hasattr(self, "vars") and "intervalo_min" in self.vars else str(self.empresa.intervalo_min)
+            self.bt_auto.config(text=f"Parar auto ({intervalo}m)" if self.automatico else f"Auto ({intervalo}m)")
 
     def _salvar_empresa(self) -> None:
         for nome, v in self.vars.items():
@@ -306,14 +434,27 @@ class App(tk.Tk):
 
     # ------------------------------------------------------------------------------------------------------- Dados
     def _rotulo_combo_cad(self, cad: str) -> str:
-        return f"{k.ROTULOS[cad]} (/v1/{k.RECURSO_REST[cad]})"
+        return k.ROTULOS[cad]
+
+    def _largura_coluna_dados(self, col: str) -> int:
+        if col in ("ativo", "uf"):
+            return 56
+        if col in ("serie", "parcela", "total_parcelas", "crt", "unidade", "conta_como_real"):
+            return 78
+        if col in ("codigo", "sku", "ncm", "cest", "status", "ambiente"):
+            return 108
+        if col in ("external_id", "documento", "cnpj", "cpf", "numero", "numero_erp", "telefone"):
+            return 140
+        if any(p in col for p in ("razao_social", "nome", "descricao", "endereco", "logradouro", "arvore_catalogo", "observacao", "chave")):
+            return 210
+        return 135
 
     def _montar_dados(self) -> None:
         f = self.aba_dados
         # Topo exclusivo para navegação de grupo, tabela e busca (sem botões de ação no topo)
         barra_grupo = ttk.Frame(f)
-        barra_grupo.pack(fill="x", pady=(0, 4))
-        ttk.Label(barra_grupo, text="Grupo:").pack(side="left", padx=(0, 6))
+        barra_grupo.pack(fill="x", pady=(0, 6))
+        ttk.Label(barra_grupo, text="Grupo:", style="Sec.TLabel").pack(side="left", padx=(0, 6))
         self.var_grupo = tk.StringVar(value="locais")
         self.rb_locais = ttk.Radiobutton(
             barra_grupo, text=f"Cadastros locais ({len(k.ORDEM)})", value="locais", variable=self.var_grupo,
@@ -321,7 +462,7 @@ class App(tk.Tk):
         )
         self.rb_locais.pack(side="left", padx=(0, 8))
         ttk.Separator(barra_grupo, orient="vertical").pack(side="left", fill="y", padx=6, pady=2)
-        ttk.Label(barra_grupo, text="Recebidos do ERP:", foreground=AZUL).pack(side="left", padx=(0, 6))
+        ttk.Label(barra_grupo, text="Recebidos do ERP:", style="Sec.TLabel").pack(side="left", padx=(0, 6))
         self.rb_pedidos = ttk.Radiobutton(
             barra_grupo, text="Pedidos (0)", value="pedidos_erp", variable=self.var_grupo,
             command=self._ao_trocar_grupo,
@@ -342,29 +483,29 @@ class App(tk.Tk):
             command=self._ao_trocar_grupo,
         )
         self.rb_titulos.pack(side="left", padx=4)
-        ttk.Label(barra_grupo, text="Duplo clique abre edição/detalhe", foreground=CINZA_TXT).pack(side="right")
 
-        topo = ttk.Frame(f)
-        topo.pack(fill="x", pady=(0, 6))
-        ttk.Label(topo, text="Tabela:").pack(side="left")
+        self.topo_dados = ttk.Frame(f)
+        self.topo_dados.pack(fill="x", pady=(0, 6))
+        self.lbl_tabela = ttk.Label(self.topo_dados, text="Tabela:")
+        self.lbl_tabela.pack(side="left")
         self.var_cad = tk.StringVar(value=self._rotulo_combo_cad(k.ORDEM[0]))
         self.cb_cad = ttk.Combobox(
-            topo,
+            self.topo_dados,
             textvariable=self.var_cad,
             values=[self._rotulo_combo_cad(c) for c in k.ORDEM],
             state="readonly",
-            width=36,
+            width=24,
         )
         self.cb_cad.pack(side="left", padx=6)
         self.cb_cad.bind("<<ComboboxSelected>>", lambda _e: self._listar())
-        self.lbl_total = ttk.Label(topo, text="", foreground=VERDE)
+        self.lbl_total = ttk.Label(self.topo_dados, text="", style="Sec.TLabel")
         self.lbl_total.pack(side="left", padx=(8, 0))
 
         self.var_busca = tk.StringVar()
-        e = ttk.Entry(topo, textvariable=self.var_busca, width=32)
+        e = ttk.Entry(self.topo_dados, textvariable=self.var_busca, width=32)
         e.pack(side="right")
         e.bind("<Return>", lambda _e: self._listar())
-        ttk.Label(topo, text="Buscar:").pack(side="right", padx=(12, 6))
+        ttk.Label(self.topo_dados, text="Buscar:").pack(side="right", padx=(12, 6))
 
         quadro = ttk.Frame(f)
         quadro.pack(fill="both", expand=True)
@@ -380,33 +521,33 @@ class App(tk.Tk):
         self.grade.bind("<Double-1>", lambda _e: self._editar())
         self.grade.bind("<<TreeviewSelect>>", lambda _e: self._atualizar_contexto_dados())
 
-        # Faixa contextual acima do rodapé
+        # Faixa contextual enxuta acima do rodapé
         ctx = ttk.Frame(f)
         ctx.pack(fill="x", pady=(6, 4))
-        self.lbl_contexto = ttk.Label(ctx, text="", foreground=AZUL)
+        self.lbl_contexto = ttk.Label(ctx, text="", style="Ctx.TLabel")
         self.lbl_contexto.pack(side="left")
 
-        # Barra única no rodapé (ações à esquerda, destrutivas à direita)
+        # Barra única no rodapé (rótulos curtos para zero corte até 980 px; destrutivos à direita)
         rodape = ttk.Frame(f)
         rodape.pack(fill="x", pady=(2, 0))
-        self.bt_novo = ttk.Button(rodape, text="Novo (POST)", command=self._novo)
+        self.bt_novo = ttk.Button(rodape, text="+ Novo", style="Primary.TButton", command=self._novo)
         self.bt_novo.pack(side="left")
-        self.bt_editar = ttk.Button(rodape, text="Editar (PATCH)", command=self._editar)
-        self.bt_editar.pack(side="left", padx=4)
-        self.bt_enviar_unitario = ttk.Button(rodape, text="Enviar só este registro (PUT)", command=self._enviar_unitario)
-        self.bt_enviar_unitario.pack(side="left", padx=4)
+        self.bt_editar = ttk.Button(rodape, text="Editar", command=self._editar)
+        self.bt_editar.pack(side="left", padx=(6, 0))
+        self.bt_enviar_unitario = ttk.Button(rodape, text="Enviar item", command=self._enviar_unitario)
+        self.bt_enviar_unitario.pack(side="left", padx=(6, 0))
         self.bt_conferir = ttk.Button(rodape, text="Conferir", command=self._conferir)
-        self.bt_conferir.pack(side="left", padx=4)
-        self.bt_importar = ttk.Button(rodape, text="Importar pasta CSV", command=self._importar_pasta)
-        self.bt_importar.pack(side="left", padx=4)
+        self.bt_conferir.pack(side="left", padx=(6, 0))
+        self.bt_importar = ttk.Button(rodape, text="Importar CSV", command=self._importar_pasta)
+        self.bt_importar.pack(side="left", padx=(6, 0))
         self.bt_exportar = ttk.Button(rodape, text="Exportar CSV", command=self._exportar)
-        self.bt_exportar.pack(side="left", padx=4)
-        self.bt_abrir_ep = ttk.Button(rodape, text="Simular endpoints", command=self._abrir_na_aba_endpoints)
-        self.bt_abrir_ep.pack(side="left", padx=4)
+        self.bt_exportar.pack(side="left", padx=(6, 0))
+        self.bt_abrir_ep = ttk.Button(rodape, text="Endpoints", command=self._abrir_na_aba_endpoints)
+        self.bt_abrir_ep.pack(side="left", padx=(6, 0))
 
-        self.bt_excluir = ttk.Button(rodape, text="Excluir local", command=self._excluir)
-        self.bt_excluir.pack(side="right", padx=(4, 0))
-        self.bt_inativar = ttk.Button(rodape, text="Inativar (DELETE)", command=self._inativar)
+        self.bt_excluir = ttk.Button(rodape, text="Excluir", style="Danger.TButton", command=self._excluir)
+        self.bt_excluir.pack(side="right", padx=(6, 0))
+        self.bt_inativar = ttk.Button(rodape, text="Inativar", style="Danger.TButton", command=self._inativar)
         self.bt_inativar.pack(side="right")
 
         self._atualizar_contadores_recebidos()
@@ -444,38 +585,45 @@ class App(tk.Tk):
         self.cb_cad.state(["!disabled"] if eh_local else ["disabled"])
 
         if eh_local:
+            if self.lbl_tabela.winfo_manager() != "pack":
+                self.lbl_tabela.pack(side="left", before=self.lbl_total)
+                self.cb_cad.pack(side="left", padx=6, before=self.lbl_total)
             for bt in (self.bt_novo, self.bt_editar, self.bt_enviar_unitario, self.bt_conferir,
                        self.bt_importar, self.bt_exportar, self.bt_inativar, self.bt_excluir, self.bt_abrir_ep):
                 bt.state(["!disabled"])
-            self.bt_editar.config(text="Editar (PATCH)")
-            self.bt_inativar.config(text="Inativar (DELETE)")
-            self.bt_abrir_ep.config(text="Simular endpoints")
-        elif eh_notas:
-            # RN-INF-19: Notas fiscais são estritamente somente leitura
-            for bt in (self.bt_novo, self.bt_editar, self.bt_enviar_unitario, self.bt_conferir,
-                       self.bt_importar, self.bt_exportar, self.bt_inativar, self.bt_excluir):
-                bt.state(["disabled"])
-            self.bt_abrir_ep.state(["!disabled"])
-            self.bt_abrir_ep.config(text="Consultar XML / DANFE / Eventos")
+            self.bt_editar.config(text="Editar")
+            self.bt_inativar.config(text="Inativar")
+            self.bt_abrir_ep.config(text="Endpoints")
         else:
-            for bt in (self.bt_novo, self.bt_enviar_unitario, self.bt_conferir,
-                       self.bt_importar, self.bt_exportar, self.bt_excluir):
-                bt.state(["disabled"])
-            self.bt_editar.state(["!disabled"])
-            self.bt_editar.config(text="Ver detalhe")
-            self.bt_abrir_ep.state(["!disabled"])
-            if eh_pedidos:
-                self.bt_inativar.state(["!disabled"])
-                self.bt_inativar.config(text="Cancelar pedido")
-                self.bt_abrir_ep.config(text="Endpoints de Pedidos")
-            elif eh_titulos:
-                self.bt_inativar.state(["!disabled"])
-                self.bt_inativar.config(text="Cancelar título (DELETE)")
-                self.bt_abrir_ep.config(text="Endpoints de Títulos / Baixas")
+            if self.lbl_tabela.winfo_manager() == "pack":
+                self.lbl_tabela.pack_forget()
+                self.cb_cad.pack_forget()
+            if eh_notas:
+                # RN-INF-19: Notas fiscais são estritamente somente leitura
+                for bt in (self.bt_novo, self.bt_editar, self.bt_enviar_unitario, self.bt_conferir,
+                           self.bt_importar, self.bt_exportar, self.bt_inativar, self.bt_excluir):
+                    bt.state(["disabled"])
+                self.bt_abrir_ep.state(["!disabled"])
+                self.bt_abrir_ep.config(text="XML / DANFE")
             else:
-                self.bt_inativar.state(["disabled"])
-                self.bt_inativar.config(text="Inativar (DELETE)")
-                self.bt_abrir_ep.config(text="Endpoints de Pré-cadastros")
+                for bt in (self.bt_novo, self.bt_enviar_unitario, self.bt_conferir,
+                           self.bt_importar, self.bt_exportar, self.bt_excluir):
+                    bt.state(["disabled"])
+                self.bt_editar.state(["!disabled"])
+                self.bt_editar.config(text="Ver detalhe")
+                self.bt_abrir_ep.state(["!disabled"])
+                if eh_pedidos:
+                    self.bt_inativar.state(["!disabled"])
+                    self.bt_inativar.config(text="Cancelar pedido")
+                    self.bt_abrir_ep.config(text="Endpoints")
+                elif eh_titulos:
+                    self.bt_inativar.state(["!disabled"])
+                    self.bt_inativar.config(text="Cancelar título")
+                    self.bt_abrir_ep.config(text="Endpoints")
+                else:
+                    self.bt_inativar.state(["disabled"])
+                    self.bt_inativar.config(text="Inativar")
+                    self.bt_abrir_ep.config(text="Endpoints")
 
     def _cad(self) -> str:
         val = self.var_cad.get()
@@ -495,25 +643,23 @@ class App(tk.Tk):
             self.grade["columns"] = cols
             for c in cols:
                 self.grade.heading(c, text=c)
-                self.grade.column(c, width=150 if c not in ("ativo",) else 55, stretch=False)
+                self.grade.column(c, width=self._largura_coluna_dados(c), stretch=False)
             linhas = self.banco.linhas(cad, self.var_busca.get().strip(), 1000)
             for ln in linhas:
                 self.grade.insert("", "end", iid=ln["external_id"], values=[k.valor_exibido(c, ln.get(c)) for c in cols])
             total = self.banco.contar(cad)
-            self.lbl_total.config(text=f"{k.ROTULOS[cad]}: {total} registro(s)" + (f" · mostrando {len(linhas)}" if len(linhas) < total else ""))
+            self.lbl_total.config(text=f"{total} registro(s)" + (f" · mostrando {len(linhas)}" if len(linhas) < total else ""))
         else:
             cols = k.COLUNAS_RETORNO[grupo]
             self.grade["columns"] = cols
             for c in cols:
                 self.grade.heading(c, text=c)
-                self.grade.column(c, width=150 if c not in ("serie", "conta_como_real") else 90, stretch=False)
+                self.grade.column(c, width=self._largura_coluna_dados(c), stretch=False)
             linhas = self.banco.listar_recebidos(grupo, self.var_busca.get().strip(), 1000)
             for ln in linhas:
                 self.grade.insert("", "end", iid=str(ln["id"]), values=[k.valor_exibido(c, ln.get(c)) for c in cols])
             total = self.banco.contar_recebidos(grupo)
-            rec = k.TABELA_PARA_RECURSO_RETORNO[grupo]
-            rot = str(k.RECURSOS_RETORNO_ERP[rec]["rotulo"])
-            self.lbl_total.config(text=f"{rot}: {total} registro(s)" + (f" · mostrando {len(linhas)}" if len(linhas) < total else ""))
+            self.lbl_total.config(text=f"{total} registro(s)" + (f" · mostrando {len(linhas)}" if len(linhas) < total else ""))
 
         self._atualizar_contexto_dados()
 
@@ -524,24 +670,24 @@ class App(tk.Tk):
         sel = self.grade.selection()
         if grupo == "notas_fiscais_erp":
             if sel:
-                self.lbl_contexto.config(text=f"Nota fiscal {sel[0]} · Somente leitura (escrita desabilitada, RN-INF-19): GET /v1/notas-fiscais/{sel[0]}")
+                self.lbl_contexto.config(text=f"Somente leitura (RN-INF-19) · GET /v1/notas-fiscais/{sel[0]}")
             else:
-                self.lbl_contexto.config(text="Notas fiscais (ERP): somente leitura (escrita desabilitada, RN-INF-19) · GET /v1/notas-fiscais")
+                self.lbl_contexto.config(text="Somente leitura (RN-INF-19) · GET /v1/notas-fiscais")
             return
         if grupo != "locais":
             rec = k.TABELA_PARA_RECURSO_RETORNO[grupo]
             if sel:
-                self.lbl_contexto.config(text=f"Selecionado: {sel[0]} → Endpoint ERP: GET /v1/{rec}/{sel[0]}")
+                self.lbl_contexto.config(text=f"{sel[0]} · GET /v1/{rec}/{sel[0]}")
             else:
-                self.lbl_contexto.config(text=f"Recebidos do ERP · Endpoint: GET /v1/{rec}")
+                self.lbl_contexto.config(text=f"GET /v1/{rec}")
             return
         cad = self._cad()
         if sel:
             ext = sel[0]
             ep_url = f"/v1{k.caminho_unitario(cad, ext)}"
-            self.lbl_contexto.config(text=f"Selecionado: {ext} → Endpoint unitário (RN-INF-24): PUT / PATCH / DELETE {ep_url}")
+            self.lbl_contexto.config(text=f"{ext} · {ep_url}")
         else:
-            self.lbl_contexto.config(text=f"Cadastro: {k.ROTULOS[cad]} · Endpoint REST: /v1/{k.RECURSO_REST[cad]}")
+            self.lbl_contexto.config(text=f"/v1/{k.RECURSO_REST[cad]}")
 
     def _selecionado(self) -> dict | None:
         sel = self.grade.selection()
@@ -577,11 +723,25 @@ class App(tk.Tk):
             linhas_txt.append("\nNota fiscal autorizada é imutável (RN-INF-19 · somente leitura).")
         messagebox.showinfo(f"Detalhe · {rot}", "\n".join(linhas_txt))
 
+    def _dica_formulario(self, cols_form: list[str]) -> str:
+        partes = ["Booleanos: 1/0"]
+        if any("cents" in c for c in cols_form):
+            partes.append("Valores em centavos (2899 = R$ 28,99)")
+        if any("data" in c or "validade" in c or "vencimento" in c for c in cols_form):
+            partes.append("Datas: AAAA-MM-DD")
+        if any("codigo_uf" in c or "codigo_municipio" in c for c in cols_form):
+            partes.append("IBGE: UF (2d) + município (7d)")
+        if any(c in ("categorias_liberadas", "formas_pagamento", "prazos_pagamento", "arvore_catalogo") for c in cols_form):
+            partes.append("Listas separadas por |")
+        return " · ".join(partes)
+
     def _formulario(self, linha: dict, novo: bool) -> None:
         cad = self._cad()
         jan = tk.Toplevel(self)
         jan.title(("Novo · " if novo else "Editar · ") + k.ROTULOS[cad])
+        jan.configure(bg=PEROLA)
         jan.transient(self)
+        jan.bind("<Escape>", lambda _e: jan.destroy())
         corpo = ttk.Frame(jan, padding=12)
         corpo.pack(fill="both", expand=True)
         vs: dict[str, tk.StringVar] = {}
@@ -603,12 +763,13 @@ class App(tk.Tk):
             if c == "external_id" and not novo:
                 ent.state(["disabled"])
         linha_base = linhas_por_col + 1
-        dica = "Booleanos: 1/0 · Listas: BOLETO|PIX · Datas: AAAA-MM-DD · Valores em centavos (2899 = R$ 28,99) · IBGE: codigo_uf (2d) + codigo_municipio (7d)"
-        ttk.Label(corpo, text=dica, foreground=CINZA_TXT).grid(row=linha_base, column=0, columnspan=colspan_total, sticky="w", pady=(8, 0))
+        ttk.Label(corpo, text=self._dica_formulario(cols_form), style="Apoio.TLabel").grid(
+            row=linha_base, column=0, columnspan=colspan_total, sticky="w", pady=(8, 0)
+        )
         var_enviar = tk.BooleanVar(value=False)
         chk = ttk.Checkbutton(
             corpo,
-            text="Enviar também via API REST agora (" + ("POST" if novo else "PATCH") + ")",
+            text="Enviar também ao ERP agora",
             variable=var_enviar,
         )
         chk.grid(row=linha_base + 1, column=0, columnspan=colspan_total, sticky="w", pady=(4, 0))
@@ -631,7 +792,12 @@ class App(tk.Tk):
                 elif campos_alt:
                     self._executar_unitario_patch(cad, dados["external_id"], dados, campos_alt)
 
-        ttk.Button(corpo, text="Gravar", command=gravar).grid(row=linha_base + 2, column=colspan_total - 1, sticky="e", pady=10)
+        ttk.Button(corpo, text="Gravar", style="Primary.TButton", command=gravar).grid(
+            row=linha_base + 2, column=0, sticky="w", pady=(10, 0)
+        )
+        ttk.Button(corpo, text="Cancelar", command=jan.destroy).grid(
+            row=linha_base + 2, column=1, sticky="w", padx=(6, 0), pady=(10, 0)
+        )
 
     def _executar_unitario_post(self, cad: str, dados: dict) -> None:
         cli = self._cliente(exigir_rest=True)
@@ -843,44 +1009,35 @@ class App(tk.Tk):
     # ------------------------------------------------------------------------------------------------------- Integração
     def _montar_integracao(self) -> None:
         f = self.aba_integ
-        topo = ttk.Frame(f)
-        topo.pack(fill="x", pady=(0, 8))
-        self.lbl_titulo_integ = ttk.Label(topo, text="Integração com o Macuxi ERP", style="Titulo.TLabel")
-        self.lbl_titulo_integ.pack(side="left")
 
-        badges = ttk.Frame(topo)
-        badges.pack(side="right")
-        self.lbl_modo_badge = ttk.Label(badges, text="", style="Badge.TLabel")
-        self.lbl_modo_badge.pack(side="left", padx=6)
-        self.lbl_conector_badge = ttk.Label(badges, text="", foreground=CINZA_TXT)
-        self.lbl_conector_badge.pack(side="left", padx=6)
-        self.lbl_chave_badge = ttk.Label(badges, text="", font=("Consolas", 9, "bold"), foreground=AZUL)
-        self.lbl_chave_badge.pack(side="left", padx=(6, 0))
-
-        # Painel duplo superior: Quadro de permissões (esq) + Caixa amigável HTTP 403 (dir)
+        # Painel duplo superior: Permissões da chave (esq) + Bloqueios HTTP 403 (dir)
         superior = ttk.Frame(f)
         superior.pack(fill="x", pady=(0, 8))
         superior.columnconfigure(0, weight=3)
         superior.columnconfigure(1, weight=2)
 
-        q_perm = ttk.LabelFrame(superior, text="Quadro de permissões da chave", padding=8)
+        q_perm = ttk.LabelFrame(superior, text="Permissões da chave", padding=10)
         q_perm.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
         total_rec = len(k.RECURSOS_CADASTROS_REST) + len(k.RECURSOS_RETORNO_ERP)
-        self.lbl_resumo_perm = ttk.Label(q_perm, text=f"Clique em 'Testar conexão e permissões' para consultar os {total_rec} recursos.", foreground=CINZA_TXT)
-        self.lbl_resumo_perm.pack(anchor="w", pady=(0, 4))
+        self.lbl_resumo_perm = ttk.Label(
+            q_perm,
+            text=f"Clique em 'Testar conexão' para consultar os {total_rec} recursos.",
+            style="CardApoio.TLabel",
+        )
+        self.lbl_resumo_perm.pack(anchor="w", pady=(0, 6))
 
-        wrap_perm = ttk.Frame(q_perm)
+        wrap_perm = ttk.Frame(q_perm, style="Card.TFrame")
         wrap_perm.pack(fill="both", expand=True)
         cols_p = ("recurso", "tipo", "ler", "situacao")
-        self.grade_perm = ttk.Treeview(wrap_perm, columns=cols_p, show="headings", height=7, selectmode="browse")
-        for col, tit, larg in [
-            ("recurso", "Recurso REST", 165),
-            ("tipo", "Tipo", 90),
-            ("ler", "Leitura", 55),
-            ("situacao", "Situação no teste", 220),
+        self.grade_perm = ttk.Treeview(wrap_perm, columns=cols_p, show="headings", height=5, selectmode="browse")
+        for col, tit, larg, anc in [
+            ("recurso", "Recurso REST", 168, "w"),
+            ("tipo", "Tipo", 112, "w"),
+            ("ler", "OK", 46, "center"),
+            ("situacao", "Situação no teste", 220, "w"),
         ]:
             self.grade_perm.heading(col, text=tit)
-            self.grade_perm.column(col, width=larg, stretch=(col == "situacao"))
+            self.grade_perm.column(col, width=larg, anchor=anc, stretch=(col == "situacao"))
         self.grade_perm.tag_configure("ok", foreground=VERDE)
         self.grade_perm.tag_configure("erro", foreground=VERMELHO)
         sp = ttk.Scrollbar(wrap_perm, orient="vertical", command=self.grade_perm.yview)
@@ -888,75 +1045,138 @@ class App(tk.Tk):
         self.grade_perm.pack(side="left", fill="both", expand=True)
         sp.pack(side="right", fill="y")
 
-        self.quadro_403 = ttk.LabelFrame(superior, text="Diagnóstico de permissão (HTTP 403)", padding=8)
+        self.quadro_403 = ttk.LabelFrame(superior, text="Bloqueios de permissão (HTTP 403)", padding=10)
         self.quadro_403.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
-        self.lbl_403_titulo = ttk.Label(self.quadro_403, text="Nenhum bloqueio HTTP 403 nesta sessão.", style="OkTitulo.TLabel", wraplength=400)
-        self.lbl_403_titulo.pack(anchor="w")
-        self.lbl_403_endpoint = ttk.Label(self.quadro_403, text="", wraplength=400)
-        self.lbl_403_endpoint.pack(anchor="w", pady=(4, 0))
-        self.lbl_403_escopo = ttk.Label(self.quadro_403, text="", font=("Consolas", 9, "bold"), foreground=VERMELHO, wraplength=400)
-        self.lbl_403_escopo.pack(anchor="w", pady=(2, 0))
-        self.lbl_403_passos = ttk.Label(self.quadro_403, text="", justify="left", wraplength=400)
-        self.lbl_403_passos.pack(anchor="w", pady=(6, 0))
-        self.lbl_403_reqid = ttk.Label(self.quadro_403, text="", foreground=CINZA_TXT, wraplength=400)
-        self.lbl_403_reqid.pack(anchor="w", pady=(6, 0))
-        ttk.Label(
+        self.lbl_403_titulo = ttk.Label(
             self.quadro_403,
-            text="Segurança (Regra 1): nenhum valor da chave nem corpo da requisição é exibido ou gravado.",
-            foreground=CINZA_TXT,
-            wraplength=400,
-        ).pack(anchor="w", side="bottom", pady=(6, 0))
+            text="Nenhum bloqueio HTTP 403 nesta sessão.",
+            style="OkTitulo.TLabel",
+            wraplength=390,
+        )
+        self.lbl_403_titulo.pack(anchor="w")
+        self.lbl_403_endpoint = ttk.Label(self.quadro_403, text="", style="Card.TLabel", wraplength=390)
+        self.lbl_403_endpoint.pack(anchor="w", pady=(4, 0))
+        self.lbl_403_escopo = ttk.Label(
+            self.quadro_403,
+            text="",
+            background=BRANCO,
+            font=("Consolas", 9, "bold"),
+            foreground=VERMELHO,
+            wraplength=390,
+        )
+        self.lbl_403_escopo.pack(anchor="w", pady=(2, 0))
+        self.lbl_403_passos = ttk.Label(self.quadro_403, text="", style="Card.TLabel", justify="left", wraplength=390)
+        self.lbl_403_passos.pack(anchor="w", pady=(6, 0))
+        self.lbl_403_reqid = ttk.Label(self.quadro_403, text="", style="CardApoio.TLabel", wraplength=390)
+        self.lbl_403_reqid.pack(anchor="w", pady=(6, 0))
 
-        linha_estado = ttk.Frame(f)
-        linha_estado.pack(fill="x", pady=(0, 2))
-        self.lbl_estado = ttk.Label(linha_estado, text="Estado: parado.")
-        self.lbl_estado.pack(side="left")
-
+        # Faixa horizontal única de opções da carga BAP Central + estado curto
         linha_opcoes = ttk.Frame(f)
-        linha_opcoes.pack(fill="x", pady=(0, 4))
+        linha_opcoes.pack(fill="x", pady=(0, 6))
         self.var_zerar_bap = tk.BooleanVar(value=False)
-        ttk.Checkbutton(
+        self.chk_zerar_bap = ttk.Checkbutton(
             linha_opcoes,
-            text="Zerar banco local antes de importar da BAP Central",
+            text="Zerar banco local",
             variable=self.var_zerar_bap,
-        ).pack(side="left")
-        self.lbl_auto_info = ttk.Label(linha_opcoes, text="", foreground=CINZA_TXT)
-        self.lbl_auto_info.pack(side="right")
+        )
+        self.chk_zerar_bap.pack(side="left")
 
-        quadro_log = ttk.Frame(f)
-        quadro_log.pack(fill="both", expand=True, pady=(0, 8))
-        self.txt = tk.Text(quadro_log, height=12, wrap="word", state="disabled", font=("Consolas", 10))
+        self.var_carga_completa_bap = tk.BooleanVar(value=False)
+        self.chk_carga_completa_bap = ttk.Checkbutton(
+            linha_opcoes,
+            text="Carga completa (inativa antigos no ERP)",
+            variable=self.var_carga_completa_bap,
+            command=self._ao_alternar_carga_completa,
+        )
+        self.chk_carga_completa_bap.pack(side="left", padx=(18, 0))
+
+        self.lbl_estado = ttk.Label(linha_opcoes, text="Parado", style="Sec.TLabel")
+        self.lbl_estado.pack(side="right")
+
+        # Aviso condicional em âmbar (só visível quando Carga completa está marcada)
+        self.faixa_aviso_completa = tk.Frame(
+            f, bg=AMBAR_BG, highlightbackground=AMBAR, highlightthickness=1
+        )
+        tk.Label(
+            self.faixa_aviso_completa,
+            text="⚠ Carga completa ativa: registros que não estiverem na BAP Central serão inativados no ERP (sujeito à trava de 30%).",
+            bg=AMBAR_BG,
+            fg=AMBAR,
+            font=("Segoe UI", 9, "bold"),
+            anchor="w",
+            padx=10,
+            pady=5,
+        ).pack(fill="x")
+
+        self.quadro_log = ttk.Frame(f)
+        self.quadro_log.pack(fill="both", expand=True, pady=(0, 8))
+        self.txt = tk.Text(
+            self.quadro_log,
+            height=12,
+            wrap="word",
+            state="disabled",
+            font=("Consolas", 10),
+            bg=BRANCO,
+            fg=GRAFITE,
+            relief="solid",
+            bd=1,
+            highlightthickness=0,
+            padx=8,
+            pady=6,
+        )
         self.txt.tag_configure("erro", foreground=VERMELHO)
-        slog = ttk.Scrollbar(quadro_log, orient="vertical", command=self.txt.yview)
+        slog = ttk.Scrollbar(self.quadro_log, orient="vertical", command=self.txt.yview)
         self.txt.configure(yscrollcommand=slog.set)
         self.txt.pack(side="left", fill="both", expand=True)
         slog.pack(side="right", fill="y")
 
-        # Barra única no rodapé (todos os botões juntos e sem corte)
+        # Barra única no rodapé (ação principal à esquerda, Parar à direita)
         rodape = ttk.Frame(f)
         rodape.pack(fill="x")
         self.bt_bap_central = ttk.Button(
             rodape,
             text="BAP Central → ERP",
+            style="Primary.TButton",
             command=self._sincronizar_bap_central,
         )
         self.bt_bap_central.pack(side="left")
-        self.bt_pacote_vm = ttk.Button(
-            rodape,
-            text="Pacote VM",
-            command=self._gerar_pacote_vm,
-        )
-        self.bt_pacote_vm.pack(side="left", padx=4)
-        self.bt_enviar = ttk.Button(rodape, text="Enviar cadastros", command=self._enviar)
-        self.bt_enviar.pack(side="left", padx=4)
-        self.bt_receber = ttk.Button(rodape, text="Receber ERP", command=self._receber)
-        self.bt_receber.pack(side="left", padx=4)
+        self.bt_enviar = ttk.Button(rodape, text="Enviar", command=self._enviar)
+        self.bt_enviar.pack(side="left", padx=(6, 0))
+        self.bt_receber = ttk.Button(rodape, text="Receber", command=self._receber)
+        self.bt_receber.pack(side="left", padx=(6, 0))
         self.bt_testar = ttk.Button(rodape, text="Testar conexão", command=self._testar)
-        self.bt_testar.pack(side="left", padx=4)
-        ttk.Button(rodape, text="Pendências", command=self._pendencias).pack(side="left", padx=4)
+        self.bt_testar.pack(side="left", padx=(6, 0))
+        ttk.Button(rodape, text="Pendências", command=self._pendencias).pack(side="left", padx=(6, 0))
         self.bt_auto = ttk.Button(rodape, text="Auto", command=self._alternar_auto)
-        self.bt_auto.pack(side="left", padx=4)
-        ttk.Button(rodape, text="Parar", command=self._parar).pack(side="right")
+        self.bt_auto.pack(side="left", padx=(6, 0))
+        self.bt_pacote_vm = ttk.Button(rodape, text="Pacote VM", command=self._gerar_pacote_vm)
+        self.bt_pacote_vm.pack(side="left", padx=(6, 0))
+        self.bt_parar = ttk.Button(rodape, text="Parar", style="Danger.TButton", command=self._parar)
+        self.bt_parar.pack(side="right")
+
+    def _ao_alternar_carga_completa(self) -> None:
+        completa = bool(self.var_carga_completa_bap.get())
+        if completa:
+            self.var_zerar_bap.set(True)
+            self.chk_zerar_bap.state(["disabled"])
+            if self.faixa_aviso_completa.winfo_manager() != "pack":
+                self.faixa_aviso_completa.pack(fill="x", pady=(0, 6), before=self.quadro_log)
+        else:
+            self.chk_zerar_bap.state(["!disabled"])
+            if self.faixa_aviso_completa.winfo_manager() == "pack":
+                self.faixa_aviso_completa.pack_forget()
+
+    def _atualizar_estado_execucao(self) -> None:
+        if hasattr(self, "lbl_estado"):
+            if self.rodando:
+                self.lbl_estado.config(text="Sincronizando…", foreground=AZUL_NOITE)
+            elif self.automatico:
+                self.lbl_estado.config(text=f"Auto ativo ({self.empresa.intervalo_min}m)", foreground=VERDE)
+            else:
+                self.lbl_estado.config(text="Parado", foreground=TEXTO_SEC)
+        if hasattr(self, "bt_parar"):
+            ativo = self.rodando or self.automatico
+            self.bt_parar.state(["!disabled"] if ativo else ["disabled"])
 
     def _mostrar_erro_403(self, erro: ErroAmigavel | None) -> None:
         if erro is None:
@@ -1102,8 +1322,21 @@ class App(tk.Tk):
         cli = self._cliente()
         if not cli:
             return
-        zerar_local = bool(self.var_zerar_bap.get())
+        carga_completa = bool(self.var_carga_completa_bap.get())
+        zerar_local = True if carga_completa else bool(self.var_zerar_bap.get())
+        if carga_completa:
+            ok = messagebox.askyesno(
+                "Confirmar carga completa",
+                "A carga completa vai:\n"
+                "1. Zerar o banco local e importar todos os cadastros da BAP Central;\n"
+                "2. Enviar ao Macuxi ERP em modo completo, inativando registros antigos que não estiverem na carga.\n\n"
+                "Se mais de 30% de algum cadastro for inativado, o ERP pausa o lote para confirmação na aba Histórico.\n\n"
+                "Deseja continuar?",
+            )
+            if not ok:
+                return
         self.rodando = True
+        self._atualizar_estado_execucao()
         self.sinc_bap = SincronizadorBapCentral(
             Banco(self.banco.caminho),
             cli,
@@ -1120,17 +1353,20 @@ class App(tk.Tk):
                     enviar_erp=True,
                     salvar_pacote_vm=True,
                     codigo_empresa=self.empresa.codigo_empresa_erp or "AM2808",
+                    modo_envio="completo" if carga_completa else "delta",
                 )
                 envio = res.get("envio") or {}
                 parados = envio.get("parados") or []
+                rot_modo = "carga completa" if carga_completa else "delta"
                 self.fila.put(
-                    "BAP Central → ERP concluído."
+                    f"BAP Central → ERP ({rot_modo}) concluído."
                     + (f" Parados: {', '.join(k.ROTULOS[c] for c in parados)}." if parados else "")
                 )
             except (ErroRede, FileNotFoundError, ValueError) as e:
                 self.fila.put(("log_erro", f"BAP Central → ERP: {e}"))
             finally:
                 self.rodando = False
+                self.fila.put(("estado", None))
         self._em_fundo(rodar)
 
     def _gerar_pacote_vm(self) -> None:
@@ -1142,6 +1378,7 @@ class App(tk.Tk):
         repo = self._repo_bap_central_ativo()
         cod_emp = self.empresa.codigo_empresa_erp or "AM2808"
         self.rodando = True
+        self._atualizar_estado_execucao()
 
         def rodar() -> None:
             try:
@@ -1162,6 +1399,7 @@ class App(tk.Tk):
                 self.fila.put(("log_erro", f"Pacote VM: {e}"))
             finally:
                 self.rodando = False
+                self.fila.put(("estado", None))
         self._em_fundo(rodar)
 
     def _enviar(self) -> None:
@@ -1171,6 +1409,7 @@ class App(tk.Tk):
         if not cli:
             return
         self.rodando = True
+        self._atualizar_estado_execucao()
         self.sinc = Sincronizador(
             Banco(self.banco.caminho), cli, aviso=self.fila.put, ao_erro_403=self._enfileirar_403
         )
@@ -1184,6 +1423,7 @@ class App(tk.Tk):
                 self.fila.put(("log_erro", str(e)))
             finally:
                 self.rodando = False
+                self.fila.put(("estado", None))
         self._em_fundo(rodar)
 
     def _receber(self) -> None:
@@ -1193,6 +1433,7 @@ class App(tk.Tk):
         if not cli:
             return
         self.rodando = True
+        self._atualizar_estado_execucao()
         self.sinc_receb = SincronizadorRecebimento(
             Banco(self.banco.caminho), cli, aviso=self.fila.put, ao_erro_403=self._enfileirar_403
         )
@@ -1210,12 +1451,13 @@ class App(tk.Tk):
                 self.fila.put(("log_erro", str(e)))
             finally:
                 self.rodando = False
+                self.fila.put(("estado", None))
         self._em_fundo(rodar)
 
     def _alternar_auto(self) -> None:
         self.automatico = not self.automatico
-        self.bt_auto.config(text="Desligar auto" if self.automatico else "Auto")
         self._atualizar_cabecalhos_modo()
+        self._atualizar_estado_execucao()
         self._log(f"Envio automático {'ligado' if self.automatico else 'desligado'} (a cada {self.empresa.intervalo_min} min).")
         if self.automatico:
             self._tique()
@@ -1228,8 +1470,8 @@ class App(tk.Tk):
 
     def _parar(self) -> None:
         self.automatico = False
-        self.bt_auto.config(text="Auto")
         self._atualizar_cabecalhos_modo()
+        self._atualizar_estado_execucao()
         if self.sinc:
             self.sinc.cancelado = True
         if self.sinc_receb:
@@ -1243,7 +1485,7 @@ class App(tk.Tk):
     # ------------------------------------------------------------------------------------------------------- Endpoints
     def _rotulo_combo_ep_recurso(self, rec: str) -> str:
         if rec == "todos":
-            return f"Todos os recursos ({len(ep.CATALOGO_ENDPOINTS_REST)})"
+            return "Todos"
         qtd = sum(1 for e in ep.CATALOGO_ENDPOINTS_REST if e.recurso == rec)
         rot = ep.ROTULOS_GRUPOS_ENDPOINTS.get(rec, rec)
         return f"{rot} ({qtd})"
@@ -1259,17 +1501,8 @@ class App(tk.Tk):
 
     def _montar_endpoints(self) -> None:
         f = self.aba_endpoints
-        topo = ttk.Frame(f)
-        topo.pack(fill="x", pady=(0, 6))
-        ttk.Label(topo, text="Simulador de Endpoints da API REST Central (/v1)", style="Titulo.TLabel").pack(side="left")
-        self.lbl_ep_placar = ttk.Label(
-            topo,
-            text=f"OpenAPI 3.1.0 · {len({e.caminho for e in ep.CATALOGO_ENDPOINTS_REST})} caminhos · {len(ep.CATALOGO_ENDPOINTS_REST)} operações",
-            style="Badge.TLabel",
-        )
-        self.lbl_ep_placar.pack(side="right")
 
-        # Filtros no topo (sem botões de ação no topo)
+        # Filtros no topo (sem título duplicado e sem botões de ação no topo)
         filtros = ttk.Frame(f)
         filtros.pack(fill="x", pady=(0, 6))
         ttk.Label(filtros, text="Recurso:").pack(side="left")
@@ -1277,50 +1510,52 @@ class App(tk.Tk):
             self._rotulo_combo_ep_recurso(r) for r in ep.GRUPOS_ENDPOINTS
         ]
         self.var_ep_recurso = tk.StringVar(value=opcoes_rec[0])
-        cb_rec = ttk.Combobox(filtros, textvariable=self.var_ep_recurso, values=opcoes_rec, state="readonly", width=32)
+        cb_rec = ttk.Combobox(filtros, textvariable=self.var_ep_recurso, values=opcoes_rec, state="readonly", width=26)
         cb_rec.pack(side="left", padx=6)
         cb_rec.bind("<<ComboboxSelected>>", lambda _e: self._listar_endpoints())
 
-        ttk.Label(filtros, text="Método:").pack(side="left", padx=(8, 0))
+        ttk.Label(filtros, text="Método:").pack(side="left", padx=(6, 0))
         self.var_ep_metodo = tk.StringVar(value="Todos")
         cb_met = ttk.Combobox(
             filtros, textvariable=self.var_ep_metodo, values=["Todos", "GET", "POST", "PATCH", "PUT", "DELETE"],
-            state="readonly", width=10,
+            state="readonly", width=9,
         )
         cb_met.pack(side="left", padx=6)
         cb_met.bind("<<ComboboxSelected>>", lambda _e: self._listar_endpoints())
 
-        ttk.Label(filtros, text="Buscar:").pack(side="left", padx=(8, 0))
+        ttk.Label(filtros, text="Buscar:").pack(side="left", padx=(6, 0))
         self.var_ep_busca = tk.StringVar()
-        ent_ep = ttk.Entry(filtros, textvariable=self.var_ep_busca, width=34)
+        ent_ep = ttk.Entry(filtros, textvariable=self.var_ep_busca, width=26)
         ent_ep.pack(side="left", padx=6, fill="x", expand=True)
         ent_ep.bind("<KeyRelease>", lambda _e: self._listar_endpoints())
-        self.lbl_ep_cont = ttk.Label(filtros, text="", foreground=CINZA_TXT)
+
+        self.lbl_ep_placar = ttk.Label(filtros, text="", style="Badge.TLabel")
+        self.lbl_ep_placar.pack(side="right", padx=(8, 0))
+        self.lbl_ep_cont = ttk.Label(filtros, text="", style="Sec.TLabel")
         self.lbl_ep_cont.pack(side="right", padx=(8, 0))
 
         # Corpo dividido horizontalmente (catálogo à esquerda, executor à direita)
         corpo = ttk.Frame(f)
         corpo.pack(fill="both", expand=True)
-        corpo.columnconfigure(0, weight=1, uniform="ep_split")
-        corpo.columnconfigure(1, weight=1, uniform="ep_split")
+        corpo.columnconfigure(0, weight=5)
+        corpo.columnconfigure(1, weight=5)
         corpo.rowconfigure(0, weight=1)
 
-        esq = ttk.LabelFrame(corpo, text="Catálogo oficial de endpoints (Macuxi ERP /v1)", padding=6)
+        esq = ttk.LabelFrame(corpo, text="Catálogo", padding=8)
         esq.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
         esq.rowconfigure(0, weight=1)
         esq.columnconfigure(0, weight=1)
 
-        cols_ep = ("metodo", "caminho", "escopo", "http", "tempo")
+        cols_ep = ("metodo", "caminho", "http", "tempo")
         self.grade_ep = ttk.Treeview(esq, columns=cols_ep, show="headings", selectmode="browse")
-        for col, tit, larg in [
-            ("metodo", "Método", 58),
-            ("caminho", "Endpoint", 230),
-            ("escopo", "Escopo", 130),
-            ("http", "HTTP", 64),
-            ("tempo", "Tempo", 58),
+        for col, tit, larg, anc in [
+            ("metodo", "Método", 76, "center"),
+            ("caminho", "Endpoint", 210, "w"),
+            ("http", "HTTP", 64, "center"),
+            ("tempo", "Tempo", 74, "e"),
         ]:
             self.grade_ep.heading(col, text=tit)
-            self.grade_ep.column(col, width=larg, stretch=(col == "caminho"))
+            self.grade_ep.column(col, width=larg, anchor=anc, stretch=(col == "caminho"))
         self.grade_ep.tag_configure("ok", foreground=VERDE)
         self.grade_ep.tag_configure("erro", foreground=VERMELHO)
         self.grade_ep.tag_configure("alerta", foreground=AMBAR)
@@ -1332,61 +1567,75 @@ class App(tk.Tk):
         sx_ep.grid(row=1, column=0, sticky="ew")
         self.grade_ep.bind("<<TreeviewSelect>>", lambda _e: self._ao_selecionar_endpoint())
 
-        dir_ = ttk.LabelFrame(corpo, text="Executor do endpoint selecionado", padding=8)
+        dir_ = ttk.LabelFrame(corpo, text="Executor", padding=10)
+        self.painel_ep_dir = dir_
         dir_.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
         dir_.columnconfigure(1, weight=1)
-        dir_.rowconfigure(6, weight=1)
-        dir_.rowconfigure(8, weight=1)
+        dir_.rowconfigure(5, weight=0)
+        dir_.rowconfigure(7, weight=1)
 
         self.lbl_ep_titulo = ttk.Label(dir_, text="Selecione um endpoint na lista.", style="Subtitulo.TLabel")
         self.lbl_ep_titulo.grid(row=0, column=0, columnspan=2, sticky="w")
-        self.lbl_ep_meta = ttk.Label(dir_, text="", foreground=CINZA_TXT, wraplength=540, justify="left")
+        self.lbl_ep_meta = ttk.Label(dir_, text="", style="CardApoio.TLabel", wraplength=540, justify="left")
         self.lbl_ep_meta.grid(row=1, column=0, columnspan=2, sticky="w", pady=(2, 6))
 
-        self.lbl_ep_p1 = ttk.Label(dir_, text="Parâmetro {id}:")
-        self.lbl_ep_p1.grid(row=2, column=0, sticky="w", pady=2, padx=(0, 8))
+        # Parâmetros de caminho lado a lado (ocultados quando o endpoint não usa parâmetros)
+        self.linha_ep_params = ttk.Frame(dir_, style="Card.TFrame")
+        self.linha_ep_params.grid(row=2, column=0, columnspan=2, sticky="ew", pady=2)
+        self.linha_ep_params.columnconfigure(1, weight=1)
+        self.linha_ep_params.columnconfigure(3, weight=1)
+        self.lbl_ep_p1 = ttk.Label(self.linha_ep_params, text="Parâmetro {id}:", style="Card.TLabel")
+        self.lbl_ep_p1.grid(row=0, column=0, sticky="w", padx=(0, 6))
         self.var_ep_param1 = tk.StringVar()
-        self.ent_ep_param1 = ttk.Entry(dir_, textvariable=self.var_ep_param1)
-        self.ent_ep_param1.grid(row=2, column=1, sticky="ew", pady=2)
+        self.ent_ep_param1 = ttk.Entry(self.linha_ep_params, textvariable=self.var_ep_param1)
+        self.ent_ep_param1.grid(row=0, column=1, sticky="ew")
         self.ent_ep_param1.bind("<KeyRelease>", lambda _e: self._atualizar_url_endpoint())
 
-        self.lbl_ep_p2 = ttk.Label(dir_, text="Parâmetro 2:")
-        self.lbl_ep_p2.grid(row=3, column=0, sticky="w", pady=2, padx=(0, 8))
+        self.lbl_ep_p2 = ttk.Label(self.linha_ep_params, text="Parâmetro 2:", style="Card.TLabel")
+        self.lbl_ep_p2.grid(row=0, column=2, sticky="w", padx=(12, 6))
         self.var_ep_param2 = tk.StringVar()
-        self.ent_ep_param2 = ttk.Entry(dir_, textvariable=self.var_ep_param2)
-        self.ent_ep_param2.grid(row=3, column=1, sticky="ew", pady=2)
+        self.ent_ep_param2 = ttk.Entry(self.linha_ep_params, textvariable=self.var_ep_param2)
+        self.ent_ep_param2.grid(row=0, column=3, sticky="ew")
         self.ent_ep_param2.bind("<KeyRelease>", lambda _e: self._atualizar_url_endpoint())
 
-        ttk.Label(dir_, text="Query string:").grid(row=4, column=0, sticky="w", pady=2, padx=(0, 8))
+        ttk.Label(dir_, text="Query:", style="Card.TLabel").grid(row=3, column=0, sticky="w", pady=3, padx=(0, 8))
         self.var_ep_query = tk.StringVar()
         self.ent_ep_query = ttk.Entry(dir_, textvariable=self.var_ep_query)
-        self.ent_ep_query.grid(row=4, column=1, sticky="ew", pady=2)
+        self.ent_ep_query.grid(row=3, column=1, sticky="ew", pady=3)
         self.ent_ep_query.bind("<KeyRelease>", lambda _e: self._atualizar_url_endpoint())
 
-        ttk.Label(dir_, text="URL final:").grid(row=5, column=0, sticky="w", pady=2, padx=(0, 8))
-        self.lbl_ep_url = ttk.Label(dir_, text="", foreground=AZUL, font=("Consolas", 9), wraplength=440)
-        self.lbl_ep_url.grid(row=5, column=1, sticky="w", pady=2)
+        ttk.Label(dir_, text="URL final:", style="Card.TLabel").grid(row=4, column=0, sticky="w", pady=3, padx=(0, 8))
+        self.lbl_ep_url = ttk.Label(
+            dir_, text="", background=BRANCO, foreground=AZUL_NOITE, font=("Consolas", 9), wraplength=460
+        )
+        self.lbl_ep_url.grid(row=4, column=1, sticky="w", pady=3)
 
-        q_req = ttk.Frame(dir_)
-        q_req.grid(row=6, column=0, columnspan=2, sticky="nsew", pady=(6, 4))
-        q_req.rowconfigure(1, weight=1)
-        q_req.columnconfigure(0, weight=1)
-        self.lbl_ep_corpo = ttk.Label(q_req, text="Corpo JSON da requisição:")
-        self.lbl_ep_corpo.grid(row=0, column=0, sticky="w")
-        self.txt_ep_corpo = tk.Text(q_req, height=7, wrap="none", font=("Consolas", 9))
-        s_req = ttk.Scrollbar(q_req, orient="vertical", command=self.txt_ep_corpo.yview)
+        self.q_ep_req = ttk.Frame(dir_, style="Card.TFrame")
+        self.q_ep_req.grid(row=5, column=0, columnspan=2, sticky="nsew", pady=(6, 4))
+        self.q_ep_req.rowconfigure(1, weight=1)
+        self.q_ep_req.columnconfigure(0, weight=1)
+        self.lbl_ep_corpo = ttk.Label(self.q_ep_req, text="Corpo JSON da requisição:", style="Card.TLabel")
+        self.lbl_ep_corpo.grid(row=0, column=0, sticky="w", pady=(0, 2))
+        self.txt_ep_corpo = tk.Text(
+            self.q_ep_req, height=7, wrap="none", font=("Consolas", 9),
+            bg=BRANCO, fg=GRAFITE, relief="solid", bd=1, highlightthickness=0, padx=6, pady=4,
+        )
+        s_req = ttk.Scrollbar(self.q_ep_req, orient="vertical", command=self.txt_ep_corpo.yview)
         self.txt_ep_corpo.configure(yscrollcommand=s_req.set)
         self.txt_ep_corpo.grid(row=1, column=0, sticky="nsew")
         s_req.grid(row=1, column=1, sticky="ns")
 
-        self.lbl_ep_resp_status = ttk.Label(dir_, text="Resposta: ainda não executado.", foreground=CINZA_TXT)
-        self.lbl_ep_resp_status.grid(row=7, column=0, columnspan=2, sticky="w", pady=(4, 2))
+        self.lbl_ep_resp_status = ttk.Label(dir_, text="Resposta: ainda não executado.", style="CardApoio.TLabel")
+        self.lbl_ep_resp_status.grid(row=6, column=0, columnspan=2, sticky="w", pady=(4, 2))
 
-        q_resp = ttk.Frame(dir_)
-        q_resp.grid(row=8, column=0, columnspan=2, sticky="nsew")
+        q_resp = ttk.Frame(dir_, style="Card.TFrame")
+        q_resp.grid(row=7, column=0, columnspan=2, sticky="nsew")
         q_resp.rowconfigure(0, weight=1)
         q_resp.columnconfigure(0, weight=1)
-        self.txt_ep_resp = tk.Text(q_resp, height=8, wrap="word", state="disabled", font=("Consolas", 9))
+        self.txt_ep_resp = tk.Text(
+            q_resp, height=8, wrap="word", state="disabled", font=("Consolas", 9),
+            bg=BRANCO, fg=GRAFITE, relief="solid", bd=1, highlightthickness=0, padx=6, pady=4,
+        )
         s_resp = ttk.Scrollbar(q_resp, orient="vertical", command=self.txt_ep_resp.yview)
         self.txt_ep_resp.configure(yscrollcommand=s_resp.set)
         self.txt_ep_resp.grid(row=0, column=0, sticky="nsew")
@@ -1395,23 +1644,23 @@ class App(tk.Tk):
         # Barra única no rodapé (ações à esquerda, limpar à direita)
         qtd_leitura = sum(1 for e in ep.CATALOGO_ENDPOINTS_REST if e.eh_leitura)
         rodape = ttk.Frame(f)
-        rodape.pack(fill="x", pady=(6, 0))
-        self.bt_ep_exec = ttk.Button(rodape, text="Executar endpoint", command=self._executar_endpoint_selecionado)
+        rodape.pack(fill="x", pady=(8, 0))
+        self.bt_ep_exec = ttk.Button(rodape, text="Executar", style="Primary.TButton", command=self._executar_endpoint_selecionado)
         self.bt_ep_exec.pack(side="left")
-        ttk.Button(rodape, text="Preencher exemplo", command=self._preencher_exemplo_endpoint).pack(side="left", padx=6)
+        ttk.Button(rodape, text="Exemplo", command=self._preencher_exemplo_endpoint).pack(side="left", padx=(6, 0))
         self.bt_ep_todos_get = ttk.Button(
-            rodape, text=f"Simular todos · Leitura ({qtd_leitura})", command=lambda: self._simular_todos_endpoints(True)
+            rodape, text=f"Simular leitura ({qtd_leitura})", command=lambda: self._simular_todos_endpoints(True)
         )
-        self.bt_ep_todos_get.pack(side="left", padx=6)
+        self.bt_ep_todos_get.pack(side="left", padx=(6, 0))
         self.bt_ep_todos_full = ttk.Button(
-            rodape, text=f"Simular todos · Ciclo completo ({len(ep.CATALOGO_ENDPOINTS_REST)})",
+            rodape, text=f"Simular todos ({len(ep.CATALOGO_ENDPOINTS_REST)})",
             command=lambda: self._simular_todos_endpoints(False),
         )
-        self.bt_ep_todos_full.pack(side="left", padx=6)
-        self.bt_ep_salvar_arq = ttk.Button(rodape, text="Salvar XML / DANFE…", command=self._salvar_resposta_binaria_endpoint)
-        self.bt_ep_salvar_arq.pack(side="left", padx=6)
+        self.bt_ep_todos_full.pack(side="left", padx=(6, 0))
+        self.bt_ep_salvar_arq = ttk.Button(rodape, text="Salvar XML/PDF…", command=self._salvar_resposta_binaria_endpoint)
+        self.bt_ep_salvar_arq.pack(side="left", padx=(6, 0))
         self.bt_ep_salvar_arq.state(["disabled"])
-        ttk.Button(rodape, text="Limpar resultados", command=self._limpar_resultados_endpoints).pack(side="right")
+        ttk.Button(rodape, text="Limpar", style="Danger.TButton", command=self._limpar_resultados_endpoints).pack(side="right")
 
         self._listar_endpoints()
 
@@ -1433,13 +1682,12 @@ class App(tk.Tk):
             self._endpoints_filtrados.append(spec)
             res = self._resultados_endpoints.get(spec.id)
             http_txt, tempo_txt, tag = self._formatar_status_ep(res)
-            esc_txt = spec.escopo or ("público" if spec.publico else "autenticado")
             self.grade_ep.insert(
                 "", "end", iid=spec.id,
-                values=(spec.metodo, spec.caminho_completo, esc_txt, http_txt, tempo_txt),
+                values=(spec.metodo, spec.caminho_completo, http_txt, tempo_txt),
                 tags=(tag,) if tag else (),
             )
-        self.lbl_ep_cont.config(text=f"Mostrando {len(self._endpoints_filtrados)} de {len(ep.CATALOGO_ENDPOINTS_REST)}")
+        self.lbl_ep_cont.config(text=f"{len(self._endpoints_filtrados)}/{len(ep.CATALOGO_ENDPOINTS_REST)}")
         if sel_anterior and sel_anterior in self.grade_ep.get_children():
             self.grade_ep.selection_set(sel_anterior)
         elif self._endpoints_filtrados:
@@ -1470,11 +1718,15 @@ class App(tk.Tk):
         if not spec:
             return
         self._endpoint_atual = spec
-        esc = spec.escopo or ("público" if spec.publico else "autenticado")
         badge_ro = " · Somente leitura (RN-INF-19)" if spec.somente_leitura else ""
-        badge_idem = " · Idempotency-Key automática" if spec.idempotencia == "obrigatoria" else ""
+        if spec.publico and not spec.escopo:
+            meta_acesso = f"Acesso público{badge_ro}"
+        else:
+            esc = spec.escopo or "autenticado"
+            mod_txt = f" · Módulo: {spec.modulo}" if spec.modulo else ""
+            meta_acesso = f"Escopo: {esc}{mod_txt}{badge_ro}"
         self.lbl_ep_titulo.config(text=f"{spec.metodo}  {spec.caminho_completo}")
-        self.lbl_ep_meta.config(text=f"{spec.resumo}\nEscopo: {esc} · Módulo: {spec.modulo or 'público'}{badge_ro}{badge_idem}")
+        self.lbl_ep_meta.config(text=f"{spec.resumo}\n{meta_acesso}")
 
         self._preencher_exemplo_endpoint()
         res = self._resultados_endpoints.get(spec.id)
@@ -1488,33 +1740,38 @@ class App(tk.Tk):
             spec, banco=self.banco, conector_id=self.empresa.conector_id, versao_simulador=VERSAO_SIMULADOR,
         )
         p_nomes = spec.parametros_caminho
-        if len(p_nomes) >= 1:
-            self.lbl_ep_p1.config(text=f"Parâmetro {{{p_nomes[0]}}}:")
+        if not p_nomes:
+            self.var_ep_param1.set("")
+            self.var_ep_param2.set("")
+            self.linha_ep_params.grid_remove()
+        else:
+            self.linha_ep_params.grid()
+            self.lbl_ep_p1.config(text=f"{{{p_nomes[0]}}}:")
             self.ent_ep_param1.state(["!disabled"])
             self.var_ep_param1.set(params.get(p_nomes[0], ""))
-        else:
-            self.lbl_ep_p1.config(text="Parâmetro 1:")
-            self.var_ep_param1.set("")
-            self.ent_ep_param1.state(["disabled"])
-
-        if len(p_nomes) >= 2:
-            self.lbl_ep_p2.config(text=f"Parâmetro {{{p_nomes[1]}}}:")
-            self.ent_ep_param2.state(["!disabled"])
-            self.var_ep_param2.set(params.get(p_nomes[1], ""))
-        else:
-            self.lbl_ep_p2.config(text="Parâmetro 2:")
-            self.var_ep_param2.set("")
-            self.ent_ep_param2.state(["disabled"])
+            if len(p_nomes) >= 2:
+                self.lbl_ep_p2.config(text=f"{{{p_nomes[1]}}}:")
+                self.lbl_ep_p2.grid()
+                self.ent_ep_param2.grid()
+                self.ent_ep_param2.state(["!disabled"])
+                self.var_ep_param2.set(params.get(p_nomes[1], ""))
+            else:
+                self.var_ep_param2.set("")
+                self.lbl_ep_p2.grid_remove()
+                self.ent_ep_param2.grid_remove()
 
         self.var_ep_query.set(query)
         self.txt_ep_corpo.config(state="normal")
         self.txt_ep_corpo.delete("1.0", "end")
         if spec.tem_corpo and corpo is not None:
-            self.lbl_ep_corpo.config(text="Corpo JSON da requisição (editável):")
+            self.painel_ep_dir.rowconfigure(5, weight=1)
+            self.q_ep_req.grid()
+            self.lbl_ep_corpo.config(text="Corpo JSON:")
             self.txt_ep_corpo.insert("1.0", json.dumps(corpo, ensure_ascii=False, indent=2))
         else:
-            self.lbl_ep_corpo.config(text="Corpo JSON da requisição (não utilizado neste método):")
             self.txt_ep_corpo.config(state="disabled")
+            self.q_ep_req.grid_remove()
+            self.painel_ep_dir.rowconfigure(5, weight=0)
         self._atualizar_url_endpoint()
 
     def _coletar_params_endpoint(self, spec: ep.EspecificacaoEndpoint) -> dict[str, str]:
@@ -1541,7 +1798,7 @@ class App(tk.Tk):
         self.txt_ep_resp.config(state="normal")
         self.txt_ep_resp.delete("1.0", "end")
         if res is None:
-            self.lbl_ep_resp_status.config(text="Resposta: ainda não executado.", foreground=CINZA_TXT)
+            self.lbl_ep_resp_status.config(text="Resposta: ainda não executado.", foreground=TEXTO_APOIO)
             self.bt_ep_salvar_arq.state(["disabled"])
             self.txt_ep_resp.config(state="disabled")
             return
@@ -1562,8 +1819,8 @@ class App(tk.Tk):
         if res.spec.tipo_resposta == "pdf" and res.ok:
             self.txt_ep_resp.insert(
                 "1.0",
-                f"DANFE PDF recebido com sucesso ({len(res.resposta.conteudo_bytes)} bytes).\n"
-                "Use o botão 'Salvar XML / DANFE…' no rodapé para gravar o arquivo .pdf no computador.",
+                f"DANFE PDF recebido ({len(res.resposta.conteudo_bytes)} bytes).\n"
+                "Clique em 'Salvar XML/PDF…' no rodapé para gravar o arquivo.",
             )
             self.bt_ep_salvar_arq.state(["!disabled"])
         elif res.spec.tipo_resposta == "xml" and res.ok:
@@ -1631,13 +1888,14 @@ class App(tk.Tk):
         if not somente_leitura:
             total_ep = len(ep.CATALOGO_ENDPOINTS_REST)
             ok = messagebox.askyesno(
-                f"Simular todos (ciclo completo · {total_ep})",
+                f"Simular todos ({total_ep})",
                 f"Esta bateria executará todos os {total_ep} endpoints ativos da API REST v1 do Macuxi ERP, "
                 "criando registros fictícios temporários (prefixo SIM*) e inativando-os ao final.\n\nContinuar?",
             )
             if not ok:
                 return
         self.rodando = True
+        self._atualizar_estado_execucao()
         self.sim_ep = SimuladorEndpoints(Banco(self.banco.caminho), cli, ao_erro_403=self._enfileirar_403)
 
         def ao_prog(res: ResultadoSimulacaoEndpoint, idx: int, total: int) -> None:
@@ -1659,6 +1917,7 @@ class App(tk.Tk):
                 self.fila.put(("log_erro", str(e)))
             finally:
                 self.rodando = False
+                self.fila.put(("estado", None))
         self._em_fundo(rodar)
 
     def _salvar_resposta_binaria_endpoint(self) -> None:
@@ -1681,9 +1940,7 @@ class App(tk.Tk):
 
     def _limpar_resultados_endpoints(self) -> None:
         self._resultados_endpoints.clear()
-        self.lbl_ep_placar.config(
-            text=f"OpenAPI 3.1.0 · {len({e.caminho for e in ep.CATALOGO_ENDPOINTS_REST})} caminhos · {len(ep.CATALOGO_ENDPOINTS_REST)} operações"
-        )
+        self.lbl_ep_placar.config(text="")
         self._listar_endpoints()
         self._exibir_resultado_endpoint(None)
 
@@ -1691,10 +1948,9 @@ class App(tk.Tk):
         self._resultados_endpoints[res.spec.id] = res
         if res.spec.id in self.grade_ep.get_children():
             http_txt, tempo_txt, tag = self._formatar_status_ep(res)
-            esc_txt = res.spec.escopo or ("público" if res.spec.publico else "autenticado")
             self.grade_ep.item(
                 res.spec.id,
-                values=(res.spec.metodo, res.spec.caminho_completo, esc_txt, http_txt, tempo_txt),
+                values=(res.spec.metodo, res.spec.caminho_completo, http_txt, tempo_txt),
                 tags=(tag,) if tag else (),
             )
         if self._endpoint_atual and self._endpoint_atual.id == res.spec.id:
@@ -1713,7 +1969,7 @@ class App(tk.Tk):
             textvariable=self.var_filtro_op,
             values=list(FILTRO_OPERACAO.keys()),
             state="readonly",
-            width=32,
+            width=18,
         )
         cb_op.pack(side="left", padx=6)
         cb_op.bind("<<ComboboxSelected>>", lambda _e: self._listar_hist(mostrar_aviso_data=True))
@@ -1730,7 +1986,7 @@ class App(tk.Tk):
         self.ent_data_ate.pack(side="left", padx=(4, 6))
         self.ent_data_ate.bind("<Return>", lambda _e: self._listar_hist(mostrar_aviso_data=True))
 
-        ttk.Label(filtros, text="(DD/MM/AAAA)", foreground=CINZA_TXT).pack(side="left", padx=(0, 8))
+        ttk.Label(filtros, text="(DD/MM/AAAA)", style="Apoio.TLabel").pack(side="left", padx=(0, 8))
 
         ttk.Label(filtros, text="Buscar:").pack(side="left")
         self.var_busca_hist = tk.StringVar()
@@ -1738,23 +1994,26 @@ class App(tk.Tk):
         ent_bh.pack(side="left", padx=6, fill="x", expand=True)
         ent_bh.bind("<Return>", lambda _e: self._listar_hist(mostrar_aviso_data=True))
 
-        # Grade principal
+        # Grade principal (ordem das 11 colunas preservada; larguras calibradas para 0 corte em 1200 px)
         wrap_h = ttk.Frame(f)
         wrap_h.pack(fill="both", expand=True)
         cols = ["em", "operacao", "cadastro", "recurso_rest", "lote_id", "http_status", "status", "recebidas", "novas", "atualizadas", "com_erro"]
         rotulos = {
-            "em": "Data e hora", "operacao": "Operação", "cadastro": "Cadastro / Recurso",
-            "recurso_rest": "Endpoint REST", "lote_id": "Lote / ID", "http_status": "HTTP",
-            "status": "Situação", "recebidas": "Qtd", "novas": "Novas", "atualizadas": "Atualiz.", "com_erro": "Erros",
+            "em": "Data/hora", "operacao": "Operação", "cadastro": "Recurso",
+            "recurso_rest": "Endpoint", "lote_id": "Lote / ID", "http_status": "HTTP",
+            "status": "Situação", "recebidas": "Qtd", "novas": "Novas", "atualizadas": "Atual.", "com_erro": "Erros",
         }
         larguras = {
-            "em": 140, "operacao": 115, "cadastro": 135, "recurso_rest": 225,
-            "lote_id": 110, "http_status": 52, "status": 150, "recebidas": 55, "novas": 55, "atualizadas": 60, "com_erro": 52,
+            "em": 140, "operacao": 138, "cadastro": 110, "recurso_rest": 138,
+            "lote_id": 106, "http_status": 52, "status": 182, "recebidas": 48, "novas": 56, "atualizadas": 56, "com_erro": 52,
+        }
+        alinhamento = {
+            "http_status": "center", "recebidas": "e", "novas": "e", "atualizadas": "e", "com_erro": "e",
         }
         self.hist = ttk.Treeview(wrap_h, columns=cols, show="headings", selectmode="browse")
         for c in cols:
             self.hist.heading(c, text=rotulos[c])
-            self.hist.column(c, width=larguras[c], stretch=(c == "recurso_rest"))
+            self.hist.column(c, width=larguras[c], anchor=alinhamento.get(c, "w"), stretch=(c == "recurso_rest"))
         self.hist.tag_configure("erro", foreground=VERMELHO)
         self.hist.tag_configure("alerta", foreground=AMBAR)
         self.hist.tag_configure("ok", foreground=VERDE)
@@ -1769,19 +2028,19 @@ class App(tk.Tk):
         self.hist.bind("<Double-1>", self._ver_erros)
         self.hist.bind("<<TreeviewSelect>>", lambda _e: self._atualizar_detalhe_hist())
 
-        # Painel inferior de detalhes / erros por linha
-        q_det = ttk.LabelFrame(f, text="Detalhes / erros por linha do item selecionado (sem valores/PII)", padding=6)
-        q_det.pack(fill="x", pady=(6, 6))
-        self.lbl_hist_detalhe = ttk.Label(q_det, text="Selecione um item do histórico para ver detalhes.", foreground=CINZA_TXT)
+        # Painel inferior de detalhes e erros por linha
+        q_det = ttk.LabelFrame(f, text="Detalhes e erros por linha", padding=8)
+        q_det.pack(fill="x", pady=(6, 8))
+        self.lbl_hist_detalhe = ttk.Label(q_det, text="Selecione um item do histórico para ver detalhes.", style="CardApoio.TLabel")
         self.lbl_hist_detalhe.pack(anchor="w", pady=(0, 4))
         self.grade_erros = ttk.Treeview(
             q_det, columns=("external_id", "campo", "codigo", "mensagem"), show="headings", height=4
         )
         for col, tit, larg in [
-            ("external_id", "external_id", 150),
-            ("campo", "campo", 140),
-            ("codigo", "codigo", 150),
-            ("mensagem", "mensagem (ERP)", 460),
+            ("external_id", "ID externo", 150),
+            ("campo", "Campo", 140),
+            ("codigo", "Código", 150),
+            ("mensagem", "Mensagem", 460),
         ]:
             self.grade_erros.heading(col, text=tit)
             self.grade_erros.column(col, width=larg, stretch=(col == "mensagem"))
@@ -1790,14 +2049,13 @@ class App(tk.Tk):
         # Barra única no rodapé (botões sempre embaixo e juntos)
         rodape = ttk.Frame(f)
         rodape.pack(fill="x")
-        ttk.Button(rodape, text="Atualizar histórico", command=lambda: self._listar_hist(mostrar_aviso_data=True)).pack(side="left")
+        ttk.Button(rodape, text="Atualizar", style="Primary.TButton", command=lambda: self._listar_hist(mostrar_aviso_data=True)).pack(side="left")
         self.bt_exportar_hist_txt = ttk.Button(rodape, text="Exportar TXT", command=self._exportar_historico_txt)
-        self.bt_exportar_hist_txt.pack(side="left", padx=6)
-        ttk.Button(rodape, text="Ver detalhes / erros", command=lambda: self._ver_erros(None)).pack(side="left")
+        self.bt_exportar_hist_txt.pack(side="left", padx=(6, 0))
         self.bt_confirmar_inativacao = ttk.Button(
-            rodape, text="Confirmar inativação (trava 30%)", command=self._confirmar_inativacao
+            rodape, text="Confirmar inativação (30%)", command=self._confirmar_inativacao
         )
-        self.bt_confirmar_inativacao.pack(side="left", padx=6)
+        self.bt_confirmar_inativacao.pack(side="left", padx=(6, 0))
         self.bt_confirmar_inativacao.state(["disabled"])
         ttk.Button(rodape, text="Limpar filtros", command=self._limpar_filtros_hist).pack(side="right")
 
@@ -1992,7 +2250,6 @@ class App(tk.Tk):
             self.txt.insert("end", linha)
         self.txt.see("end")
         self.txt.config(state="disabled")
-        self.lbl_estado.config(text=f"Estado: {msg[:140]}")
 
     def _ler_fila(self) -> None:
         mudou_hist = False
@@ -2001,7 +2258,9 @@ class App(tk.Tk):
             evento = self.fila.get()
             if isinstance(evento, tuple) and len(evento) == 2:
                 tipo, dado = evento
-                if tipo == "log_erro":
+                if tipo == "estado":
+                    self._atualizar_estado_execucao()
+                elif tipo == "log_erro":
                     self._log(str(dado), erro=True)
                     mudou_hist = True
                 elif tipo == "erro_403" and isinstance(dado, ErroAmigavel):
@@ -2019,12 +2278,10 @@ class App(tk.Tk):
                     res_p, idx_p, tot_p = dado
                     if isinstance(res_p, ResultadoSimulacaoEndpoint):
                         self._registrar_resultado_ep_ui(res_p)
-                        self.lbl_ep_placar.config(text=f"Executando simulação: {idx_p}/{tot_p} endpoints…")
+                        self.lbl_ep_placar.config(text=f"Executando: {idx_p}/{tot_p}…")
                 elif tipo == "endpoint_bateria" and isinstance(dado, dict):
                     self.lbl_ep_placar.config(
-                        text=f"Bateria ({dado['total']}/{dado['esperado']}): "
-                             f"{dado['sucesso_2xx']} OK · {dado['bloqueado_403']} 403 · "
-                             f"{dado['pre_condicao']} pré-cond · {dado['erros']} erro(s)"
+                        text=f"Bateria: {dado['sucesso_2xx']} OK · {dado['bloqueado_403']} 403 · {dado['erros']} erro(s)"
                     )
                     mudou_hist = True
                 else:
