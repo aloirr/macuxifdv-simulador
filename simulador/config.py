@@ -51,6 +51,7 @@ class Empresa:
     modo_api: str = MODO_REST_V1
     intervalo_min: int = 15
     pasta_mockup: str = ""
+    pasta_bap_central: str = ""
 
     def __post_init__(self) -> None:
         if self.modo_api not in MODOS_API:

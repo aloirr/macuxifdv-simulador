@@ -34,6 +34,7 @@ from .api import (
     explicar,
 )
 from .banco import Banco, formatar_historico_txt, parsear_data_filtro
+from .bapcentral import SincronizadorBapCentral, extrair_bap_central, gravar_pacote_vm
 
 AZUL = "#0B3B5C"
 VERDE = "#166534"
@@ -77,6 +78,7 @@ class App(tk.Tk):
         self.fila: queue.Queue[object] = queue.Queue()
         self.sinc: Sincronizador | None = None
         self.sinc_receb: SincronizadorRecebimento | None = None
+        self.sinc_bap: SincronizadorBapCentral | None = None
         self.sim_ep: SimuladorEndpoints | None = None
         self.rodando = False
         self.automatico = False
@@ -190,19 +192,20 @@ class App(tk.Tk):
 
         self._campo(dir_, 3, "intervalo_min", "Envio automático a cada (min)")
         self._campo(dir_, 4, "pasta_mockup", "Pasta dos CSV (vazio = mockup-data)")
+        self._campo(dir_, 5, "pasta_bap_central", "Pasta BAP Central (atualização 1 clique)")
 
-        ttk.Label(dir_, text="Nova chave da API").grid(row=5, column=0, sticky="w", pady=4, padx=(0, 12))
+        ttk.Label(dir_, text="Nova chave da API").grid(row=6, column=0, sticky="w", pady=4, padx=(0, 12))
         self.var_chave = tk.StringVar()
-        ttk.Entry(dir_, textvariable=self.var_chave, show="•").grid(row=5, column=1, sticky="ew", pady=4)
+        ttk.Entry(dir_, textvariable=self.var_chave, show="•").grid(row=6, column=1, sticky="ew", pady=4)
 
-        ttk.Label(dir_, text="Chave guardada").grid(row=6, column=0, sticky="w", pady=4, padx=(0, 12))
+        ttk.Label(dir_, text="Chave guardada").grid(row=7, column=0, sticky="w", pady=4, padx=(0, 12))
         self.lbl_chave = ttk.Label(
             dir_,
             text=self._texto_chave_guardada(),
             foreground=AZUL,
             font=("Consolas", 9, "bold"),
         )
-        self.lbl_chave.grid(row=6, column=1, sticky="w", pady=4)
+        self.lbl_chave.grid(row=7, column=1, sticky="w", pady=4)
 
         self.lbl_cabecalhos_info = ttk.Label(
             dir_,
@@ -211,7 +214,7 @@ class App(tk.Tk):
             wraplength=500,
             justify="left",
         )
-        self.lbl_cabecalhos_info.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(12, 0))
+        self.lbl_cabecalhos_info.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(12, 0))
 
         faixa_seg = ttk.Frame(f)
         faixa_seg.pack(fill="x", pady=(8, 6))
@@ -227,6 +230,7 @@ class App(tk.Tk):
         rodape.pack(fill="x", pady=(4, 0))
         ttk.Button(rodape, text="Salvar configurações", command=self._salvar_empresa).pack(side="left")
         ttk.Button(rodape, text="Escolher pasta dos CSV…", command=self._escolher_pasta).pack(side="left", padx=6)
+        ttk.Button(rodape, text="Escolher pasta BAP Central…", command=self._escolher_pasta_bap_central).pack(side="left", padx=6)
         ttk.Button(rodape, text="Limpar chave do cofre", command=self._limpar_chave).pack(side="right")
 
     def _texto_chave_guardada(self) -> str:
@@ -290,6 +294,11 @@ class App(tk.Tk):
         p = filedialog.askdirectory(title="Pasta com os CSV (mockup-data)")
         if p:
             self.vars["pasta_mockup"].set(p)
+
+    def _escolher_pasta_bap_central(self) -> None:
+        p = filedialog.askdirectory(title="Pasta da BAP Central (com RELATORIOS/DADOS)")
+        if p:
+            self.vars["pasta_bap_central"].set(p)
 
     # ------------------------------------------------------------------------------------------------------- Dados
     def _rotulo_combo_cad(self, cad: str) -> str:
@@ -895,10 +904,19 @@ class App(tk.Tk):
         ).pack(anchor="w", side="bottom", pady=(6, 0))
 
         linha_estado = ttk.Frame(f)
-        linha_estado.pack(fill="x", pady=(0, 4))
+        linha_estado.pack(fill="x", pady=(0, 2))
         self.lbl_estado = ttk.Label(linha_estado, text="Estado: parado.")
         self.lbl_estado.pack(side="left")
-        self.lbl_auto_info = ttk.Label(linha_estado, text="", foreground=CINZA_TXT)
+
+        linha_opcoes = ttk.Frame(f)
+        linha_opcoes.pack(fill="x", pady=(0, 4))
+        self.var_zerar_bap = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            linha_opcoes,
+            text="Zerar banco local antes de importar da BAP Central",
+            variable=self.var_zerar_bap,
+        ).pack(side="left")
+        self.lbl_auto_info = ttk.Label(linha_opcoes, text="", foreground=CINZA_TXT)
         self.lbl_auto_info.pack(side="right")
 
         quadro_log = ttk.Frame(f)
@@ -910,18 +928,30 @@ class App(tk.Tk):
         self.txt.pack(side="left", fill="both", expand=True)
         slog.pack(side="right", fill="y")
 
-        # Barra única no rodapé
+        # Barra única no rodapé (todos os botões juntos e sem corte)
         rodape = ttk.Frame(f)
         rodape.pack(fill="x")
-        self.bt_enviar = ttk.Button(rodape, text="Sincronizar cadastros (Enviar)", command=self._enviar)
-        self.bt_enviar.pack(side="left")
-        self.bt_receber = ttk.Button(rodape, text="Buscar pedidos, notas e títulos (Receber)", command=self._receber)
-        self.bt_receber.pack(side="left", padx=6)
-        self.bt_testar = ttk.Button(rodape, text="Testar conexão e permissões", command=self._testar)
-        self.bt_testar.pack(side="left", padx=6)
-        ttk.Button(rodape, text="Ver pendências", command=self._pendencias).pack(side="left", padx=6)
-        self.bt_auto = ttk.Button(rodape, text="Ligar envio automático", command=self._alternar_auto)
-        self.bt_auto.pack(side="left", padx=6)
+        self.bt_bap_central = ttk.Button(
+            rodape,
+            text="BAP Central → ERP",
+            command=self._sincronizar_bap_central,
+        )
+        self.bt_bap_central.pack(side="left")
+        self.bt_pacote_vm = ttk.Button(
+            rodape,
+            text="Pacote VM",
+            command=self._gerar_pacote_vm,
+        )
+        self.bt_pacote_vm.pack(side="left", padx=4)
+        self.bt_enviar = ttk.Button(rodape, text="Enviar cadastros", command=self._enviar)
+        self.bt_enviar.pack(side="left", padx=4)
+        self.bt_receber = ttk.Button(rodape, text="Receber ERP", command=self._receber)
+        self.bt_receber.pack(side="left", padx=4)
+        self.bt_testar = ttk.Button(rodape, text="Testar conexão", command=self._testar)
+        self.bt_testar.pack(side="left", padx=4)
+        ttk.Button(rodape, text="Pendências", command=self._pendencias).pack(side="left", padx=4)
+        self.bt_auto = ttk.Button(rodape, text="Auto", command=self._alternar_auto)
+        self.bt_auto.pack(side="left", padx=4)
         ttk.Button(rodape, text="Parar", command=self._parar).pack(side="right")
 
     def _mostrar_erro_403(self, erro: ErroAmigavel | None) -> None:
@@ -1023,6 +1053,88 @@ class App(tk.Tk):
                 self.fila.put(("log_erro", str(e)))
         self._em_fundo(rodar)
 
+    def _pasta_bap_central_ativa(self) -> str:
+        pasta = (
+            self.vars["pasta_bap_central"].get().strip()
+            if hasattr(self, "vars") and "pasta_bap_central" in self.vars
+            else self.empresa.pasta_bap_central
+        )
+        if not pasta:
+            pasta = filedialog.askdirectory(title="Selecione a pasta da BAP Central (com RELATORIOS/DADOS)") or ""
+            if pasta:
+                self.empresa.pasta_bap_central = pasta
+                if hasattr(self, "vars") and "pasta_bap_central" in self.vars:
+                    self.vars["pasta_bap_central"].set(pasta)
+                config.salvar(self.empresa)
+        return pasta
+
+    def _sincronizar_bap_central(self) -> None:
+        if self.rodando:
+            return
+        pasta = self._pasta_bap_central_ativa()
+        if not pasta:
+            return
+        cli = self._cliente()
+        if not cli:
+            return
+        zerar_local = bool(self.var_zerar_bap.get())
+        self.rodando = True
+        self.sinc_bap = SincronizadorBapCentral(
+            Banco(self.banco.caminho),
+            cli,
+            pasta,
+            aviso=self.fila.put,
+            ao_erro_403=self._enfileirar_403,
+        )
+
+        def rodar() -> None:
+            try:
+                res = self.sinc_bap.executar(
+                    zerar_local=zerar_local,
+                    enviar_erp=True,
+                    salvar_pacote_vm=True,
+                    codigo_empresa=self.empresa.codigo_empresa_erp or "AM2808",
+                )
+                envio = res.get("envio") or {}
+                parados = envio.get("parados") or []
+                self.fila.put(
+                    "BAP Central → ERP concluído."
+                    + (f" Parados: {', '.join(k.ROTULOS[c] for c in parados)}." if parados else "")
+                )
+            except (ErroRede, FileNotFoundError, ValueError) as e:
+                self.fila.put(("log_erro", f"BAP Central → ERP: {e}"))
+            finally:
+                self.rodando = False
+        self._em_fundo(rodar)
+
+    def _gerar_pacote_vm(self) -> None:
+        if self.rodando:
+            return
+        pasta = self._pasta_bap_central_ativa()
+        if not pasta:
+            return
+        cod_emp = self.empresa.codigo_empresa_erp or "AM2808"
+        self.rodando = True
+
+        def rodar() -> None:
+            try:
+                self.fila.put(f"Gerando pacote privado da VM a partir de: {pasta}")
+                ext = extrair_bap_central(pasta)
+                destino = config.pasta_dados() / "carga_vm" / f"pacote_vm_{cod_emp.lower()}.json"
+                salvo = gravar_pacote_vm(ext, destino, codigo_empresa=cod_emp)
+                r = ext.resumo_contagens()
+                self.fila.put(
+                    f"Pacote da VM pronto (fora do Git): {salvo}\n"
+                    f"  Hierarquia: {r['hierarquia_pessoas']} pessoas · Pedidos: {r['pedidos_historicos']} · "
+                    f"Notas: {r['notas_historicas']} · Títulos: {r['titulos_historicos']}\n"
+                    f"  Na VM do ERP rode: node implantar_vm_thathyany.mjs --empresa {cod_emp} --pacote {salvo.name} --seco"
+                )
+            except (FileNotFoundError, ValueError) as e:
+                self.fila.put(("log_erro", f"Pacote VM: {e}"))
+            finally:
+                self.rodando = False
+        self._em_fundo(rodar)
+
     def _enviar(self) -> None:
         if self.rodando:
             return
@@ -1073,7 +1185,7 @@ class App(tk.Tk):
 
     def _alternar_auto(self) -> None:
         self.automatico = not self.automatico
-        self.bt_auto.config(text="Desligar envio automático" if self.automatico else "Ligar envio automático")
+        self.bt_auto.config(text="Desligar auto" if self.automatico else "Auto")
         self._atualizar_cabecalhos_modo()
         self._log(f"Envio automático {'ligado' if self.automatico else 'desligado'} (a cada {self.empresa.intervalo_min} min).")
         if self.automatico:
@@ -1087,12 +1199,14 @@ class App(tk.Tk):
 
     def _parar(self) -> None:
         self.automatico = False
-        self.bt_auto.config(text="Ligar envio automático")
+        self.bt_auto.config(text="Auto")
         self._atualizar_cabecalhos_modo()
         if self.sinc:
             self.sinc.cancelado = True
         if self.sinc_receb:
             self.sinc_receb.cancelado = True
+        if self.sinc_bap:
+            self.sinc_bap.cancelar()
         if self.sim_ep:
             self.sim_ep.cancelado = True
         self._log("Parada pedida: a operação em andamento termina no ERP; nada novo é enviado.")

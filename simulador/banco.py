@@ -33,7 +33,8 @@ CAMPOS_OPCIONAIS = {
     "estoque": ["previsao_chegada_em", "oc_numero", "oc_quantidade_escala4"],
     "cliente": [
         *[c.nome for c in k.CAMPOS["cliente"] if c.nome.startswith("endereco_")],
-        "credito_disponivel_cents", "credito_devolucao_cents", "inscricao_suframa",
+        "tabela_preco_external_id", "credito_disponivel_cents", "credito_devolucao_cents", "inscricao_suframa",
+        "telefone", "email", "latitude", "longitude", "observacao",
         "restringir_categorias", "categorias_liberadas",
     ],
 }
@@ -197,22 +198,27 @@ class Banco:
         self.con.execute(f"DELETE FROM {cad} WHERE external_id=?", (external_id,))
         self.con.commit()
 
-    # ------------------------------------------------------------------------------------------------- CSV
-    def importar_csv(self, cad: str, arquivo: Path) -> dict:
-        """Upsert do CSV: devolve contagens (novas, alteradas, iguais, ignoradas)."""
-        texto = arquivo.read_text(encoding="utf-8-sig")
-        sep = ";" if texto.split("\n", 1)[0].count(";") >= texto.split("\n", 1)[0].count(",") else ","
-        leitor = csv.DictReader(io.StringIO(texto), delimiter=sep)
+    def limpar_cadastros(self) -> None:
+        """Zera todos os cadastros locais e os lotes em voo/cursores locais (útil antes de uma recarga completa)."""
+        with self.con:
+            for cad in reversed(k.ORDEM):
+                self.con.execute(f"DELETE FROM {cad}")
+            self.con.execute("DELETE FROM envios_lotes")
+            self.con.execute("DELETE FROM cursores_recebimento")
+
+    # ------------------------------------------------------------------------------------------------- CSV / Lote em memória
+    def importar_linhas(self, cad: str, linhas: Iterable[dict[str, str]], cabecalho: set[str] | None = None) -> dict:
+        """Upsert de linhas em memória com controle de delta: devolve contagens (novas, alteradas, iguais, ignoradas)."""
         cols = k.colunas(cad)
-        # Sem o cabeçalho de um campo opcional, o upsert mantém o que já está gravado.
-        cabecalho = {c.strip() for c in leitor.fieldnames or ()}
-        cols = [c for c in cols if c not in CAMPOS_OPCIONAIS.get(cad, []) or c in cabecalho]
+        if cabecalho is not None:
+            cols = [c for c in cols if c not in CAMPOS_OPCIONAIS.get(cad, []) or c in cabecalho]
         c = {"novas": 0, "alteradas": 0, "iguais": 0, "ignoradas": 0}
         atuais = {r["external_id"]: dict(r) for r in self.con.execute(f"SELECT * FROM {cad}")}
         agora = k.agora_utc()
         lote = []
-        for linha in leitor:
-            linha = {(a or "").strip(): (b or "").strip() for a, b in linha.items() if a}
+        vistos: dict[str, int] = {}
+        for bruta in linhas:
+            linha = {(a or "").strip(): ("" if b is None else str(b)).strip() for a, b in bruta.items() if a}
             ext = linha.get("external_id", "")
             if not ext:
                 c["ignoradas"] += 1
@@ -224,16 +230,31 @@ class Banco:
             if velho and all((velho.get(col) or "") == novo[col] for col in cols if col != "alterado_em"):
                 c["iguais"] += 1
                 continue
+            if ext in vistos:
+                lote[vistos[ext]] = [novo[col] for col in cols]
+                continue
             c["alteradas" if velho else "novas"] += 1
-            # linha nova mantém o alterado_em do CSV (se vier); linha alterada passa a valer agora
             if velho or not novo["alterado_em"]:
                 novo["alterado_em"] = agora
+            vistos[ext] = len(lote)
             lote.append([novo[col] for col in cols])
-        marcas = ", ".join("?" for _ in cols)
-        upd = ", ".join(f"{_q(x)}=excluded.{_q(x)}" for x in cols if x != "external_id")
-        self.con.executemany(f"INSERT INTO {cad} ({', '.join(map(_q, cols))}) VALUES ({marcas}) ON CONFLICT(external_id) DO UPDATE SET {upd}", lote)
-        self.con.commit()
+        if lote:
+            marcas = ", ".join("?" for _ in cols)
+            upd = ", ".join(f"{_q(x)}=excluded.{_q(x)}" for x in cols if x != "external_id")
+            self.con.executemany(
+                f"INSERT INTO {cad} ({', '.join(map(_q, cols))}) VALUES ({marcas}) ON CONFLICT(external_id) DO UPDATE SET {upd}",
+                lote,
+            )
+            self.con.commit()
         return c
+
+    def importar_csv(self, cad: str, arquivo: Path) -> dict:
+        """Upsert do CSV: devolve contagens (novas, alteradas, iguais, ignoradas)."""
+        texto = arquivo.read_text(encoding="utf-8-sig")
+        sep = ";" if texto.split("\n", 1)[0].count(";") >= texto.split("\n", 1)[0].count(",") else ","
+        leitor = csv.DictReader(io.StringIO(texto), delimiter=sep)
+        cabecalho = {c.strip() for c in leitor.fieldnames or ()}
+        return self.importar_linhas(cad, leitor, cabecalho=cabecalho)
 
     def importar_pasta(self, pasta: Path) -> dict[str, dict]:
         res = {}

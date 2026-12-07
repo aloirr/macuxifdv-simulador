@@ -276,7 +276,7 @@ def main(seco: bool) -> None:
     for i in range(1, TOTAL_CLIENTES + 1):
         uf = r.choices(ufs, weights=[PESOS_UF[u] for u in ufs])[0]
         cod_uf = k.CODIGO_UF[uf]
-        fil, _, cidades = REGIOES[uf]
+        fil, tab, cidades = REGIOES[uf]
         cidade, cod_mun, cep_ini, cep_fim = r.choice(cidades)
         pj = r.random() < 0.89
         prazo = r.choice(prazos)
@@ -286,6 +286,7 @@ def main(seco: bool) -> None:
             "razao_social": f"Autopecas Ficticia {i:04d} Ltda" if pj else f"Cliente Ficticio {i:04d}",
             "nome_fantasia": f"Autopecas {i:04d}" if pj else "", "documento": cnpj(i) if pj else cpf(i),
             "vendedor_external_id": r.choice(vendedores), "filial_external_id": fil,
+            "tabela_preco_external_id": f"THA-TAB-{tab}",
             "limite_credito_cents": "0" if r.random() < 0.87 else str(r.choice(LIMITES)),
             "formas_pagamento": formas[prazo["forma_external_id"]], "prazo_medio_max_dias": str(round(sum(dias) / len(dias))),
             "endereco_principal_codigo_uf": cod_uf, "endereco_principal_uf": uf,

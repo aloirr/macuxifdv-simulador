@@ -665,7 +665,9 @@ def _linha_exemplo_cadastro(
             "external_id": f"SIM-CLI-{tag}", "ativo": "1", "razao_social": f"Oficina Simulada {tag} Ltda",
             "nome_fantasia": f"Oficina Simulada {tag}", "documento": _gerar_cpf_ficticio(tag),
             "vendedor_external_id": ven_ext, "filial_external_id": fil_ext,
+            "tabela_preco_external_id": ctx.get("tabela_preco_external_id") or f"TAB-SIM-{tag}",
             "limite_credito_cents": "250000", "formas_pagamento": "PIX|BOLETO",
+            "telefone": "92999990001", "email": f"contato.simulado.{tag.lower()}@exemplo.invalid",
             "endereco_principal_codigo_uf": "13", "endereco_principal_uf": "AM",
             "endereco_principal_codigo_municipio": "1302603", "endereco_principal_municipio": "Manaus",
             "endereco_principal_bairro": "Flores", "endereco_principal_cep": "69058795",
@@ -705,7 +707,7 @@ def gerar_exemplo_endpoint(
     spec: EspecificacaoEndpoint,
     banco: Banco | None = None,
     conector_id: str = "bancocliente",
-    versao_simulador: str = "1.0.14",
+    versao_simulador: str = "1.0.15",
     sufixo_sim: str | None = None,
     contexto: dict[str, str] | None = None,
 ) -> tuple[dict[str, str], str, dict | None]:
