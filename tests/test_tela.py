@@ -248,22 +248,22 @@ def test_polimento_r2_url_contextual_cliente_3_enderecos_e_textos_enxutos(app):
     app._selecionar_grupo("locais")
 
 
-def test_aba_endpoints_93_e_titulos_na_aba_dados(app):
+def test_aba_endpoints_86_e_titulos_na_aba_dados(app):
     from simulador import endpoints as ep
     from simulador.api import Resposta, ResultadoSimulacaoEndpoint
 
     total_eps = len(ep.CATALOGO_ENDPOINTS_REST)
     total_caminhos = len({e.caminho_completo for e in ep.CATALOGO_ENDPOINTS_REST})
     total_gets = sum(1 for e in ep.CATALOGO_ENDPOINTS_REST if e.metodo == "GET")
-    assert total_eps == 93
-    assert total_caminhos == 47
-    assert total_gets == 33
+    assert total_eps == 86
+    assert total_caminhos == 44
+    assert total_gets == 31
 
-    # 93 endpoints carregados na aba Endpoints (sem enderecos nem produtos/{id}/unidades)
+    # 86 endpoints carregados na aba Endpoints (sem enderecos, sem produtos/{id}/unidades e sem catalogo)
     ids_ep = list(app.grade_ep.get_children())
     assert len(ids_ep) == total_eps
     assert str(total_eps) in str(app.lbl_ep_cont.cget("text"))
-    assert all("/v1/enderecos" not in i and "/unidades" not in i for i in ids_ep)
+    assert all("/v1/enderecos" not in i and "/unidades" not in i and "/v1/catalogo" not in i for i in ids_ep)
 
     # Filtro por recurso: pedidos = 9, titulos = 6, notas-fiscais = 5
     app.var_ep_recurso.set(app._rotulo_combo_ep_recurso("pedidos"))
@@ -278,7 +278,7 @@ def test_aba_endpoints_93_e_titulos_na_aba_dados(app):
     app._listar_endpoints()
     assert len(app.grade_ep.get_children()) == 5
 
-    # Filtro por método GET em todos os recursos = 33
+    # Filtro por método GET em todos os recursos = 31
     app.var_ep_recurso.set(app._rotulo_combo_ep_recurso("todos"))
     app.var_ep_metodo.set("GET")
     app._listar_endpoints()

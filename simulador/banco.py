@@ -26,7 +26,7 @@ CAMPOS_OPCIONAIS = {
     "filial": ["regime_pis_cofins", "minimo_cif_cents", "minimo_faturamento_cents", "modalidade_frete_padrao"],
     "prazo_pagamento": ["valor_minimo_cents"],
     "produto": ["caixa_master_unidade", "caixa_master_quantidade", "caixa_master_ean",
-                "cest", "catalogo_no_external_id", "categoria", "marca_codigo", "aplicacao", "oferece_junto",
+                "cest", "arvore_catalogo", "categoria", "marca_codigo", "aplicacao", "oferece_junto",
                 "desconto_maximo_pct", "etiquetas", "similares",
                 *[f"referencia_{i}" for i in range(1, k.MAX_REFERENCIAS + 1)], *[f"marca_referencia_{i}" for i in range(1, k.MAX_REFERENCIAS + 1)]],
     "preco": ["unidade"],

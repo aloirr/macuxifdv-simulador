@@ -19,12 +19,12 @@ LIMITE_REGISTROS_LOTE = 5000
 
 # Ordem de envio: cada cadastro só referencia os anteriores.
 ORDEM = [
-    "filial", "vendedor", "forma_pagamento", "prazo_pagamento", "catalogo_no", "produto",
+    "filial", "vendedor", "forma_pagamento", "prazo_pagamento", "produto",
     "preco", "estoque", "cliente",
 ]
 ROTULOS = {
     "filial": "Filiais", "vendedor": "Vendedores", "forma_pagamento": "Formas de pagamento",
-    "prazo_pagamento": "Prazos de pagamento", "catalogo_no": "Catálogo (árvore)", "produto": "Produtos",
+    "prazo_pagamento": "Prazos de pagamento", "produto": "Produtos",
     "preco": "Preços", "estoque": "Estoque", "cliente": "Clientes",
 }
 DEPENDE = {
@@ -32,11 +32,10 @@ DEPENDE = {
     "preco": ["filial", "produto"], "estoque": ["filial", "produto"], "cliente": ["filial", "vendedor"],
 }
 
-# Mapeamento 1:1 das 9 tabelas locais para os 9 recursos de cadastros da API REST central (ADR 0027 §3.2).
+# Mapeamento 1:1 das 8 tabelas locais para os 8 recursos de cadastros da API REST central (ADR 0027 §3.2 + ADR 0035).
 RECURSO_REST: dict[str, str] = {
     "filial": "filiais",
     "vendedor": "vendedores",
-    "catalogo_no": "catalogo",
     "forma_pagamento": "formas-pagamento",
     "prazo_pagamento": "prazos-pagamento",
     "produto": "produtos",
@@ -45,9 +44,9 @@ RECURSO_REST: dict[str, str] = {
     "cliente": "clientes",
 }
 
-# Os 9 recursos REST de cadastros na ordem de dependência (sem /v1/enderecos e sem /v1/produtos/:id/unidades).
+# Os 8 recursos REST de cadastros na ordem de dependência (sem /v1/enderecos, sem /v1/produtos/:id/unidades e sem /v1/catalogo — ADR 0035).
 RECURSOS_CADASTROS_REST: tuple[str, ...] = (
-    "filiais", "vendedores", "formas-pagamento", "prazos-pagamento", "catalogo",
+    "filiais", "vendedores", "formas-pagamento", "prazos-pagamento",
     "produtos", "precos", "estoque", "clientes",
 )
 
@@ -90,7 +89,6 @@ TABELA_PARA_RECURSO_RETORNO: dict[str, str] = {
 ROTULOS_RECURSOS_REST: dict[str, str] = {
     "filiais": "Filiais",
     "vendedores": "Vendedores",
-    "catalogo": "Catálogo (árvore)",
     "formas-pagamento": "Formas de pagamento",
     "prazos-pagamento": "Prazos de pagamento",
     "produtos": "Produtos",
@@ -131,6 +129,7 @@ MAX_ETIQUETA_CHARS = 40
 MAX_SIMILARES = 50
 MAX_CATEGORIAS_LIBERADAS = 200
 NIVEL_MAXIMO_CATALOGO = 8
+MAX_ARVORE_CATALOGO_CHARS = 120
 # RN-CAD-09: códigos de forma aceitos (dicionário do tPag do ERP).
 FORMAS_ACEITAS = {"DINHEIRO", "PIX", "CARTAO", "CARTAO_CREDITO", "CARTAO_DEBITO", "BOLETO"}
 MODALIDADES_FRETE_FILIAL: tuple[str, ...] = ("cif", "fob", "retira", "terceiros")
@@ -198,15 +197,12 @@ CAMPOS: dict[str, list[Campo]] = {
     "forma_pagamento": [_t("codigo", True, 30), _t("nome", True, 60)],
     "prazo_pagamento": [_t("forma_external_id", True, 200), _t("codigo", True, 20), _t("parcelas_dias", True, None, r"^\d{1,3}(/\d{1,3})*$"),
                         _t("descricao", False, 60), Campo("valor_minimo_cents", "inteiro", False, minimo_num=0)],
-    # Nó do catálogo (CATEGORIA › SISTEMA › FAMILIA › LINHA): o pai vem antes do filho; a raiz tem pai_external_id vazio.
-    "catalogo_no": [_t("codigo", True, 60), _t("nome", True, 120), _t("pai_external_id", False, 200),
-                    Campo("nivel", "inteiro", True, minimo_num=1, maximo_num=NIVEL_MAXIMO_CATALOGO), Campo("ordem", "inteiro", True, minimo_num=0)],
     "produto": [_t("sku", True, 60), _t("nome", True, 200), _t("unidade", True, 10, UNIDADE_VENDA), _t("ean"),
                 _t("caixa_master_unidade", False, 10, UNIDADE_VENDA),
                 Campo("caixa_master_quantidade", "numero", False, minimo_num=1e-9),
                 _t("caixa_master_ean", False, 14, EAN_PADRAO),
                 _t("marca", False, 80), _t("ncm", False, None, r"^\d{8}$"), _t("cest", padrao=r"^[0-9]{7}$"),
-                _t("catalogo_no_external_id", False, 200), _t("categoria", False, 80), _t("marca_codigo", False, 30), _t("aplicacao"),
+                Campo("arvore_catalogo", "lista"), _t("categoria", False, 80), _t("marca_codigo", False, 30), _t("aplicacao"),
                 *[_t(f"referencia_{i}", False, 30) for i in range(1, MAX_REFERENCIAS + 1)],
                 *[_t(f"marca_referencia_{i}", False, 60) for i in range(1, MAX_REFERENCIAS + 1)],
                 Campo("oferece_junto", "lista"),
@@ -365,7 +361,10 @@ def para_registro(cadastro: str, linha: dict[str, str]) -> tuple[dict, list[str]
             elif c.tipo == "data":
                 valor = date.fromisoformat(bruto).isoformat()
             elif c.tipo == "lista":
-                valor = [p.strip() for p in re.split(r"[|,]", bruto) if p.strip()]
+                if c.nome == "arvore_catalogo":
+                    valor = [] if bruto == "[]" else [p.strip() for p in re.split(r"[|>]", bruto)]
+                else:
+                    valor = [p.strip() for p in re.split(r"[|,]", bruto) if p.strip()]
             else:
                 valor = bruto
         except ValueError:
@@ -433,6 +432,13 @@ def para_registro(cadastro: str, linha: dict[str, str]) -> tuple[dict, list[str]
                 erros.append("caixa_master_unidade: deve ser diferente da unidade base")
             if not cm_qtd_bruto:
                 erros.append("caixa_master_quantidade: obrigatório ao informar Caixa Master")
+        # ADR 0035: árvore do catálogo embutida no produto (até 8 níveis, cada segmento 1..120 chars; [] limpa)
+        arvore = reg.get("arvore_catalogo")
+        if arvore is not None:
+            if len(arvore) > NIVEL_MAXIMO_CATALOGO:
+                erros.append(f"arvore_catalogo: máximo de {NIVEL_MAXIMO_CATALOGO} níveis")
+            elif any(not (1 <= len(seg) <= MAX_ARVORE_CATALOGO_CHARS) for seg in arvore):
+                erros.append(f"arvore_catalogo: cada nível deve ter entre 1 e {MAX_ARVORE_CATALOGO_CHARS} caracteres")
         # T-0218 / T-0223: limites de formato de etiquetas e similares no OpenAPI v1
         etiquetas = reg.get("etiquetas")
         if etiquetas is not None:
@@ -519,6 +525,8 @@ def para_payload_unitario(
             for chave_end in ends_alterados:
                 if chave_end not in parcial and chave_end != "endereco_principal":
                     parcial[chave_end] = None
+        if cadastro == "produto" and "arvore_catalogo" in alterados and "arvore_catalogo" not in parcial:
+            parcial["arvore_catalogo"] = []
         return parcial, erros
 
     return reg, erros

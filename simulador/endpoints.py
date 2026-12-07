@@ -1,14 +1,14 @@
 """Catálogo oficial e gerador de exemplos dos endpoints da API REST Central (/v1) do Macuxi ERP.
 
-Espelho fiel do contrato REST v1 do Macuxi ERP v0.3.58 (ADR 0027 + Frente B + Fases 1–3 + Benchmark Mercos):
-- 9 cadastros × 7 operações = 63 operações (sem `/v1/enderecos` e sem `/v1/produtos/{id}/unidades`)
+Espelho fiel do contrato REST v1 do Macuxi ERP (ADR 0027 + Frente B + Fases 1–3 + Benchmark Mercos + ADR 0035):
+- 8 cadastros × 7 operações = 56 operações (sem `/v1/enderecos`, sem `/v1/produtos/{id}/unidades` e sem `/v1/catalogo`)
 - `pedidos` = 9 operações (inclui `POST /v1/pedidos/{id}/retorno` e `POST /v1/pedidos/simular-impostos`)
 - `pre-cadastros` = 5 operações
 - `notas-fiscais` (somente leitura, RN-INF-19) = 5 operações
 - `titulos` = 6 operações
 - `lotes` e `cursores` = 3 operações
 - `plataforma` (`/sinal`) e `documentacao` (`/openapi.json`) = 2 operações
-Total: 93 operações em 47 caminhos únicos.
+Total: 86 operações em 44 caminhos únicos.
 
 Todos os exemplos gerados utilizam exclusivamente registros fictícios (Regra 2).
 """
@@ -32,7 +32,6 @@ RECURSO_PARA_CADASTRO_LOCAL: dict[str, str] = {
     "vendedores": "vendedor",
     "formas-pagamento": "forma_pagamento",
     "prazos-pagamento": "prazo_pagamento",
-    "catalogo": "catalogo_no",
     "produtos": "produto",
     "precos": "preco",
     "estoque": "estoque",
@@ -47,7 +46,6 @@ ROTULOS_GRUPOS_ENDPOINTS: dict[str, str] = {
     "vendedores": "Vendedores",
     "formas-pagamento": "Formas de pagamento",
     "prazos-pagamento": "Prazos de pagamento",
-    "catalogo": "Catálogo (árvore)",
     "produtos": "Produtos",
     "precos": "Preços",
     "estoque": "Estoque",
@@ -646,15 +644,12 @@ def _linha_exemplo_cadastro(
             "external_id": f"SIM-PRA-{tag}", "ativo": "1", "forma_external_id": for_ext,
             "codigo": f"P{tag[:8]}", "parcelas_dias": "0", "descricao": f"Prazo Simulado {tag}",
         },
-        "catalogo_no": {
-            "external_id": f"SIM-CAT-{tag}", "ativo": "1", "codigo": f"CAT-{tag}",
-            "nome": f"Categoria Simulada {tag}", "pai_external_id": "", "nivel": "1", "ordem": "1",
-        },
         "produto": {
             "external_id": f"SIM-PRO-{tag}", "ativo": "1", "sku": f"SIM-SKU-{tag}",
             "nome": f"Filtro de Óleo Simulado {tag}", "unidade": "UN",
             "caixa_master_unidade": "CX", "caixa_master_quantidade": "12", "caixa_master_ean": "7891234567895",
             "marca": "BAP SIM", "ncm": "84212300", "cest": "0103700",
+            "arvore_catalogo": "PEÇAS|FILTRAÇÃO|FILTROS DE ÓLEO|LEVE",
         },
         "preco": {
             "external_id": f"SIM-PRC-{tag}", "ativo": "1", "tabela_external_id": f"TAB-SIM-{tag}",
@@ -697,7 +692,6 @@ def _campo_patch_cadastro(cad: str, payload_completo: dict) -> dict:
         "vendedor": ("nome", "Vendedor Simulado (PATCH)"),
         "forma_pagamento": ("nome", "Forma Simulada (PATCH)"),
         "prazo_pagamento": ("descricao", "Prazo Simulado (PATCH)"),
-        "catalogo_no": ("nome", "Categoria Simulada (PATCH)"),
         "produto": ("nome", "Produto Simulado (PATCH)"),
         "preco": ("preco_cents", int(payload_completo.get("preco_cents") or 4990) + 100),
         "estoque": ("saldo", int(float(payload_completo.get("saldo") or 10)) + 1),
@@ -751,7 +745,7 @@ def gerar_exemplo_endpoint(
         lote_id = ctx.get("lote_id") or _UUID_PLACEHOLDER_LOTE
         return {"id": lote_id}, "", {}
 
-    # Os 9 cadastros padrão
+    # Os 8 cadastros padrão
     if spec.cadastro_local and spec.cadastro_local in RECURSO_PARA_CADASTRO_LOCAL.values():
         cad = spec.cadastro_local
         if spec.metodo == "GET" and not spec.parametros_caminho:

@@ -1,11 +1,11 @@
 """Gera a massa de demonstração da autopeças simulada em mockup-data/ (tudo fictício e determinístico).
 
 Uso: python ferramentas/gerar_mockup.py [--catalogo <extrato.csv | BASE_BAP_UNIFICADA_PRODUTOS_BAP.xlsx>] [--sem-catalogo] [--seco]
-  --catalogo  refaz o catalogo_no.csv e o produto.csv a partir do extrato CSV (padrão: ferramentas/dados/base_bap_catalogo.csv)
-              ou da aba PRODUTOS da base unificada (.xlsx, precisa do openpyxl);
-              nunca lê as colunas de preço nem de estoque da base
+  --catalogo  refaz o produto.csv (com arvore_catalogo embutida, ADR 0035) a partir do extrato CSV
+              (padrão: ferramentas/dados/base_bap_catalogo.csv) ou da aba PRODUTOS da base unificada
+              (.xlsx, precisa do openpyxl); nunca lê as colunas de preço nem de estoque da base
   --seco      só confere e conta, sem gravar
-Gera filial, vendedor, forma_pagamento e prazo_pagamento; com --catalogo, catalogo_no e produto (com Caixa Master); e, a partir
+Gera filial, vendedor, forma_pagamento e prazo_pagamento; com --catalogo, produto (com arvore_catalogo e Caixa Master); e, a partir
 do produto.csv, preco (com unidade UN e CX), estoque e cliente (com 3 endereços IBGE embutidos: principal, cobrança e entrega).
 """
 from __future__ import annotations
@@ -92,14 +92,9 @@ NIVEIS_CATALOGO = ["CATEGORIA", "SISTEMA", "FAMILIA", "LINHA"]  # colunas da bas
 
 
 def _slug(texto: str) -> str:
-    """Normaliza um trecho do caminho: sem acento, maiúsculo, só A-Z, 0-9 e hífen (a barra é o separador do caminho)."""
+    """Normaliza um trecho do caminho para detectar segmentos vazios ou só pontuação."""
     t = unicodedata.normalize("NFKD", str(texto or "")).encode("ascii", "ignore").decode().upper()
     return re.sub(r"[^A-Z0-9]+", "-", t).strip("-")
-
-
-def id_no(caminho: list[str]) -> str:
-    """external_id determinístico do nó: THA-CAT-<CAT>/<SIS>/<FAM>/<LIN>, normalizado e com até 200 caracteres."""
-    return ("THA-CAT-" + "/".join(_slug(c) for c in caminho))[:200]
 
 
 def caminho_do_produto(d: dict) -> list[str]:
@@ -109,26 +104,8 @@ def caminho_do_produto(d: dict) -> list[str]:
         v = " ".join(str(d.get(col) or "").split())
         if not _slug(v):
             break
-        caminho.append(v)
-    return caminho
-
-
-def montar_nos(caminhos: list[list[str]]) -> list[dict]:
-    """Árvore a partir dos caminhos dos produtos: um nó por prefixo, o pai sempre antes do filho, irmãos em ordem alfabética (ordem 0, 1, 2...)."""
-    nos: dict[str, dict] = {}
-    for caminho in caminhos:
-        for n in range(1, len(caminho) + 1):
-            ext = id_no(caminho[:n])
-            if ext not in nos:
-                nos[ext] = {"external_id": ext, "ativo": "1", "codigo": _slug(caminho[n - 1])[:60], "nome": caminho[n - 1][:120],
-                            "pai_external_id": id_no(caminho[:n - 1]) if n > 1 else "", "nivel": str(n), "ordem": ""}
-    irmaos: dict[str, list[dict]] = {}
-    for no in nos.values():
-        irmaos.setdefault(no["pai_external_id"], []).append(no)
-    for lista in irmaos.values():
-        for i, no in enumerate(sorted(lista, key=lambda x: (x["nome"], x["external_id"]))):
-            no["ordem"] = str(i)
-    return sorted(nos.values(), key=lambda no: no["external_id"])  # o pai é prefixo do filho, então vem antes
+        caminho.append(v[:k.MAX_ARVORE_CATALOGO_CHARS])
+    return caminho[:k.NIVEL_MAXIMO_CATALOGO]
 
 
 PREFIXO_REFERENCIAS = "REFERENCIAS CRUZADAS -"
@@ -178,26 +155,24 @@ def ler_catalogo(catalogo: Path) -> list[dict]:
     return [{c: v for c, v in zip(cab, ln) if c in COLUNAS_CATALOGO} for ln in linhas]
 
 
-def montar_produtos_e_nos(base: list[dict]) -> tuple[list[dict], list[dict]]:
-    """Produtos (com o nó folha, a categoria, a aplicação, as referências e o oferece junto) e nós do catálogo."""
+def montar_produtos(base: list[dict]) -> list[dict]:
+    """Produtos com a árvore do catálogo embutida (`arvore_catalogo`), categoria, aplicação, referências e oferece junto (ADR 0035)."""
     base = [d for d in base if str(d.get("CODIGO_BAP") or "").strip()]
-    caminhos = {cod: caminho_do_produto(d) for d in base for cod in [str(d["CODIGO_BAP"]).strip()]}
-    nos = montar_nos([c for c in caminhos.values() if c])
     existentes = {f"THA-PRO-{str(d['CODIGO_BAP']).strip()}" for d in base}
     produtos = []
     for d in base:
         cod = str(d["CODIGO_BAP"]).strip()
-        caminho = caminhos[cod]
+        caminho = caminho_do_produto(d)
         ncm = NCM_CATEGORIA.get(str(d.get("CATEGORIA")), "87089990")
         p = {"external_id": f"THA-PRO-{cod}", "ativo": "0" if str(d.get("STATUS_CADASTRO")) == "INATIVO" else "1", "sku": cod,
              "nome": str(d.get("DESCRICAO") or cod)[:120], "unidade": "UN", "marca": "BAP", "ncm": ncm, "cest": CEST_POR_NCM.get(ncm, ""),
-             "catalogo_no_external_id": id_no(caminho) if caminho else "", "categoria": (caminho[0] if caminho else "")[:80],
+             "arvore_catalogo": "|".join(caminho), "categoria": (caminho[0] if caminho else "")[:80],
              "aplicacao": " ".join(str(d.get("APLICACAO") or "").split())[:LIMITE_APLICACAO],
              "oferece_junto": "|".join(parse_oferece_junto(d.get("OFERECA_JUNTO"), existentes, f"THA-PRO-{cod}"))}
         for i, (marca, codigo) in enumerate(parse_referencias(d.get("REFERENCIAS_CRUZADAS")), start=1):
             p[f"referencia_{i}"], p[f"marca_referencia_{i}"] = codigo, marca
         produtos.append(p)
-    return produtos, nos
+    return produtos
 
 
 def dv(base: str, pesos: list[int]) -> str:
@@ -241,7 +216,7 @@ def cadastros_base(seco: bool, catalogo: Path | None) -> None:
         prazos.append({"external_id": f"THA-PRZ-{cod}", "ativo": "1", "forma_external_id": f"THA-FOR-{forma}", "codigo": cod, "parcelas_dias": parc, "descricao": desc})
     gravar("prazo_pagamento", prazos, seco)
     if catalogo:
-        produtos, nos = montar_produtos_e_nos(ler_catalogo(catalogo))
+        produtos = montar_produtos(ler_catalogo(catalogo))
         # Caixa Master embutida nos primeiros 200 produtos ativos (substitui produto_unidade.csv, RN-CAD-24)
         ativos_cm = 0
         for p in produtos:
@@ -250,7 +225,6 @@ def cadastros_base(seco: bool, catalogo: Path | None) -> None:
                 p["caixa_master_quantidade"] = "10"
                 p["caixa_master_ean"] = ""
                 ativos_cm += 1
-        gravar("catalogo_no", nos, seco)
         gravar("produto", produtos, seco)
 
 
