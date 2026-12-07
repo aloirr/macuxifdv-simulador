@@ -1,6 +1,6 @@
 # Macuxi FDV · Simulador do banco do cliente: guia para agentes
 
-Programa para Windows (`v1.0.16`) que faz o papel do **banco de dados do cliente** numa demonstração do **Macuxi ERP** (ADR 0027 + ADR 0035): guarda os 8 cadastros locais (com `arvore_catalogo` embutida em `produto`) e os retornos operacionais/fiscais num SQLite, mostra e edita tudo numa tela (Tkinter), sincroniza via **API REST central `/v1/...`** (**12 recursos · 86 endpoints em 44 caminhos · 31 leitura**, mantendo compatibilidade com o modo legado `/v1/entrada`) e executa simulações individuais ou em bateria completa. Guia do usuário: [LEIA-ME.md](LEIA-ME.md).
+Programa para Windows (`v1.0.17`) que faz o papel do **banco de dados do cliente** numa demonstração do **Macuxi ERP** (ADR 0027 + ADR 0035): guarda os 8 cadastros locais (com `arvore_catalogo` embutida em `produto`) e os retornos operacionais/fiscais num SQLite, mostra e edita tudo numa tela (Tkinter), sincroniza via **API REST central `/v1/...`** (**12 recursos · 86 endpoints em 44 caminhos · 31 leitura**, mantendo compatibilidade com o modo legado `/v1/entrada`) e executa simulações individuais ou em bateria completa. Guia do usuário: [LEIA-ME.md](LEIA-ME.md).
 
 Tudo em **português do Brasil**: respostas, commits, docs e textos de tela. Horário para pessoas: **Manaus (UTC−4)**; confira com `TZ=America/Manaus date`.
 
@@ -8,12 +8,12 @@ Tudo em **português do Brasil**: respostas, commits, docs e textos de tela. Hor
 - `iniciar.py`: ponto de entrada (roda pelo Python no pacote sem `.exe` e é o que vira o `.exe`).
 - `Iniciar Simulador.bat`: abre o `iniciar.py` pelo Python instalado (`pyw`/`pythonw`), no pacote sem `.exe`.
 - `simulador/`
-  - `app.py`: a tela (abas Empresa, Dados, Integração, Endpoints (86) e Histórico);
+  - `app.py`: a tela (abas Empresa, Endpoints e Log);
   - `banco.py`: o SQLite (`%APPDATA%\MacuxiFDV-Simulador\banco_cliente.sqlite3`), com migração automática `ALTER TABLE` para colunas opcionais (incluindo `arvore_catalogo` em `produto`) e tabelas de retorno (`pedidos_erp`, `pre_cadastros_erp`, `notas_fiscais_erp`, `titulos_erp`);
   - `config.py`: a configuração da empresa (`empresa.json`, sem a chave) e o modo da API (`rest_v1` padrão ou `entrada_legado`);
   - `contrato.py`: o contrato da API REST `/v1` (e modo legado `/v1/entrada`), espelhado do Macuxi ERP (`packages/platform-sdk/openapi/v1.openapi.json`, `src/hub-v1.ts` e `src/api-v1.ts`), com 8 cadastros locais e 12 recursos REST;
   - `endpoints.py`: catálogo oficial dos **86 endpoints em 44 caminhos** (**31** leitura) da API REST v1 e gerador de payloads fictícios válidos (incluindo `POST /v1/pedidos/{id}/retorno` e `POST /v1/pedidos/simular-impostos`);
-  - `api.py`: cliente HTTP REST/legado, `OperadorUnitario`, `Sincronizador` (lotes até 5.000 e trava de 30%), `SincronizadorRecebimento` (delta + filtros `incluir_itens`, `dias`, `emitida_desde` em `GET /v1/notas-fiscais`) e `SimuladorEndpoints`, com `VERSAO_SIMULADOR` (`"1.0.16"`).
+  - `api.py`: cliente HTTP REST/legado, `OperadorUnitario`, `Sincronizador` (lotes até 5.000 e trava de 30%), `SincronizadorRecebimento` (delta + filtros `incluir_itens`, `dias`, `emitida_desde` em `GET /v1/notas-fiscais`) e `SimuladorEndpoints`, com `VERSAO_SIMULADOR` (`"1.0.17"`).
 - `mockup-data/`: um CSV por cadastro (`;`, UTF-8), com a massa de uma autopeças simulada.
 - `ferramentas/gerar_mockup.py`: refaz a massa a partir do catálogo do BAP.
 - `tests/`: `test_simulador.py` e `test_tela.py` (pytest).

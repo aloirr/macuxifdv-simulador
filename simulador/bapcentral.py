@@ -1123,7 +1123,14 @@ class SincronizadorBapCentral:
         arquivo_pacote_vm: Path | None = None,
         codigo_empresa: str = "AM2808",
         atualizar_git: bool = True,
+        modo_envio: str = "delta",
     ) -> dict:
+        if modo_envio not in ("delta", "completo"):
+            raise ValueError("modo_envio deve ser 'delta' ou 'completo'")
+        # Carga completa sempre substitui o banco local para garantir que o conjunto enviado reflita 100% da BAP Central
+        if modo_envio == "completo":
+            zerar_local = True
+
         git_res: dict | None = None
         if atualizar_git and (self.url_repo_bap_central or (self.pasta_bap_central / ".git").exists()):
             git_res = garantir_repo_bap_central(
@@ -1171,17 +1178,19 @@ class SincronizadorBapCentral:
         if enviar_erp:
             if self.cliente is None:
                 raise ValueError("Configure a chave da API na aba Empresa para enviar ao ERP.")
-            self.aviso(f"Enviando cadastros atualizados da BAP Central ao Macuxi ERP ({self.cliente.prefixo})...")
+            rot_modo = "carga completa (inativa antigos no ERP)" if modo_envio == "completo" else "delta"
+            self.aviso(f"Enviando cadastros da BAP Central ao Macuxi ERP ({self.cliente.prefixo} · modo {rot_modo})...")
             self._sinc = Sincronizador(
                 self.banco,
                 self.cliente,
                 aviso=self.aviso,
                 ao_erro_403=self.ao_erro_403,
             )
-            envio = self._sinc.rodada()
+            envio = self._sinc.rodada(modo=modo_envio)
 
         return {
             "cancelado": self.cancelado,
+            "modo_envio": modo_envio,
             "git": git_res,
             "resumo": extracao.resumo_contagens(),
             "importado": importado,

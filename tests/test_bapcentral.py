@@ -228,3 +228,43 @@ def test_garantir_repo_bap_central_clone_e_pull_automatico(tmp_path: Path):
     assert r_err["ok"] is False
     assert r_err["acao"] == "clone_erro"
 
+
+def test_sincronizador_bap_central_carga_completa(tmp_path: Path):
+    pasta = _criar_pasta_bap_ficticia(tmp_path / "bapcentral_fake")
+    banco = Banco(tmp_path / "sim_completo.sqlite3")
+    # Grava registro fictício antigo que deve ser zerado automaticamente na carga completa
+    banco.gravar("filial", {"external_id": "THA-FIL-ANTIGA", "ativo": "1", "codigo": "999", "nome": "Antiga"})
+    modos_enviados: list[tuple[str, str, dict | None]] = []
+
+    class ClienteFakeCompleto(ClienteApi):
+        def __init__(self) -> None:
+            super().__init__("https://erp.exemplo.invalid", "sim", "mk_test_12345678")
+            self._cursores: dict[str, dict | None] = {}
+
+        def cursor(self, cad: str) -> Resposta:
+            return Resposta(200, {"cursor": self._cursores.get(cad)}, "")
+
+        def enviar(self, corpo: dict, chave: str) -> Resposta:
+            cad = corpo["entidade"]
+            regs = corpo["registros"]
+            modos_enviados.append((cad, corpo["modo"], corpo.get("sessao")))
+            if regs:
+                ultimo = regs[-1]
+                self._cursores[cad] = {"alterado_em": ultimo["alterado_em"], "external_id": ultimo["external_id"]}
+            return Resposta(202, {"lote_id": f"lote-{cad}"}, "")
+
+        def lote(self, lote_id: str, limite_erros: int = 100) -> Resposta:
+            cad = lote_id.replace("lote-", "", 1)
+            return Resposta(200, {"status": "concluido", "cursor": self._cursores.get(cad), "contagens": {"novas": 1}, "erros": []}, "")
+
+    sinc = SincronizadorBapCentral(banco, ClienteFakeCompleto(), pasta, aviso=lambda _m: None)
+    res = sinc.executar(enviar_erp=True, modo_envio="completo", atualizar_git=False)
+    assert res["modo_envio"] == "completo"
+    assert res["envio"]["parados"] == []
+    assert all(modo == "completo" and sessao is not None and sessao["ultimo"] is True for _, modo, sessao in modos_enviados)
+    # Registro antigo THA-FIL-ANTIGA foi limpo automaticamente do banco local
+    ids_filiais = [r["external_id"] for r in banco.linhas("filial", "", 50)]
+    assert "THA-FIL-ANTIGA" not in ids_filiais
+    assert "BAP-FIL-0101002" in ids_filiais
+
+
