@@ -18,7 +18,10 @@ from __future__ import annotations
 import csv
 import gzip
 import json
+import os
 import re
+import shutil
+import subprocess
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import date
@@ -975,20 +978,133 @@ def gravar_pacote_vm(
     return destino
 
 
+def _rodar_git(cmd: list[str], cwd: Path | None = None, timeout_s: int = 180) -> subprocess.CompletedProcess:
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env.setdefault("GCM_INTERACTIVE", "never")
+    kwargs: dict = {
+        "cwd": str(cwd) if cwd else None,
+        "env": env,
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": timeout_s,
+    }
+    if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    return subprocess.run(cmd, **kwargs)
+
+
+def _commit_curto_git(pasta: Path) -> str:
+    try:
+        r = _rodar_git(["git", "-C", str(pasta), "rev-parse", "--short", "HEAD"], timeout_s=15)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def garantir_repo_bap_central(
+    pasta_destino: Path | str,
+    url_repo: str = "",
+    aviso: Callable[[str], None] = print,
+    timeout_s: int = 180,
+) -> dict:
+    """Clona a BAP Central do GitHub para `pasta_destino` (se ainda não existir) ou executa `git pull --ff-only`.
+
+    - Usa exclusivamente as credenciais já configuradas no Git/Windows do usuário (nenhum token fica no Simulador).
+    - Se a pasta já existir com arquivos locais sem `.git`, preserva os arquivos e segue normalmente.
+    - Em caso de falha de rede ou autenticação, nunca trava o Simulador: devolve status e aviso amigável.
+    """
+    destino = Path(pasta_destino).expanduser()
+    url = (url_repo or "").strip()
+    git_bin = shutil.which("git")
+
+    # 1. Pasta já é um clone Git -> atualiza com pull --ff-only
+    if (destino / ".git").exists():
+        if not git_bin:
+            msg = "Git não encontrado no PATH; usando a cópia local existente da BAP Central."
+            aviso(msg)
+            return {"ok": False, "acao": "sem_git", "pasta": str(destino), "detalhe": msg}
+        aviso(f"Atualizando repositório da BAP Central em {destino} (git pull)...")
+        try:
+            r = _rodar_git([git_bin, "-C", str(destino), "pull", "--ff-only"], timeout_s=timeout_s)
+        except subprocess.TimeoutExpired:
+            msg = "Tempo esgotado ao atualizar BAP Central do GitHub; usando a cópia local existente."
+            aviso(msg)
+            return {"ok": False, "acao": "timeout", "pasta": str(destino), "detalhe": msg}
+        except OSError as err:
+            msg = f"Não foi possível executar o Git ({err}); usando a cópia local existente."
+            aviso(msg)
+            return {"ok": False, "acao": "erro_exec", "pasta": str(destino), "detalhe": msg}
+        if r.returncode == 0:
+            sha = _commit_curto_git(destino)
+            info = (r.stdout or "").strip().splitlines()[-1] if (r.stdout or "").strip() else "atualizado"
+            aviso(f"BAP Central atualizada do GitHub ({destino} · commit {sha or '-'} · {info}).")
+            return {"ok": True, "acao": "atualizado", "pasta": str(destino), "commit": sha, "detalhe": info}
+        err_txt = ((r.stderr or r.stdout or "").strip().splitlines() or ["erro desconhecido"])[-1][:220]
+        msg = f"Não foi possível atualizar BAP Central do GitHub ({err_txt}). Usando dados locais existentes."
+        aviso(msg)
+        return {"ok": False, "acao": "pull_erro", "pasta": str(destino), "detalhe": err_txt}
+
+    # 2. Pasta já existe com arquivos mas não é clone Git -> preserva sem sobrescrever
+    if destino.exists() and any(destino.iterdir()):
+        aviso(f"Pasta local da BAP Central ({destino}) já possui arquivos (sem .git); usando dados locais.")
+        return {"ok": True, "acao": "local", "pasta": str(destino), "detalhe": "pasta local existente"}
+
+    # 3. Pasta não existe (ou está vazia) -> clona do GitHub
+    if not url:
+        msg = f"Pasta da BAP Central não encontrada ({destino}) e nenhum repositório Git foi configurado."
+        aviso(msg)
+        return {"ok": False, "acao": "sem_url", "pasta": str(destino), "detalhe": msg}
+    if not git_bin:
+        msg = "Git não encontrado no Windows. Instale o Git for Windows para clonar a BAP Central automaticamente."
+        aviso(msg)
+        return {"ok": False, "acao": "sem_git", "pasta": str(destino), "detalhe": msg}
+
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    aviso(f"Clonando BAP Central do GitHub para {destino} (git clone --depth 1)...")
+    try:
+        r = _rodar_git([git_bin, "clone", "--depth", "1", url, str(destino)], timeout_s=timeout_s)
+    except subprocess.TimeoutExpired:
+        msg = "Tempo esgotado ao clonar a BAP Central do GitHub."
+        aviso(msg)
+        return {"ok": False, "acao": "timeout", "pasta": str(destino), "detalhe": msg}
+    except OSError as err:
+        msg = f"Não foi possível executar o Git ({err})."
+        aviso(msg)
+        return {"ok": False, "acao": "erro_exec", "pasta": str(destino), "detalhe": msg}
+
+    if r.returncode == 0:
+        sha = _commit_curto_git(destino)
+        aviso(f"BAP Central clonada com sucesso em {destino} (commit {sha or '-'}).")
+        return {"ok": True, "acao": "clonado", "pasta": str(destino), "commit": sha, "detalhe": "clone concluído"}
+
+    err_txt = ((r.stderr or r.stdout or "").strip().splitlines() or ["erro desconhecido"])[-1][:220]
+    msg = (
+        f"Não foi possível clonar BAP Central para {destino} ({err_txt}). "
+        f"Confira a internet e o login do Git/GitHub no Windows."
+    )
+    aviso(msg)
+    return {"ok": False, "acao": "clone_erro", "pasta": str(destino), "detalhe": err_txt}
+
+
 class SincronizadorBapCentral:
-    """Orquestrador de 1 clique: lê pasta local BAP Central → importa no SQLite → envia ao ERP via REST /v1."""
+    """Orquestrador de 1 clique: atualiza Git da BAP Central → importa no SQLite → envia ao ERP via REST /v1."""
 
     def __init__(
         self,
         banco: Banco,
         cliente: ClienteApi | None,
         pasta_bap_central: Path | str,
+        url_repo_bap_central: str = "",
         aviso: Callable[[str], None] = print,
         ao_erro_403: Callable[[ErroAmigavel], None] | None = None,
     ):
         self.banco = banco
         self.cliente = cliente
         self.pasta_bap_central = Path(pasta_bap_central)
+        self.url_repo_bap_central = (url_repo_bap_central or "").strip()
         self.aviso = aviso
         self.ao_erro_403 = ao_erro_403
         self.cancelado = False
@@ -1006,14 +1122,25 @@ class SincronizadorBapCentral:
         salvar_pacote_vm: bool = False,
         arquivo_pacote_vm: Path | None = None,
         codigo_empresa: str = "AM2808",
+        atualizar_git: bool = True,
     ) -> dict:
+        git_res: dict | None = None
+        if atualizar_git and (self.url_repo_bap_central or (self.pasta_bap_central / ".git").exists()):
+            git_res = garantir_repo_bap_central(
+                self.pasta_bap_central,
+                url_repo=self.url_repo_bap_central,
+                aviso=self.aviso,
+            )
+            if self.cancelado:
+                return {"cancelado": True, "git": git_res}
+
         self.aviso(f"Lendo dados atualizados da BAP Central em: {self.pasta_bap_central}")
         extracao = extrair_bap_central(self.pasta_bap_central)
         for av in extracao.avisos:
             self.aviso(f"Aviso BAP Central: {av}")
 
         if self.cancelado:
-            return {"cancelado": True, "resumo": extracao.resumo_contagens()}
+            return {"cancelado": True, "git": git_res, "resumo": extracao.resumo_contagens()}
 
         if zerar_local:
             self.aviso("Zerando cadastros antigos no banco local do Simulador...")
@@ -1022,7 +1149,7 @@ class SincronizadorBapCentral:
         importado: dict[str, dict] = {}
         for cad in k.ORDEM:
             if self.cancelado:
-                return {"cancelado": True, "importado": importado}
+                return {"cancelado": True, "git": git_res, "importado": importado}
             res = self.banco.importar_linhas(cad, extracao.cadastros[cad])
             importado[cad] = res
             self.aviso(
@@ -1055,6 +1182,7 @@ class SincronizadorBapCentral:
 
         return {
             "cancelado": self.cancelado,
+            "git": git_res,
             "resumo": extracao.resumo_contagens(),
             "importado": importado,
             "envio": envio,

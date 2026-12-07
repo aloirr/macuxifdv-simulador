@@ -707,7 +707,7 @@ def gerar_exemplo_endpoint(
     spec: EspecificacaoEndpoint,
     banco: Banco | None = None,
     conector_id: str = "bancocliente",
-    versao_simulador: str = "1.0.15",
+    versao_simulador: str = "1.0.16",
     sufixo_sim: str | None = None,
     contexto: dict[str, str] | None = None,
 ) -> tuple[dict[str, str], str, dict | None]:

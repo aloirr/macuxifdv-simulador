@@ -173,3 +173,58 @@ def test_sincronizador_bap_central_um_clique(tmp_path: Path):
     assert any(x.startswith("cliente:2") for x in enviados)
     assert Path(res["pacote_vm"]).exists()
     assert banco.contar("cliente") == 2
+
+
+def test_garantir_repo_bap_central_clone_e_pull_automatico(tmp_path: Path):
+    import subprocess
+    from simulador.bapcentral import garantir_repo_bap_central
+
+    def _git(cmd: list[str], cwd: Path) -> None:
+        subprocess.run(["git", *cmd], cwd=cwd, check=True, capture_output=True, text=True)
+
+    # Cria repositório remoto local (bare) e uma origem para gerar commits fictícios
+    remoto = tmp_path / "remoto.git"
+    origem = tmp_path / "origem"
+    remoto.mkdir()
+    origem.mkdir()
+    _git(["init", "--bare", "-b", "main"], remoto)
+    _git(["init", "-b", "main"], origem)
+    _git(["config", "user.email", "teste@exemplo.invalid"], origem)
+    _git(["config", "user.name", "Teste Simulador"], origem)
+    (origem / "versao.txt").write_text("v1\n", encoding="utf-8")
+    _git(["add", "versao.txt"], origem)
+    _git(["commit", "-m", "commit 1"], origem)
+    _git(["remote", "add", "origin", str(remoto)], origem)
+    _git(["push", "-u", "origin", "main"], origem)
+
+    # 1. Clone automático quando a pasta de destino ainda não existe
+    destino = tmp_path / "repositorios" / "bapcentral"
+    r_clone = garantir_repo_bap_central(destino, url_repo=str(remoto), aviso=lambda _m: None)
+    assert r_clone["ok"] is True
+    assert r_clone["acao"] == "clonado"
+    assert (destino / "versao.txt").read_text(encoding="utf-8").strip() == "v1"
+
+    # 2. Novo commit no remoto -> pull automático traz a versão nova
+    (origem / "versao.txt").write_text("v2-atualizada\n", encoding="utf-8")
+    _git(["add", "versao.txt"], origem)
+    _git(["commit", "-m", "commit 2"], origem)
+    _git(["push", "origin", "main"], origem)
+
+    r_pull = garantir_repo_bap_central(destino, url_repo=str(remoto), aviso=lambda _m: None)
+    assert r_pull["ok"] is True
+    assert r_pull["acao"] == "atualizado"
+    assert (destino / "versao.txt").read_text(encoding="utf-8").strip() == "v2-atualizada"
+
+    # 3. Pasta local com arquivos sem .git é preservada sem erro
+    pasta_local = tmp_path / "pasta_sem_git"
+    pasta_local.mkdir()
+    (pasta_local / "arquivo.txt").write_text("local", encoding="utf-8")
+    r_local = garantir_repo_bap_central(pasta_local, url_repo=str(remoto), aviso=lambda _m: None)
+    assert r_local["ok"] is True
+    assert r_local["acao"] == "local"
+
+    # 4. Falha em URL inválida não quebra o Simulador
+    r_err = garantir_repo_bap_central(tmp_path / "destino_falha", url_repo=str(tmp_path / "nao_existe.git"), aviso=lambda _m: None)
+    assert r_err["ok"] is False
+    assert r_err["acao"] == "clone_erro"
+

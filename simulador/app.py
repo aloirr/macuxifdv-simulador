@@ -10,6 +10,7 @@ Abas:
 from __future__ import annotations
 
 import json
+import os
 import queue
 import threading
 import tkinter as tk
@@ -34,7 +35,7 @@ from .api import (
     explicar,
 )
 from .banco import Banco, formatar_historico_txt, parsear_data_filtro
-from .bapcentral import SincronizadorBapCentral, extrair_bap_central, gravar_pacote_vm
+from .bapcentral import SincronizadorBapCentral, extrair_bap_central, garantir_repo_bap_central, gravar_pacote_vm
 
 AZUL = "#0B3B5C"
 VERDE = "#166534"
@@ -108,6 +109,8 @@ class App(tk.Tk):
         self.after(300, self._ler_fila)
         if all(self.banco.contar(c) == 0 for c in k.ORDEM) and self.empresa.pasta_csv.exists():
             self.after(500, self._importar_pasta)
+        if self.empresa.pasta_bap_central and not os.environ.get("PYTEST_CURRENT_TEST"):
+            self.after(700, self._atualizar_repo_bap_ao_abrir)
 
     def _estilo(self) -> None:
         s = ttk.Style(self)
@@ -193,19 +196,20 @@ class App(tk.Tk):
         self._campo(dir_, 3, "intervalo_min", "Envio automático a cada (min)")
         self._campo(dir_, 4, "pasta_mockup", "Pasta dos CSV (vazio = mockup-data)")
         self._campo(dir_, 5, "pasta_bap_central", "Pasta BAP Central (atualização 1 clique)")
+        self._campo(dir_, 6, "repo_bap_central", "Repositório Git BAP Central (clone/pull)")
 
-        ttk.Label(dir_, text="Nova chave da API").grid(row=6, column=0, sticky="w", pady=4, padx=(0, 12))
+        ttk.Label(dir_, text="Nova chave da API").grid(row=7, column=0, sticky="w", pady=4, padx=(0, 12))
         self.var_chave = tk.StringVar()
-        ttk.Entry(dir_, textvariable=self.var_chave, show="•").grid(row=6, column=1, sticky="ew", pady=4)
+        ttk.Entry(dir_, textvariable=self.var_chave, show="•").grid(row=7, column=1, sticky="ew", pady=4)
 
-        ttk.Label(dir_, text="Chave guardada").grid(row=7, column=0, sticky="w", pady=4, padx=(0, 12))
+        ttk.Label(dir_, text="Chave guardada").grid(row=8, column=0, sticky="w", pady=4, padx=(0, 12))
         self.lbl_chave = ttk.Label(
             dir_,
             text=self._texto_chave_guardada(),
             foreground=AZUL,
             font=("Consolas", 9, "bold"),
         )
-        self.lbl_chave.grid(row=7, column=1, sticky="w", pady=4)
+        self.lbl_chave.grid(row=8, column=1, sticky="w", pady=4)
 
         self.lbl_cabecalhos_info = ttk.Label(
             dir_,
@@ -214,7 +218,7 @@ class App(tk.Tk):
             wraplength=500,
             justify="left",
         )
-        self.lbl_cabecalhos_info.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(12, 0))
+        self.lbl_cabecalhos_info.grid(row=9, column=0, columnspan=2, sticky="ew", pady=(10, 0))
 
         faixa_seg = ttk.Frame(f)
         faixa_seg.pack(fill="x", pady=(8, 6))
@@ -1068,12 +1072,33 @@ class App(tk.Tk):
                 config.salvar(self.empresa)
         return pasta
 
+    def _repo_bap_central_ativo(self) -> str:
+        return (
+            self.vars["repo_bap_central"].get().strip()
+            if hasattr(self, "vars") and "repo_bap_central" in self.vars
+            else self.empresa.repo_bap_central
+        )
+
+    def _atualizar_repo_bap_ao_abrir(self) -> None:
+        pasta = (self.empresa.pasta_bap_central or "").strip()
+        repo = (self.empresa.repo_bap_central or "").strip()
+        if not pasta or not (repo or (Path(pasta) / ".git").exists()):
+            return
+
+        def rodar() -> None:
+            try:
+                garantir_repo_bap_central(pasta, url_repo=repo, aviso=self.fila.put)
+            except Exception as e:  # noqa: BLE001
+                self.fila.put(("log_erro", f"BAP Central (Git ao abrir): {e}"))
+        self._em_fundo(rodar)
+
     def _sincronizar_bap_central(self) -> None:
         if self.rodando:
             return
         pasta = self._pasta_bap_central_ativa()
         if not pasta:
             return
+        repo = self._repo_bap_central_ativo()
         cli = self._cliente()
         if not cli:
             return
@@ -1083,6 +1108,7 @@ class App(tk.Tk):
             Banco(self.banco.caminho),
             cli,
             pasta,
+            url_repo_bap_central=repo,
             aviso=self.fila.put,
             ao_erro_403=self._enfileirar_403,
         )
@@ -1113,11 +1139,14 @@ class App(tk.Tk):
         pasta = self._pasta_bap_central_ativa()
         if not pasta:
             return
+        repo = self._repo_bap_central_ativo()
         cod_emp = self.empresa.codigo_empresa_erp or "AM2808"
         self.rodando = True
 
         def rodar() -> None:
             try:
+                if repo or (Path(pasta) / ".git").exists():
+                    garantir_repo_bap_central(pasta, url_repo=repo, aviso=self.fila.put)
                 self.fila.put(f"Gerando pacote privado da VM a partir de: {pasta}")
                 ext = extrair_bap_central(pasta)
                 destino = config.pasta_dados() / "carga_vm" / f"pacote_vm_{cod_emp.lower()}.json"

@@ -15,6 +15,8 @@ SERVICO_COFRE = "MacuxiFDV-Simulador"
 MODO_REST_V1 = "rest_v1"
 MODO_ENTRADA_LEGADO = "entrada_legado"
 MODOS_API = (MODO_REST_V1, MODO_ENTRADA_LEGADO)
+PASTA_BAP_CENTRAL_PADRAO = r"C:\repositorios\bapcentral" if os.name == "nt" else ""
+REPO_BAP_CENTRAL_PADRAO = "https://github.com/aloirr/bapcentral.git"
 
 try:  # pragma: no cover - depende do sistema
     import keyring  # type: ignore
@@ -51,7 +53,8 @@ class Empresa:
     modo_api: str = MODO_REST_V1
     intervalo_min: int = 15
     pasta_mockup: str = ""
-    pasta_bap_central: str = ""
+    pasta_bap_central: str = PASTA_BAP_CENTRAL_PADRAO
+    repo_bap_central: str = REPO_BAP_CENTRAL_PADRAO
 
     def __post_init__(self) -> None:
         if self.modo_api not in MODOS_API:
