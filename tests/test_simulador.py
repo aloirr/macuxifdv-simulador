@@ -780,7 +780,7 @@ def test_aba_dados_mostra_alterado_em_na_hora_local():
 # ---------------------------------------------------------------------------------------------- API REST /v1 (ADR 0027)
 def test_versao_simulador_nao_sobe_antes_da_release():
     from simulador.api import VERSAO_SIMULADOR
-    assert VERSAO_SIMULADOR == "1.0.17"
+    assert VERSAO_SIMULADOR == "1.0.18"
 
 
 def test_config_modo_api_retrocompativel_e_sem_chave_no_json(tmp_path, monkeypatch):
@@ -1282,7 +1282,7 @@ def test_esperar_usa_prefixo_do_cliente_em_erro_403_legado(monkeypatch):
     from simulador import config
     from simulador.api import ClienteApi, VERSAO_SIMULADOR
 
-    assert VERSAO_SIMULADOR == "1.0.17"
+    assert VERSAO_SIMULADOR == "1.0.18"
     assert not hasattr(ClienteApi, "testar_conexao_e_permissoes")
     assert not hasattr(ClienteApi, "listar_unidades_produto")
 
@@ -1727,7 +1727,7 @@ def test_formatar_historico_txt_e_seguranca_sem_segredos():
     from simulador.api import VERSAO_SIMULADOR
     from simulador.banco import Banco, formatar_historico_txt
 
-    assert VERSAO_SIMULADOR == "1.0.17"
+    assert VERSAO_SIMULADOR == "1.0.18"
     tz_manaus = timezone(timedelta(hours=-4))
     banco = Banco(":memory:")
     segredo_custom = "SEGREDO_EXTERNO_NAO_VAZAR_999"
@@ -2218,7 +2218,111 @@ def test_v1_0_13_migracao_sqlite_antigo_e_retrocompatibilidade_csv(tmp_path):
     banco.con.close()
 
 
+def test_v1_0_18_subdominio_empresa_links_ambiente_e_retrocompatibilidade(tmp_path, monkeypatch):
+    """Valida subdomínio normalizado (sem acento), domínio de login/e-mail, links da VM e carga retrocompatível."""
+    from simulador import config
+    from simulador.api import VERSAO_SIMULADOR
+
+    assert VERSAO_SIMULADOR == "1.0.18"
+    assert config.normalizar_subdominio("Thathyany Auto Peças!") == "thathyany-auto-pecas"
+    assert config.normalizar_subdominio("   ") == "thathyany"
+    assert config.dominio_base_ambiente("https://erp.macuxifdv.com.br") == "macuxifdv.com.br"
+    assert config.dominio_base_ambiente("https://erp.homolog.exemplo.com.br/") == "homolog.exemplo.com.br"
+    assert config.dominio_empresa("Thathyany", "https://erp.macuxifdv.com.br") == "thathyany.macuxifdv.com.br"
+
+    links = config.links_ambiente("https://erp.macuxifdv.com.br")
+    assert links == {
+        "erp": "https://erp.macuxifdv.com.br",
+        "fdv": "https://fdv.macuxifdv.com.br",
+        "biblioteca": "https://biblioteca.macuxifdv.com.br",
+        "mail": "https://mail.macuxifdv.com.br",
+    }
+
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    pasta = config.pasta_dados()
+    (pasta / "empresa.json").write_text(
+        '{"razao_social":"Auto Peças Teste","nome_fantasia":"Minha Loja","codigo_empresa_erp":"AM2808","erp_url":"https://erp.macuxifdv.com.br"}',
+        encoding="utf-8",
+    )
+    emp = config.carregar()
+    assert emp.subdominio_empresa == "minha-loja"
+    assert emp.codigo_empresa_erp == "AM2808"
 
 
+def test_v1_0_18_reiniciar_sincronizacao_preserva_8_cadastros_locais():
+    """Reiniciar sincronização limpa cursores, lotes e retornos do ERP preservando os 8 cadastros locais."""
+    banco = Banco(":memory:")
+    banco.gravar("produto", {"external_id": "P-LOCAL-1", "ativo": "1", "sku": "P-LOCAL-1", "nome": "Filtro", "unidade": "UN"})
+    banco.gravar("cliente", {"external_id": "C-LOCAL-1", "ativo": "1", "razao_social": "Cliente Fictício"})
+    assert banco.tem_estado_sincronizacao() is False
+
+    banco.salvar_cursor_recebimento("dest-1", "pedidos", "2026-12-09T10:00:00.000Z", None, 1)
+    banco.gravar_recebidos("pedidos_erp", [
+        {"id": "ped-1", "external_id": "EXT-1", "numero_erp": "100", "status": "aprovado", "total_cents": 1000, "updated_at": "2026-12-09T10:00:00.000Z"},
+    ])
+    banco.gravar_recebidos("notas_fiscais_erp", [
+        {"id": "nf-1", "pedido_id": "ped-1", "numero": "50", "serie": "1", "status": "autorizada", "valor_total_cents": 1000, "emitida_em": "2026-12-09T10:05:00.000Z"},
+    ])
+    banco.registrar_operacao_rest("produto", "lote", "POST /v1/produtos/lotes", "concluido", 200, "lote-antigo")
+    assert banco.tem_estado_sincronizacao() is True
+
+    removidos = banco.reiniciar_sincronizacao()
+    assert removidos["cursores_recebimento"] == 1
+    assert removidos["pedidos_erp"] == 1
+    assert removidos["notas_fiscais_erp"] == 1
+    assert banco.tem_estado_sincronizacao() is False
+    assert banco.contar("produto") == 1
+    assert banco.contar("cliente") == 1
+    assert len(banco.historico()) == 1
+    banco.con.close()
 
 
+def test_v1_0_18_diagnostico_saude_servidor_e_banco(monkeypatch):
+    """Valida diagnóstico de saúde enxuto sem jargão de bastidor para operação, configuração inicial, banco e 530."""
+    import urllib.request
+    from simulador import config
+    from simulador.api import ClienteApi, resumir_saude
+
+    assert config.host_erp("https://erp.macuxifdv.com.br") == "erp.macuxifdv.com.br"
+    ok = resumir_saude(
+        Resposta(200, {"ok": True, "versao": "v0.3.80", "modo": "operacao", "banco": "ok", "smtp": "ativo"}, latencia_ms=42),
+        host="erp.macuxifdv.com.br",
+    )
+    assert ok["nivel"] == "ok"
+    assert ok["resumo"] == "Servidor online (erp.macuxifdv.com.br) · v0.3.80 (42 ms)"
+    assert "SMTP" not in ok["resumo"] and "Modo operação" not in ok["resumo"]
+
+    prim = resumir_saude(Resposta(200, {"versao": "v0.3.80", "modo": "primeira_configuracao", "banco": "pendente"}))
+    assert prim["nivel"] == "aviso" and "configuração inicial" in prim["resumo"] and "/primeira-configuracao" not in prim["resumo"]
+
+    manut = resumir_saude(Resposta(503, {"versao": "v0.3.80", "modo": "manutencao_banco", "banco": "indisponivel"}))
+    assert manut["nivel"] == "erro" and "Banco indisponível" in manut["resumo"] and "manutencao_banco" not in manut["resumo"]
+
+    tunel = resumir_saude(Resposta(530, None, texto="error code: 1033"))
+    assert tunel["nivel"] == "erro" and "530" in tunel["resumo"] and "VM" not in tunel["resumo"] and "/v1/saude" not in tunel["resumo"]
+
+    requisicoes = []
+
+    class _RespFake:
+        status = 200
+        headers = {"Content-Type": "application/json"}
+
+        def read(self):
+            return b'{"ok":true,"versao":"v0.3.80","modo":"operacao","banco":"ok","smtp":"ativo"}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=None):
+        requisicoes.append((req.get_method(), req.full_url, dict(req.header_items())))
+        return _RespFake()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    cli = ClienteApi("https://erp.macuxifdv.com.br", "bancocliente", "mk_live_SEGREDO_NAO_VAZAR")
+    r = cli.consultar_saude()
+    assert r.status == 200 and r.json["versao"] == "v0.3.80"
+    assert requisicoes[0][0] == "GET" and requisicoes[0][1] == "https://erp.macuxifdv.com.br/v1/saude"
+    assert not any(k_h.lower() == "authorization" for k_h in requisicoes[0][2])

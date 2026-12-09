@@ -8,15 +8,15 @@
  *
  * Uso na VM do ERP (recomendado fazer backup via `dbctl` antes):
  *   1) Conferência seca (não altera nada):
- *      DATABASE_URL=... node implantar_vm_thathyany.mjs --empresa AM2808 --pacote /tmp/pacote_vm_am2808.json --seco
+ *      DATABASE_URL=... node implantar_vm_thathyany.mjs --empresa thathyany --pacote /tmp/pacote_vm_thathyany.json --seco
  *
  *   2) Passo A — Zerar base fictícia anterior da empresa (preserva tenant, admin, credenciais API e FDV):
- *      DATABASE_URL=... node implantar_vm_thathyany.mjs --empresa AM2808 --somente-zerar --executar --confirmar-empresa AM2808
+ *      DATABASE_URL=... node implantar_vm_thathyany.mjs --empresa thathyany --somente-zerar --executar --confirmar-empresa thathyany
  *
- *   3) Passo B — No PC, clique em "Atualizar BAP Central → ERP" no Simulador (sobe os 9 cadastros via REST /v1).
+ *   3) Passo B — No PC, clique em "Enviar" na aba Endpoints do Simulador (sobe os 8 cadastros via REST /v1).
  *
  *   4) Passo C — Aplicar hierarquia + pedidos históricos + notas (Homologação) + títulos:
- *      DATABASE_URL=... node implantar_vm_thathyany.mjs --empresa AM2808 --pacote /tmp/pacote_vm_am2808.json --executar --confirmar-empresa AM2808
+ *      DATABASE_URL=... node implantar_vm_thathyany.mjs --empresa thathyany --pacote /tmp/pacote_vm_thathyany.json --executar --confirmar-empresa thathyany
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
@@ -55,12 +55,12 @@ function parseArgs(argv) {
     else if (a === '--confirmar-empresa') args.confirmarEmpresa = (argv[++i] || '').trim();
     else if (a === '--seco') { args.seco = true; args.executar = false; }
     else if (a === '--executar') { args.executar = true; args.seco = false; }
-    else if (a === '--zerar') args.zerar = true;
+    else if (a === '--zerar') { args.zerar = true; }
     else if (a === '--somente-zerar') { args.somenteZerar = true; args.zerar = true; }
     else if (a === '--ajuda' || a === '-h') {
       console.log(
-        'Uso: DATABASE_URL=... node implantar_vm_thathyany.mjs --empresa <slug|codigo> ' +
-        '[--pacote <arquivo.json>] [--seco | --executar --confirmar-empresa <slug|codigo>] [--zerar | --somente-zerar]',
+        'Uso: DATABASE_URL=... node implantar_vm_thathyany.mjs --empresa <subdominio|slug|uuid> ' +
+        '[--pacote <arquivo.json>] [--seco | --executar --confirmar-empresa <subdominio|slug|uuid>] [--zerar | --somente-zerar]',
       );
       process.exit(0);
     }
@@ -101,11 +101,17 @@ const UF_IBGE = {
 
 async function localizarTenant(client, identificador) {
   const idLimpo = identificador.trim();
+  const temSub = await client.query(
+    `SELECT 1 FROM information_schema.columns
+      WHERE table_schema = 'plataforma' AND table_name = 'tenant' AND column_name = 'slug_subdominio'
+      LIMIT 1`,
+  );
+  const filtroSub = temSub.rows.length > 0 ? `OR lower(coalesce(slug_subdominio, '')) = lower($1)` : '';
   const r = await client.query(
     `SELECT id, slug, nome
        FROM plataforma.tenant
       WHERE deleted_at IS NULL
-        AND (lower(slug) = lower($1) OR lower(coalesce(external_id, '')) = lower($1) OR id::text = $1)
+        AND (lower(slug) = lower($1) ${filtroSub} OR lower(coalesce(external_id, '')) = lower($1) OR id::text = $1)
       LIMIT 2`,
     [idLimpo],
   );
@@ -113,7 +119,7 @@ async function localizarTenant(client, identificador) {
     throw new Error(`Empresa "${idLimpo}" não encontrada em plataforma.tenant.`);
   }
   if (r.rows.length > 1) {
-    throw new Error(`Mais de uma empresa corresponde a "${idLimpo}". Informe o slug exato ou UUID.`);
+    throw new Error(`Mais de uma empresa corresponde a "${idLimpo}". Informe o subdomínio exato ou UUID.`);
   }
   return r.rows[0];
 }

@@ -406,3 +406,71 @@ def test_formulario_cliente_campos_aditivos_e_altura_tela(app, monkeypatch):
     finally:
         if janela.winfo_exists():
             janela.destroy()
+
+
+def test_v1_0_18_empresa_subdominio_links_saude_e_reiniciar(app, monkeypatch):
+    from tkinter import messagebox
+    from simulador.api import Resposta, resumir_saude
+
+    monkeypatch.setattr(messagebox, "showinfo", lambda *a, **kw: None)
+    monkeypatch.setattr(messagebox, "showwarning", lambda *a, **kw: None)
+    monkeypatch.setattr(messagebox, "askyesno", lambda *a, **kw: True)
+
+    # Aba Empresa: Subdomínio sem Código ERP, Domínio @slug e 4 links oficiais clicáveis sem duplicar https://
+    assert "subdominio_empresa" in app.vars
+    assert "codigo_empresa_erp" not in app.vars
+    app.vars["subdominio_empresa"].set("Thathyany Auto Peças!")
+    app.vars["erp_url"].set("https://erp.macuxifdv.com.br")
+    app._salvar_empresa()
+    app.update_idletasks()
+
+    assert app.empresa.subdominio_empresa == "thathyany-auto-pecas"
+    assert str(app.lbl_dominio_emp.cget("text")) == "@thathyany-auto-pecas.macuxifdv.com.br"
+    assert app._urls_links_ambiente == {
+        "erp": "https://erp.macuxifdv.com.br",
+        "fdv": "https://fdv.macuxifdv.com.br",
+        "biblioteca": "https://biblioteca.macuxifdv.com.br",
+        "mail": "https://mail.macuxifdv.com.br",
+    }
+    assert str(app.lbl_links_ambiente["erp"].cget("text")) == "Macuxi ERP ↗"
+    assert "erp.macuxifdv.com.br" in str(app.lbl_modo_badge.cget("text"))
+    assert app.faixa_empresa_status.winfo_manager() == "pack"
+
+    app.vars["subdominio_empresa"].set("thathyany")
+    app._salvar_empresa()
+
+    # Troca de conector com estado anterior dispara pergunta de reinício (UX-6)
+    perguntas = []
+    monkeypatch.setattr(messagebox, "askyesno", lambda tit, msg: perguntas.append((tit, msg)) or False)
+    app.banco.salvar_cursor_recebimento("dest-ui", "pedidos", "2026-12-09T10:00:00.000Z", None, 1)
+    app.vars["conector_id"].set("outroconector")
+    app._salvar_empresa()
+    assert len(perguntas) == 1 and "Reiniciar sincronização" in perguntas[0][0]
+    app.vars["conector_id"].set("bancocliente")
+    monkeypatch.setattr(messagebox, "askyesno", lambda *a, **kw: True)
+    app._salvar_empresa()
+
+    # Aba Endpoints: faixa condicional de saúde enxuta (oculta por padrão, exibe ok/erro e some ao limpar)
+    app._mostrar_saude_servidor(None)
+    assert app.faixa_saude.winfo_manager() == ""
+    app._mostrar_saude_servidor(
+        resumir_saude(
+            Resposta(200, {"versao": "v0.3.80", "modo": "operacao", "banco": "ok", "smtp": "ativo"}, latencia_ms=35),
+        )
+    )
+    assert app.faixa_saude.winfo_manager() == "pack"
+    assert "Servidor online · v0.3.80" in str(app.lbl_saude_resumo.cget("text"))
+
+    app._mostrar_saude_servidor(resumir_saude(Resposta(530, None)))
+    assert "530" in str(app.lbl_saude_resumo.cget("text"))
+
+    # Reiniciar sincronização limpa cursores/retornos e preserva os 8 cadastros locais
+    app.banco.salvar_cursor_recebimento("dest-ui", "pedidos", "2026-12-09T10:00:00.000Z", None, 1)
+    assert app.banco.tem_estado_sincronizacao() is True
+    qtd_produtos_antes = app.banco.contar("produto")
+    app._reiniciar_sincronizacao()
+    assert app.banco.tem_estado_sincronizacao() is False
+    assert app.banco.contar("produto") == qtd_produtos_antes
+    assert app.faixa_saude.winfo_manager() == ""
+
+

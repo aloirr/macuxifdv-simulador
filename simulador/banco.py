@@ -206,6 +206,37 @@ class Banco:
             self.con.execute("DELETE FROM envios_lotes")
             self.con.execute("DELETE FROM cursores_recebimento")
 
+    def tem_estado_sincronizacao(self) -> bool:
+        """Retorna True se houver lotes em voo, cursores ou retornos de sincronizações anteriores no SQLite."""
+        tabelas = (
+            "envios_lotes",
+            "cursores_recebimento",
+            "pedidos_erp",
+            "pre_cadastros_erp",
+            "notas_fiscais_erp",
+            "titulos_erp",
+        )
+        return any(self.con.execute(f"SELECT count(*) FROM {t}").fetchone()[0] > 0 for t in tabelas)
+
+    def reiniciar_sincronizacao(self, limpar_historico: bool = False) -> dict[str, int]:
+        """Limpa cursores, lotes pendentes e retornos do ERP (nova VM/banco), preservando os 8 cadastros locais."""
+        tabelas = [
+            "envios_lotes",
+            "cursores_recebimento",
+            "pedidos_erp",
+            "pre_cadastros_erp",
+            "notas_fiscais_erp",
+            "titulos_erp",
+        ]
+        if limpar_historico:
+            tabelas.extend(["historico_erros", "historico"])
+        removidos: dict[str, int] = {}
+        with self.con:
+            for t in tabelas:
+                cur = self.con.execute(f"DELETE FROM {t}")
+                removidos[t] = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+        return removidos
+
     # ------------------------------------------------------------------------------------------------- CSV / Lote em memória
     def importar_linhas(self, cad: str, linhas: Iterable[dict[str, str]], cabecalho: set[str] | None = None) -> dict:
         """Upsert de linhas em memória com controle de delta: devolve contagens (novas, alteradas, iguais, ignoradas)."""
