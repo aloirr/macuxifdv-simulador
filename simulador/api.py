@@ -20,7 +20,7 @@ from . import contrato as k
 from . import endpoints as ep
 from .banco import Banco, EnvioLote
 
-VERSAO_SIMULADOR = "1.0.17"
+VERSAO_SIMULADOR = "1.0.18"
 
 STATUS_FINAIS_LOTE = ("concluido", "concluido_com_erros", "falhou", "aguardando_confirmacao")
 
@@ -182,6 +182,66 @@ def explicar(r: Resposta, recurso: str = "", acao: str = "", endpoint: str = "")
     return erro.mensagem
 
 
+def resumir_saude(r: Resposta, host: str = "") -> dict[str, object]:
+    """Interpreta a saúde do servidor em texto acionável, sem jargão técnico nem eco de segredos."""
+    dado = r.json if isinstance(r.json, dict) else {}
+    versao = str(dado.get("versao") or "-")
+    modo = str(dado.get("modo") or "")
+    deps = dado.get("dependencias") if isinstance(dado.get("dependencias"), dict) else {}
+    banco = str(dado.get("banco") or deps.get("banco") or "")
+    host_txt = f" ({host})" if host else ""
+
+    if r.status == 200 and modo == "operacao" and banco == "ok":
+        return {
+            "nivel": "ok",
+            "versao": versao,
+            "modo": modo,
+            "banco": banco,
+            "host": host,
+            "latencia_ms": r.latencia_ms,
+            "resumo": f"Servidor online{host_txt} · {versao} ({r.latencia_ms} ms)",
+        }
+    if modo == "primeira_configuracao":
+        return {
+            "nivel": "aviso",
+            "versao": versao,
+            "modo": modo,
+            "banco": banco or "pendente",
+            "host": host,
+            "latencia_ms": r.latencia_ms,
+            "resumo": f"Servidor {versao} aguardando configuração inicial — abra o Macuxi ERP no navegador.",
+        }
+    if modo == "manutencao_banco" or (r.status in (200, 503) and banco and banco != "ok"):
+        return {
+            "nivel": "erro",
+            "versao": versao,
+            "modo": modo or "manutencao_banco",
+            "banco": banco or "indisponível",
+            "host": host,
+            "latencia_ms": r.latencia_ms,
+            "resumo": f"Banco indisponível no servidor ({versao}) — aguarde ou verifique o servidor.",
+        }
+    if r.status in (502, 503, 504, 530):
+        return {
+            "nivel": "erro",
+            "versao": "-",
+            "modo": "-",
+            "banco": "-",
+            "host": host,
+            "latencia_ms": r.latencia_ms,
+            "resumo": f"Servidor indisponível (HTTP {r.status}) — verifique o endereço do ERP na aba Empresa.",
+        }
+    return {
+        "nivel": "erro",
+        "versao": versao,
+        "modo": modo or "-",
+        "banco": banco or "-",
+        "host": host,
+        "latencia_ms": r.latencia_ms,
+        "resumo": f"Resposta inesperada do servidor (HTTP {r.status}).",
+    }
+
+
 class ClienteApi:
     """Cliente HTTP unificado para API REST `/v1` (padrão) e modo legado `/v1/entrada`."""
 
@@ -276,6 +336,26 @@ class ClienteApi:
         raise ErroRede("sem conexão com o ERP")
 
     # --------------------------------------------------------------------------------------------- Fluxo 1: Lotes
+    def consultar_saude(self) -> Resposta:
+        """Consulta GET <base_url>/v1/saude sem enviar credenciais para diagnosticar VM, modo, banco e SMTP."""
+        url = self.base_url + "/v1/saude"
+        cab = {"User-Agent": f"macuxifdv-simulador/{VERSAO_SIMULADOR}", "Accept": "application/json"}
+        inicio = time.monotonic()
+        req = urllib.request.Request(url, headers=cab, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=min(self.tempo_limite, 20)) as r:
+                bruto_bytes = r.read()
+                cab_resp = dict(r.headers.items()) if getattr(r, "headers", None) else {}
+                lat_ms = max(0, int(round((time.monotonic() - inicio) * 1000)))
+                return self._interpretar_resposta(r.status, bruto_bytes, cab_resp, lat_ms)
+        except urllib.error.HTTPError as e:
+            cab_resp = dict(e.headers.items()) if getattr(e, "headers", None) else {}
+            bruto_bytes = e.read()
+            lat_ms = max(0, int(round((time.monotonic() - inicio) * 1000)))
+            return self._interpretar_resposta(e.code, bruto_bytes, cab_resp, lat_ms)
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            raise ErroRede("Sem conexão com o servidor — verifique a internet e o endereço do ERP.") from None
+
     def sinal(self) -> Resposta:
         return self._chamar(
             "POST",
