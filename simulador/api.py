@@ -1584,7 +1584,7 @@ class SimuladorEndpoints:
             gets.sort(key=lambda e: (1 if e.parametros_caminho else 0, ep.CATALOGO_ENDPOINTS_REST.index(e)))
             return gets
 
-        # Ciclo completo de todos os endpoints ativos em ordem segura (cria SIM-* -> consulta -> edita -> lote -> limpa com DELETE).
+        # Ciclo completo de todos os endpoints ativos em ordem segura (cria TST-* -> consulta -> edita -> lote -> limpa com DELETE).
         ordem: list[ep.EspecificacaoEndpoint] = [
             ep.buscar_endpoint("GET", "/v1/openapi.json"),
             ep.buscar_endpoint("POST", "/v1/sinal"),

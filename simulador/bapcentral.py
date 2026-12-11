@@ -339,8 +339,8 @@ def _parse_referencias(texto: str) -> list[tuple[str, str]]:
 def _parse_oferece_junto(texto: str, existentes: set[str], proprio: str) -> list[str]:
     ids: list[str] = []
     for cod in re.split(r"[,/;\s]+", str(texto or "")):
-        ext = f"BAP-PRO-{cod}"
-        if cod and ext in existentes and ext != proprio and ext not in ids:
+        ext = cod.strip()
+        if ext and ext in existentes and ext != proprio and ext not in ids:
             ids.append(ext)
     return ids[:k.MAX_OFERECE_JUNTO]
 
@@ -367,7 +367,7 @@ def extrair_bap_central(
     filiais: list[dict[str, str]] = []
     for idx, (cod_fil, info) in enumerate(sorted(FILIAIS_BAP_PADRAO.items()), start=1):
         filiais.append({
-            "external_id": f"BAP-FIL-{cod_fil}",
+            "external_id": cod_fil,
             "ativo": "1",
             "codigo": cod_fil,
             "nome": info["nome"][:60],
@@ -385,18 +385,20 @@ def extrair_bap_central(
             "modalidade_frete_padrao": "cif",
         })
 
-    # 2. Formas e prazos de pagamento
+    # 2. Formas e prazos de pagamento (chaves naturais limpas: código oficial da forma e da condição)
+    apelido_forma = {a: b for a, b, _ in FORMAS_PADRAO}
     formas: list[dict[str, str]] = [
-        {"external_id": f"BAP-FOR-{a}", "ativo": "1", "codigo": b, "nome": c}
-        for a, b, c in FORMAS_PADRAO
+        {"external_id": b, "ativo": "1", "codigo": b, "nome": c}
+        for _, b, c in FORMAS_PADRAO
     ]
     prazos_por_cod: dict[str, dict[str, str]] = {}
     for item in PRAZOS_PADRAO_RAW.split(";"):
         cod, forma_cod, parc, desc = item.split("|")
+        forma_ext = apelido_forma.get(forma_cod, forma_cod)
         prazos_por_cod[cod.upper()] = {
-            "external_id": f"BAP-PRZ-{cod.upper()}",
+            "external_id": cod.upper(),
             "ativo": "1",
-            "forma_external_id": f"BAP-FOR-{forma_cod}",
+            "forma_external_id": forma_ext,
             "codigo": cod.upper(),
             "parcelas_dias": parc,
             "descricao": desc[:60],
@@ -440,32 +442,34 @@ def extrair_bap_central(
                 nome = " ".join(str(p.get("nome") or "").split())[:80]
                 if not nome:
                     continue
-                cod = _normalizar_cod_vendedor(p.get("cod_protheus") or p.get("cod_maxima") or _slug(nome)[:16])
+                cod_bruto = p.get("cod_protheus") or p.get("cod_maxima")
+                cod = _normalizar_cod_vendedor(cod_bruto) if cod_bruto else ""
                 uf_base = str(p.get("uf_base") or "AM").strip().upper()
                 fil_cod = UF_PARA_FILIAL_PADRAO.get(uf_base, "0101002")
                 ativo_bool = bool(p.get("ativo", True))
                 email_p = str(p.get("email") or "").strip().lower()[:160]
                 responde_a = " ".join(str(p.get("responde_a") or "").split())[:80]
+                ext_usr = cod if cod else f"{cargo[:3]}-{_slug(nome)[:40]}"
                 pessoa_item = {
-                    "external_id": f"BAP-USR-{cargo[:3]}-{cod or _slug(nome)[:16]}",
-                    "vendedor_external_id": f"BAP-VEN-{cod}" if cargo == "VENDEDOR" and cod else "",
+                    "external_id": ext_usr,
+                    "vendedor_external_id": cod if cargo == "VENDEDOR" and cod else "",
                     "cod_protheus": cod,
                     "nome": nome,
                     "cargo": cargo,
                     "perfil_erp": "gerente" if cargo == "GERENTE" else ("supervisor" if cargo == "SUPERVISOR" else "vendedor"),
                     "responde_a": responde_a,
                     "uf_base": uf_base,
-                    "filial_external_id": f"BAP-FIL-{fil_cod}",
+                    "filial_external_id": fil_cod,
                     "email": email_p,
                     "ativo": ativo_bool,
                 }
                 hierarquia.append(pessoa_item)
                 if cargo == "VENDEDOR" and cod:
                     vendedores_por_cod[cod] = {
-                        "external_id": f"BAP-VEN-{cod}",
+                        "external_id": cod,
                         "ativo": "1" if ativo_bool else "0",
                         "nome": nome,
-                        "filial_external_id": f"BAP-FIL-{fil_cod}",
+                        "filial_external_id": fil_cod,
                     }
         except Exception:  # noqa: BLE001
             avisos.append("Não foi possível ler planner_config.json; vendedores serão extraídos apenas das movimentações.")
@@ -477,27 +481,27 @@ def extrair_bap_central(
             uf_c = str(row.get("A1_EST") or "AM").strip().upper()
             fil_c = UF_PARA_FILIAL_PADRAO.get(uf_c, "0101002")
             vendedores_por_cod[cod_v] = {
-                "external_id": f"BAP-VEN-{cod_v}",
+                "external_id": cod_v,
                 "ativo": "1",
                 "nome": f"Vendedor {cod_v}",
-                "filial_external_id": f"BAP-FIL-{fil_c}",
+                "filial_external_id": fil_c,
             }
     for row in raw_pedidos:
         cod_v = _normalizar_cod_vendedor(row.get("C5_VEND1"))
         if cod_v and cod_v not in vendedores_por_cod:
             fil_p = _normalizar_filial(row.get("D2_FILIAL") or row.get("D2FILIAL")) or "0101002"
             vendedores_por_cod[cod_v] = {
-                "external_id": f"BAP-VEN-{cod_v}",
+                "external_id": cod_v,
                 "ativo": "1",
                 "nome": f"Vendedor {cod_v}",
-                "filial_external_id": f"BAP-FIL-{fil_p}",
+                "filial_external_id": fil_p,
             }
     vendedores = sorted(vendedores_por_cod.values(), key=lambda x: x["external_id"])
 
     # 5. Produtos com arvore_catalogo embutida (ADR 0035, sem cadastro separado catalogo_no) + stubs para SKUs extras
     base_cat = _ler_catalogo_produtos(raiz_bap, catalogo_fallback=catalogo_fallback)
     produtos_por_sku: dict[str, dict[str, str]] = {}
-    existentes_pro = {f"BAP-PRO-{str(d.get('CODIGO_BAP') or '').strip()}" for d in base_cat if str(d.get("CODIGO_BAP") or "").strip()}
+    existentes_pro = {str(d.get("CODIGO_BAP") or "").strip() for d in base_cat if str(d.get("CODIGO_BAP") or "").strip()}
 
     for d in base_cat:
         sku = str(d.get("CODIGO_BAP") or "").strip()
@@ -511,9 +515,9 @@ def extrair_bap_central(
             caminho.append(val[:k.MAX_ARVORE_CATALOGO_CHARS])
         caminho = caminho[:k.NIVEL_MAXIMO_CATALOGO]
         ncm = NCM_CATEGORIA.get(str(d.get("CATEGORIA") or "").strip().upper(), "87089990")
-        ext_pro = f"BAP-PRO-{sku}"
+        ext_pro = sku[:200]
         prod: dict[str, str] = {
-            "external_id": ext_pro[:200],
+            "external_id": ext_pro,
             "ativo": "0" if str(d.get("STATUS_CADASTRO") or "").strip().upper() == "INATIVO" else "1",
             "sku": sku[:60],
             "nome": (" ".join(str(d.get("DESCRICAO") or sku).split()) or sku)[:200],
@@ -538,7 +542,7 @@ def extrair_bap_central(
         if sku not in produtos_por_sku:
             desc = (" ".join(desc_bruta.split()) or f"Produto {sku}")[:200]
             produtos_por_sku[sku] = {
-                "external_id": f"BAP-PRO-{sku}"[:200],
+                "external_id": sku[:200],
                 "ativo": "1",
                 "sku": sku,
                 "nome": desc,
@@ -563,9 +567,9 @@ def extrair_bap_central(
         if preco_cents <= 0:
             continue
         pro_ext = _garantir_produto(sku, _limpar_celula(row.get("B1_DESC")))
-        tab_ext = f"BAP-TAB-{tab}"
+        tab_ext = tab
         tabela_para_filial[tab] = fil
-        ext_pre = f"BAP-PRE-{fil}-{tab}-{sku}"[:200]
+        ext_pre = f"{fil}-{tab}-{sku}-UN"[:200]
         precos_map[ext_pre] = {
             "external_id": ext_pre,
             "ativo": "1",
@@ -575,7 +579,7 @@ def extrair_bap_central(
             "produto_external_id": pro_ext,
             "unidade": "UN",
             "preco_cents": str(preco_cents),
-            "filial_external_id": f"BAP-FIL-{fil}",
+            "filial_external_id": fil,
         }
     precos = sorted(precos_map.values(), key=lambda x: x["external_id"])
 
@@ -590,15 +594,15 @@ def extrair_bap_central(
         pro_ext = _garantir_produto(sku, _limpar_celula(row.get("B1_DESC")))
         saldo = max(0.0, _numero_float(row.get("B2_QATU"), 0.0))
         saldo_txt = str(int(saldo)) if saldo.is_integer() else f"{saldo:.4f}".rstrip("0").rstrip(".")
-        ext_est = f"BAP-EST-{fil}-{loc}-{sku}"[:200]
+        ext_est = f"{fil}-{loc}-{sku}"[:200]
         estoque_map[ext_est] = {
             "external_id": ext_est,
             "ativo": "1",
-            "deposito_external_id": f"BAP-DEP-{fil}-{loc}",
+            "deposito_external_id": f"{fil}-{loc}",
             "deposito_nome": f"Depósito {loc}",
             "produto_external_id": pro_ext,
             "saldo": saldo_txt,
-            "filial_external_id": f"BAP-FIL-{fil}",
+            "filial_external_id": fil,
         }
     estoques = sorted(estoque_map.values(), key=lambda x: x["external_id"])
 
@@ -639,7 +643,7 @@ def extrair_bap_central(
         cod_norm = cod_c.zfill(6) if cod_c.isdigit() else cod_c
         loja = (_limpar_celula(row.get("A1_LOJA")) or "01").zfill(2)
         chave_cli = f"{cod_norm}-{loja}"
-        ext_cli = f"BAP-CLI-{chave_cli}"[:200]
+        ext_cli = chave_cli[:200]
 
         uf = _limpar_celula(row.get("A1_EST")).upper()
         if uf not in k.CODIGO_UF:
@@ -669,15 +673,15 @@ def extrair_bap_central(
             email = ""
 
         cod_vend = _normalizar_cod_vendedor(row.get("A1_VEND"))
-        vend_ext = f"BAP-VEN-{cod_vend}" if cod_vend in vendedores_por_cod else ""
+        vend_ext = cod_vend if cod_vend in vendedores_por_cod else ""
 
         # Condição / forma de pagamento / prazo médio
         cond_cod = _limpar_celula(row.get("A1_COND")).upper()
         if cond_cod and cond_cod not in prazos_por_cod:
             prazos_por_cod[cond_cod] = {
-                "external_id": f"BAP-PRZ-{cond_cod}",
+                "external_id": cond_cod,
                 "ativo": "1",
-                "forma_external_id": "BAP-FOR-BOLETO",
+                "forma_external_id": "BOLETO",
                 "codigo": cond_cod[:20],
                 "parcelas_dias": "30",
                 "descricao": f"Condição {cond_cod}"[:60],
@@ -687,8 +691,7 @@ def extrair_bap_central(
         forma_cod = "BOLETO"
         prazo_medio = 30
         if prazo_info:
-            f_id = prazo_info["forma_external_id"].replace("BAP-FOR-", "")
-            forma_cod = {"CREDITO": "CARTAO_CREDITO", "DEBITO": "CARTAO_DEBITO"}.get(f_id, f_id)
+            forma_cod = prazo_info["forma_external_id"]
             dias_lista = [int(d) for d in prazo_info["parcelas_dias"].split("/") if d.isdigit()]
             if dias_lista:
                 prazo_medio = round(sum(dias_lista) / len(dias_lista))
@@ -730,8 +733,8 @@ def extrair_bap_central(
             "documento": doc,
             "inscricao_estadual": ie,
             "vendedor_external_id": vend_ext,
-            "filial_external_id": f"BAP-FIL-{fil_cod}",
-            "tabela_preco_external_id": f"BAP-TAB-{tab_cod}",
+            "filial_external_id": fil_cod,
+            "tabela_preco_external_id": tab_cod,
             "limite_credito_cents": str(limite_cents),
             "credito_disponivel_cents": str(saldo_disp_cents),
             "credito_devolucao_cents": str(ncc_cents),
@@ -779,7 +782,7 @@ def extrair_bap_central(
         if not cli_ext:
             continue
         cod_v = _normalizar_cod_vendedor(row.get("C5_VEND1"))
-        vend_ext = f"BAP-VEN-{cod_v}" if cod_v in vendedores_por_cod else ""
+        vend_ext = cod_v if cod_v in vendedores_por_cod else ""
         emissao = _parse_data_iso(row.get("D2_EMISSAO") or row.get("DATA_PEDIDO")) or hoje_iso
         cond_cod = _limpar_celula(row.get("C5_CONDPAG")).upper()
         doc_nf = re.sub(r"\D", "", _limpar_celula(row.get("D2_DOC") or row.get("NUM_NF")))
@@ -796,11 +799,11 @@ def extrair_bap_central(
         if ped is None:
             status_erp = "cancelado" if "DEVOLUÇÃO TOTAL" in st_venda else ("faturado" if doc_nf else "aprovado")
             ped = {
-                "external_id": f"BAP-PED-{fil}-{num_ped}"[:64],
-                "filial_external_id": f"BAP-FIL-{fil}",
+                "external_id": f"{fil}-{num_ped}"[:200],
+                "filial_external_id": fil,
                 "cliente_external_id": cli_ext,
                 "vendedor_external_id": vend_ext,
-                "condicao_external_id": f"BAP-PRZ-{cond_cod}" if cond_cod in prazos_por_cod else "",
+                "condicao_external_id": cond_cod if cond_cod in prazos_por_cod else "",
                 "emitido_em": f"{emissao}T12:00:00.000Z",
                 "status": status_erp,
                 "doc_nf": doc_nf,
@@ -826,12 +829,12 @@ def extrair_bap_central(
             num_nf_int = int(doc_nf) if doc_nf.isdigit() else 0
             ser_int = int(serie_nf) if serie_nf.isdigit() else 1
             if num_nf_int > 0:
-                nf_ext = f"BAP-NF-{fil}-{ser_int}-{num_nf_int}"[:64]
+                nf_ext = f"{fil}-{ser_int}-{num_nf_int}"[:200]
                 nf = notas_map.get(nf_ext)
                 if nf is None:
                     nf = {
                         "external_id": nf_ext,
-                        "filial_external_id": f"BAP-FIL-{fil}",
+                        "filial_external_id": fil,
                         "cliente_external_id": cli_ext,
                         "vendedor_external_id": vend_ext,
                         "pedido_external_id": ped["external_id"],
@@ -871,11 +874,11 @@ def extrair_bap_central(
         vencimento = _parse_data_iso(row.get("E1_VENCREA")) or emissao
         atraso = int(round(_numero_float(row.get("ATRASO"), 0.0)))
 
-        nf_ext = f"BAP-NF-{fil}-{ser_int}-{num_nf_int}"[:64]
+        nf_ext = f"{fil}-{ser_int}-{num_nf_int}"[:200]
         if nf_ext not in notas_map:
             notas_map[nf_ext] = {
                 "external_id": nf_ext,
-                "filial_external_id": f"BAP-FIL-{fil}",
+                "filial_external_id": fil,
                 "cliente_external_id": cli_ext,
                 "vendedor_external_id": clientes_map[cli_ext].get("vendedor_external_id", ""),
                 "pedido_external_id": "",
@@ -886,11 +889,11 @@ def extrair_bap_central(
                 "total_cents": valor_cents,
             }
 
-        tit_ext = f"BAP-TIT-{fil}-{ser_int}-{num_nf_int}-{parcela}"[:64]
+        tit_ext = f"{fil}-{ser_int}-{num_nf_int}-{parcela}"[:200]
         titulos_map[tit_ext] = {
             "external_id": tit_ext,
             "nota_external_id": nf_ext,
-            "filial_external_id": f"BAP-FIL-{fil}",
+            "filial_external_id": fil,
             "cliente_external_id": cli_ext,
             "parcela": parcela,
             "total_parcelas": parcela,

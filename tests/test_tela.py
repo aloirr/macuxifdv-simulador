@@ -101,7 +101,7 @@ def test_formulario_fiscal_mostra_e_grava_texto(app, monkeypatch, cadastro, rotu
         assert janela.winfo_reqheight() <= janela.winfo_screenheight()
         gravar.invoke()
         assert not janela.winfo_exists()
-        [gravada] = [r for r in app.banco.linhas(cadastro) if r["external_id"] == linha["external_id"]]
+        [gravada] = [r for r in app.banco.linhas(cadastro, linha["external_id"]) if r["external_id"] == linha["external_id"]]
         assert gravada[campo] == valor
     finally:
         if janela.winfo_exists():
@@ -481,7 +481,7 @@ def test_formulario_cliente_campos_aditivos_e_altura_tela(app, monkeypatch):
                       if isinstance(w, ttk.Button) and str(w.cget("text")) == "Gravar")
         gravar.invoke()
         assert not janela.winfo_exists()
-        [gravada] = [r for r in app.banco.linhas("cliente") if r["external_id"] == "CLI-V1020-UI"]
+        [gravada] = [r for r in app.banco.linhas("cliente", "CLI-V1020-UI") if r["external_id"] == "CLI-V1020-UI"]
         assert gravada["inscricao_suframa"] == "200123456"
         assert gravada["credito_disponivel_cents"] == "75000"
         assert gravada["restringir_categorias"] == "1"

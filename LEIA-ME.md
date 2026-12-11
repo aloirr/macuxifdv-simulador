@@ -42,7 +42,20 @@ Um CSV por cadastro, com o nome que a API usa, separado por `;`, em UTF-8 (abre 
 | `estoque.csv` | Saldos por depósito (opcional: `previsao_chegada_em`, `oc_numero`, `oc_quantidade_escala4`) |
 | `cliente.csv` | Clientes (`razao_social` e `nome_fantasia` até 160 chars) com os 3 endereços IBGE embutidos (`endereco_principal_*`, `endereco_cobranca_*`, `endereco_entrega_*` com `codigo_uf` 2d e `codigo_municipio` 7d); formas em `BOLETO\|PIX`; opcionais Fases 1–3/Mercos: `credito_disponivel_cents`, `credito_devolucao_cents`, `inscricao_suframa`, `restringir_categorias`, `categorias_liberadas` |
 
-As três primeiras colunas são sempre `external_id` (o código do registro, estável), `ativo` (1 ou 0) e `alterado_em` (pode ficar vazio: o programa preenche). Todas as colunas aditivas novas são opcionais e retrocompatíveis com CSVs e bancos SQLite antigos.
+As três primeiras colunas são sempre `external_id` (a chave natural limpa do ERP de origem, estável e amigável a URLs REST `ext:<external_id>`, **sem prefixo de empresa** nem **prefixo de tabela/entidade**), `ativo` (1 ou 0) e `alterado_em` (pode ficar vazio: o programa preenche). Todas as colunas aditivas novas são opcionais e retrocompatíveis com CSVs e bancos SQLite antigos.
+
+### Padrão oficial de `external_id` (chaves naturais limpas)
+- **Filial:** `<codigo>` (ex.: `0101001`)
+- **Vendedor:** `<codigo_6d>` (ex.: `000001`)
+- **Forma de pagamento:** `<codigo_forma>` (`BOLETO`, `PIX`, `DINHEIRO`, `CARTAO_CREDITO`, `CARTAO_DEBITO`)
+- **Prazo / Condição:** `<codigo_condicao>` (ex.: `001`, `016`, `028`)
+- **Produto (`oferece_junto` / `similares`):** `<sku>` puro (ex.: `CXD13062`)
+- **Tabela de preço:** `<codigo_tabela>` puro (ex.: `AM1`, `PA1`)
+- **Preço (item de tabela):** `<filial>-<tabela>-<sku>-<unidade>` quando por filial ou `<tabela>-<sku>-<unidade>` quando geral (ex.: `0101001-AM1-CXD13062-UN`)
+- **Depósito e Estoque:** depósito `<filial>-<deposito>` (`0101001-01`) e saldo `<filial>-<deposito>-<sku>` (`0101001-01-CXD13062`)
+- **Cliente:** `<codigo>-<loja>` (ex.: `000001-01`)
+- **Histórico (VM):** pedido `<filial>-<numero_pedido>`, nota fiscal `<filial>-<serie>-<numero_nf>`, título `<filial>-<serie>-<numero_nf>-<parcela>` e usuário da hierarquia `<codigo_6d>` (ou `GER-<slug>` / `SUP-<slug>` quando não houver código numérico próprio).
+- **Migração de tenant de homologação com chaves legadas (`THA-*` / `BAP-*`):** antes de recarregar os dados com chaves naturais limpas, execute `node ferramentas/implantar_vm_thathyany.mjs --empresa <slug> --somente-zerar --executar --confirmar-empresa <slug>` (automaticamente **bloqueado em produção** pela trava fiscal quando o tenant possuir notas em `ambiente = 'producao'`) e, no Simulador, use **Reiniciar sincronização** antes de enviar a nova carga.
 
 A massa que vem pronta é a de uma **autopeças simulada**: o catálogo de produtos do BAP, com **preço e estoque fictícios**, 65 condições de pagamento e 4.466 clientes com nome, CPF/CNPJ e endereço **inventados**. Não há dado pessoal real. Para refazer a massa: `python ferramentas/gerar_mockup.py` (lê `ferramentas/dados/base_bap_catalogo.csv`; também aceita `--catalogo <BASE_BAP_UNIFICADA_PRODUTOS_BAP.xlsx>`).
 

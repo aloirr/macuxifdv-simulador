@@ -27,13 +27,13 @@ TOTAL_CLIENTES = 4466
 
 # região → (filial, tabela, cidades com código IBGE 7 dígitos e faixa de CEP)
 REGIOES = {
-    "AM": ("THA-FIL-0101001", "AM1", [("Manaus", "1302603", 69000, 69099), ("Itacoatiara", "1301902", 69100, 69109), ("Parintins", "1303403", 69150, 69159), ("Manacapuru", "1302504", 69400, 69409)]),
-    "RR": ("THA-FIL-0101002", "RR1", [("Boa Vista", "1400100", 69300, 69339), ("Rorainópolis", "1400472", 69375, 69375)]),
-    "AP": ("THA-FIL-0101003", "AP1", [("Macapá", "1600303", 68900, 68914), ("Santana", "1600600", 68925, 68929)]),
-    "PA": ("THA-FIL-0101004", "PA1", [("Belém", "1501402", 66000, 66999), ("Santarém", "1506807", 68005, 68099), ("Marabá", "1504208", 68500, 68509)]),
-    "MA": ("THA-FIL-0101005", "MA1", [("São Luís", "2111300", 65000, 65109), ("Imperatriz", "2105302", 65900, 65919)]),
-    "MT": ("THA-FIL-0101006", "MT1", [("Cuiabá", "5103403", 78000, 78109), ("Sinop", "5107909", 78550, 78559)]),
-    "RO": ("THA-FIL-0101007", "RO1", [("Porto Velho", "1100205", 76800, 76834)]),
+    "AM": ("0101001", "AM1", [("Manaus", "1302603", 69000, 69099), ("Itacoatiara", "1301902", 69100, 69109), ("Parintins", "1303403", 69150, 69159), ("Manacapuru", "1302504", 69400, 69409)]),
+    "RR": ("0101002", "RR1", [("Boa Vista", "1400100", 69300, 69339), ("Rorainópolis", "1400472", 69375, 69375)]),
+    "AP": ("0101003", "AP1", [("Macapá", "1600303", 68900, 68914), ("Santana", "1600600", 68925, 68929)]),
+    "PA": ("0101004", "PA1", [("Belém", "1501402", 66000, 66999), ("Santarém", "1506807", 68005, 68099), ("Marabá", "1504208", 68500, 68509)]),
+    "MA": ("0101005", "MA1", [("São Luís", "2111300", 65000, 65109), ("Imperatriz", "2105302", 65900, 65919)]),
+    "MT": ("0101006", "MT1", [("Cuiabá", "5103403", 78000, 78109), ("Sinop", "5107909", 78550, 78559)]),
+    "RO": ("0101007", "RO1", [("Porto Velho", "1100205", 76800, 76834)]),
 }
 PESOS_UF = {"AM": 52, "RR": 13, "AP": 11, "PA": 11, "MA": 9, "MT": 3, "RO": 1}
 BAIRROS = ["Centro", "Distrito Industrial", "Cidade Nova", "Aleixo", "Flores", "Sao Jose", "Jardim Primavera", "Vila Nova", "Santa Luzia", "Alvorada"]
@@ -60,6 +60,7 @@ PRAZOS = """001|DINHEIRO|0|P/ A Vista;002|PIX|0|Deposito;003|BOLETO|2|P/ 02 Dias
 Z21|BOLETO|21|P/ 21 Dias;Z60|BOLETO|60|P/ 60 Dias"""
 FORMAS = [("BOLETO", "BOLETO", "Boleto"), ("CREDITO", "CARTAO_CREDITO", "Cartão de crédito"), ("DEBITO", "CARTAO_DEBITO", "Cartão de débito"),
           ("DINHEIRO", "DINHEIRO", "Dinheiro"), ("PIX", "PIX", "PIX")]
+APELIDO_FORMA_CODIGO = {a: b for a, b, _ in FORMAS}
 NCM_CATEGORIA = {"BATERIAS": "85071090", "LUBRIFICANTES": "27101932", "PNEUS": "40111000", "QUÍMICOS": "38190000"}
 # CEST de cada NCM, pela tabela oficial do ERP (db/tabelas-fiscais/cest_ncm): o ERP recusa NCM de ST sem CEST (RN-CAD-04).
 # 38190000 (fluido de freio) não está em segmento de ST e vai sem CEST.
@@ -130,11 +131,11 @@ def parse_referencias(texto) -> list[tuple[str, str]]:
 
 
 def parse_oferece_junto(texto, existentes: set[str], proprio: str) -> list[str]:
-    """OFERECA_JUNTO (códigos BAP separados por ',', '/', ';' ou espaço) → até 3 external_id THA-PRO-<código> de produtos que existem na massa (nunca o próprio)."""
+    """OFERECA_JUNTO (códigos separados por ',', '/', ';' ou espaço) → até 3 external_id (<sku> puro) de produtos existentes na massa (nunca o próprio)."""
     ids: list[str] = []
     for cod in re.split(r"[,/;\s]+", str(texto or "")):
-        ext = f"THA-PRO-{cod}"
-        if cod and ext in existentes and ext != proprio and ext not in ids:
+        ext = cod.strip()
+        if ext and ext in existentes and ext != proprio and ext not in ids:
             ids.append(ext)
     return ids[:k.MAX_OFERECE_JUNTO]
 
@@ -158,17 +159,17 @@ def ler_catalogo(catalogo: Path) -> list[dict]:
 def montar_produtos(base: list[dict]) -> list[dict]:
     """Produtos com a árvore do catálogo embutida (`arvore_catalogo`), categoria, aplicação, referências e oferece junto (ADR 0035)."""
     base = [d for d in base if str(d.get("CODIGO_BAP") or "").strip()]
-    existentes = {f"THA-PRO-{str(d['CODIGO_BAP']).strip()}" for d in base}
+    existentes = {str(d["CODIGO_BAP"]).strip() for d in base}
     produtos = []
     for d in base:
         cod = str(d["CODIGO_BAP"]).strip()
         caminho = caminho_do_produto(d)
         ncm = NCM_CATEGORIA.get(str(d.get("CATEGORIA")), "87089990")
-        p = {"external_id": f"THA-PRO-{cod}", "ativo": "0" if str(d.get("STATUS_CADASTRO")) == "INATIVO" else "1", "sku": cod,
+        p = {"external_id": cod, "ativo": "0" if str(d.get("STATUS_CADASTRO")) == "INATIVO" else "1", "sku": cod,
              "nome": str(d.get("DESCRICAO") or cod)[:120], "unidade": "UN", "marca": "BAP", "ncm": ncm, "cest": CEST_POR_NCM.get(ncm, ""),
              "arvore_catalogo": "|".join(caminho), "categoria": (caminho[0] if caminho else "")[:80],
              "aplicacao": " ".join(str(d.get("APLICACAO") or "").split())[:LIMITE_APLICACAO],
-             "oferece_junto": "|".join(parse_oferece_junto(d.get("OFERECA_JUNTO"), existentes, f"THA-PRO-{cod}"))}
+             "oferece_junto": "|".join(parse_oferece_junto(d.get("OFERECA_JUNTO"), existentes, cod))}
         for i, (marca, codigo) in enumerate(parse_referencias(d.get("REFERENCIAS_CRUZADAS")), start=1):
             p[f"referencia_{i}"], p[f"marca_referencia_{i}"] = codigo, marca
         produtos.append(p)
@@ -203,17 +204,18 @@ def cadastros_base(seco: bool, catalogo: Path | None) -> None:
         b = "11222333" + f"{i:04d}"  # CNPJ fictício: mesma raiz, ordem = número da filial, com DV
         p1 = [5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2]
         b += dv(b, p1)
-        filiais.append({"external_id": fil, "ativo": "1", "codigo": fil[-7:], "nome": f"Thathyany Autopecas {i:03d}", "cnpj": b + dv(b, [6] + p1),
+        filiais.append({"external_id": fil, "ativo": "1", "codigo": fil, "nome": f"Thathyany Autopecas {i:03d}", "cnpj": b + dv(b, [6] + p1),
                         "crt": "3", "regime_pis_cofins": "nao_cumulativo", "logradouro": "Avenida Ficticia das Autopecas", "numero": str(i * 100), "bairro": "Distrito Industrial",
                         "cep": f"{cep_ini:05d}000", "cidade": cidade, "uf": uf})
     gravar("filial", filiais, seco)
-    gravar("vendedor", [{"external_id": f"THA-VEN-{i:03d}", "ativo": "1", "nome": f"Vendedor Ficticio {i:02d}", "filial_external_id": filiais[(i - 1) % len(filiais)]["external_id"]}
+    gravar("vendedor", [{"external_id": f"{i:06d}", "ativo": "1", "nome": f"Vendedor Ficticio {i:02d}", "filial_external_id": filiais[(i - 1) % len(filiais)]["external_id"]}
                         for i in range(1, 39)], seco)
-    gravar("forma_pagamento", [{"external_id": f"THA-FOR-{a}", "ativo": "1", "codigo": b, "nome": c} for a, b, c in FORMAS], seco)
+    gravar("forma_pagamento", [{"external_id": b, "ativo": "1", "codigo": b, "nome": c} for _, b, c in FORMAS], seco)
     prazos = []
     for item in PRAZOS.replace("\n", "").split(";"):
         cod, forma, parc, desc = item.split("|")
-        prazos.append({"external_id": f"THA-PRZ-{cod}", "ativo": "1", "forma_external_id": f"THA-FOR-{forma}", "codigo": cod, "parcelas_dias": parc, "descricao": desc})
+        forma_cod = APELIDO_FORMA_CODIGO.get(forma, forma)
+        prazos.append({"external_id": cod, "ativo": "1", "forma_external_id": forma_cod, "codigo": cod, "parcelas_dias": parc, "descricao": desc})
     gravar("prazo_pagamento", prazos, seco)
     if catalogo:
         produtos = montar_produtos(ler_catalogo(catalogo))
@@ -246,16 +248,16 @@ def main(seco: bool) -> None:
         for uf, (fil, tab, _) in REGIOES.items():
             preco_un = int(base * r.uniform(0.92, 1.08))
             precos.append({
-                "external_id": f"THA-PRE-{tab}-{p['sku']}", "ativo": "1",
-                "tabela_external_id": f"THA-TAB-{tab}", "tabela_nome": f"Tabela {tab}",
+                "external_id": f"{fil}-{tab}-{p['sku']}-{un_base}", "ativo": "1",
+                "tabela_external_id": tab, "tabela_nome": f"Tabela {tab}",
                 "vigencia_inicio": "2026-11-01", "produto_external_id": p["external_id"],
                 "unidade": un_base, "preco_cents": str(preco_un), "filial_external_id": fil,
             })
             if cm_un and cm_qtd > 0:
                 preco_cm = int(round(preco_un * cm_qtd * 0.95))
                 precos.append({
-                    "external_id": f"THA-PRE-{tab}-{p['sku']}-{cm_un}", "ativo": "1",
-                    "tabela_external_id": f"THA-TAB-{tab}", "tabela_nome": f"Tabela {tab}",
+                    "external_id": f"{fil}-{tab}-{p['sku']}-{cm_un}", "ativo": "1",
+                    "tabela_external_id": tab, "tabela_nome": f"Tabela {tab}",
                     "vigencia_inicio": "2026-11-01", "produto_external_id": p["external_id"],
                     "unidade": cm_un, "preco_cents": str(preco_cm), "filial_external_id": fil,
                 })
@@ -266,7 +268,7 @@ def main(seco: bool) -> None:
     for p in ativos:
         for uf, (fil, _, _) in REGIOES.items():
             if fil.endswith("001") or r.random() < 0.30:
-                estoque.append({"external_id": f"THA-EST-{fil[-7:]}-01-{p['sku']}", "ativo": "1", "deposito_external_id": f"THA-DEP-{fil[-7:]}-01",
+                estoque.append({"external_id": f"{fil}-01-{p['sku']}", "ativo": "1", "deposito_external_id": f"{fil}-01",
                                 "deposito_nome": "Depósito 01", "produto_external_id": p["external_id"], "saldo": str(r.randint(0, 80)), "filial_external_id": fil})
     gravar("estoque", estoque, seco)
 
@@ -282,11 +284,11 @@ def main(seco: bool) -> None:
         prazo = r.choice(prazos)
         dias = [int(d) for d in prazo["parcelas_dias"].split("/")]
         cli = {
-            "external_id": f"THA-CLI-{i:06d}", "ativo": "0" if r.random() < 0.013 else "1",
+            "external_id": f"{i:06d}-01", "ativo": "0" if r.random() < 0.013 else "1",
             "razao_social": f"Autopecas Ficticia {i:04d} Ltda" if pj else f"Cliente Ficticio {i:04d}",
             "nome_fantasia": f"Autopecas {i:04d}" if pj else "", "documento": cnpj(i) if pj else cpf(i),
             "vendedor_external_id": r.choice(vendedores), "filial_external_id": fil,
-            "tabela_preco_external_id": f"THA-TAB-{tab}",
+            "tabela_preco_external_id": tab,
             "limite_credito_cents": "0" if r.random() < 0.87 else str(r.choice(LIMITES)),
             "formas_pagamento": formas[prazo["forma_external_id"]], "prazo_medio_max_dias": str(round(sum(dias) / len(dias))),
             "endereco_principal_codigo_uf": cod_uf, "endereco_principal_uf": uf,
