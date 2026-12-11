@@ -20,7 +20,7 @@ from . import contrato as k
 from . import endpoints as ep
 from .banco import Banco, EnvioLote
 
-VERSAO_SIMULADOR = "1.0.18"
+VERSAO_SIMULADOR = "1.0.19"
 
 STATUS_FINAIS_LOTE = ("concluido", "concluido_com_erros", "falhou", "aguardando_confirmacao")
 
@@ -937,7 +937,7 @@ class Sincronizador:
                     else:
                         regs.append(reg)
                 if invalidas:
-                    self.aviso(f"{rotulo}: {invalidas} linha(s) fora do formato; corrija na aba Dados (botão Conferir) e envie de novo")
+                    self.aviso(f"{rotulo}: {invalidas} linha(s) fora do formato; corrija na aba Endpoints (Ações › Conferir dados) e envie de novo")
                     return enviados, True
                 sessao = None
                 if modo == "completo":
@@ -999,7 +999,7 @@ class Sincronizador:
                 self.aviso(
                     f"{rotulo}: lote {lote_id[:8]} aguardando_confirmacao (trava 30% · "
                     f"{candidatos} candidatos · {percentual}% · expira em {expira_em}). "
-                    f"Confirme na aba Histórico ou em Plataforma › Integração."
+                    f"Confirme na aba Log ou em Plataforma › Integração."
                 )
                 return enviados, True
 
@@ -1020,7 +1020,7 @@ class Sincronizador:
             recusado = estado != "falhou" and (permanente or estado == "concluido") and (muitos_erros or not avancou)
             self.banco.encerrar_envio(destino, cad, envio, recusado, res)
             if estado == "falhou" or muitos_erros:
-                self.aviso(f"{rotulo}: parado (veja os erros na aba Histórico)")
+                self.aviso(f"{rotulo}: parado (veja os erros na aba Log)")
                 return enviados, True
             if not avancou and modo != "completo":
                 self.aviso(f"{rotulo}: o cursor não avançou; parado")

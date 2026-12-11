@@ -103,11 +103,31 @@ class EnvioLote:
 
 
 class Banco:
-    def __init__(self, caminho: str | Path):
+    def __init__(self, caminho: str | Path, inicializar: bool = True):
         self.caminho = str(caminho)
-        self.con = sqlite3.connect(self.caminho, check_same_thread=False)
+        self.con = sqlite3.connect(self.caminho, timeout=15.0, check_same_thread=False)
         self.con.row_factory = sqlite3.Row
-        self._criar()
+        self.con.execute("PRAGMA busy_timeout = 15000")
+        if self.caminho != ":memory:":
+            try:
+                self.con.execute("PRAGMA journal_mode = WAL")
+                self.con.execute("PRAGMA synchronous = NORMAL")
+            except sqlite3.OperationalError:
+                pass
+        if inicializar:
+            self._criar()
+
+    def close(self) -> None:
+        try:
+            self.con.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def __enter__(self) -> "Banco":
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        self.close()
 
     def _criar(self) -> None:
         with self.con:
@@ -229,7 +249,7 @@ class Banco:
             "titulos_erp",
         ]
         if limpar_historico:
-            tabelas.extend(["historico_erros", "historico"])
+            tabelas.extend(["erros_linha", "historico"])
         removidos: dict[str, int] = {}
         with self.con:
             for t in tabelas:

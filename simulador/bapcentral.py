@@ -359,7 +359,7 @@ def extrair_bap_central(
     pasta_bap_central: Path | str,
     catalogo_fallback: Path | None = None,
 ) -> ResultadoExtracaoBapCentral:
-    """Lê os arquivos atualizados da pasta local da BAP Central e devolve os 9 cadastros validados + pacote VM."""
+    """Lê os arquivos atualizados da pasta local da BAP Central e devolve os 8 cadastros validados + pacote VM."""
     raiz_bap, pasta_dados = _resolver_pasta_dados(Path(pasta_bap_central))
     avisos: list[str] = []
 
@@ -949,7 +949,7 @@ def extrair_bap_central(
 def gravar_pacote_vm(
     extracao: ResultadoExtracaoBapCentral,
     arquivo_destino: Path | str,
-    codigo_empresa: str = "AM2808",
+    codigo_empresa: str = "thathyany",
 ) -> Path:
     """Grava o pacote privado JSON (hierarquia + pedidos + notas + títulos) fora de qualquer repositório Git."""
     destino = Path(arquivo_destino).expanduser().resolve()
@@ -1121,7 +1121,7 @@ class SincronizadorBapCentral:
         enviar_erp: bool = True,
         salvar_pacote_vm: bool = False,
         arquivo_pacote_vm: Path | None = None,
-        codigo_empresa: str = "AM2808",
+        codigo_empresa: str = "thathyany",
         atualizar_git: bool = True,
         modo_envio: str = "delta",
     ) -> dict:

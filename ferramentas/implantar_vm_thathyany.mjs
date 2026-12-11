@@ -177,6 +177,9 @@ async function executarZeragemCompleta(client, tenantId) {
     'faturamento.nota_evento',
     'faturamento.nota_item',
     'faturamento.nota_xml',
+    'faturamento.transmissao',
+    'faturamento.inutilizacao',
+    'faturamento.contingencia',
     'faturamento.nota',
     'faturamento.serie_numeracao',
     'faturamento.pedido_a_faturar',
@@ -194,6 +197,7 @@ async function executarZeragemCompleta(client, tenantId) {
     'cadastros.cliente_contato',
     'cadastros.cliente_endereco',
     'cadastros.cliente',
+    'cadastros.bairro',
     'cadastros.produto_similar',
     'cadastros.produto_foto',
     'cadastros.produto_oferece_junto',
@@ -205,9 +209,16 @@ async function executarZeragemCompleta(client, tenantId) {
     'cadastros.carteira_movimento',
     'cadastros.vendedor',
     'cadastros.filial',
+    'cadastros.carga_portal',
     'cadastros.entrada_lote',
     'cadastros.entrada_cursor',
     'cadastros.entrada_forma',
+    'integracao_fdv.pedido_recebido',
+    'integracao_fdv.cliente_retorno',
+    'integracao_fdv.cliente_recebido',
+    'integracao_fdv.retorno_enviado',
+    'integracao_fdv.reconciliacao',
+    'integracao_fdv.conflito_chave',
     'integracao_fdv.lote_erro',
     'integracao_fdv.lote_envio',
     'integracao_fdv.registro_publicado',
@@ -508,9 +519,9 @@ async function aplicarNotasETitulos(client, tenantId, notas, titulos) {
       const totalParc = Math.max(parcela, Math.min(999, Number(tit.total_parcelas || parcela)));
       await client.query(
         `INSERT INTO faturamento.titulo
-           (tenant_id, nota_id, filial_id, cliente_id, ambiente, parcela, total_parcelas,
+           (tenant_id, nota_id, filial_id, cliente_id, ambiente, conta_como_real, parcela, total_parcelas,
             vencimento, valor_centavos, saldo_centavos, status, external_id)
-         VALUES ($1, $2, $3, $4, 'homologacao', $5, $6, $7::date, $8, $9, $10, $11)
+         VALUES ($1, $2, $3, $4, 'homologacao', false, $5, $6, $7::date, $8, $9, $10, $11)
          ON CONFLICT (nota_id, parcela) DO NOTHING`,
         [tenantId, notaId, fil.id, cli.id, parcela, totalParc, tit.vencimento, valor, saldo, status, ext],
       );
@@ -525,7 +536,7 @@ async function aplicarNotasETitulos(client, tenantId, notas, titulos) {
 async function main() {
   const args = parseArgs(process.argv);
   if (!args.empresa) {
-    throw new Error('Informe --empresa <slug|codigo> (ex.: --empresa AM2808).');
+    throw new Error('Informe --empresa <subdominio|slug|uuid> (ex.: --empresa thathyany).');
   }
   if (!args.somenteZerar && !args.pacote) {
     throw new Error('Informe --pacote <arquivo.json> ou use --somente-zerar.');
