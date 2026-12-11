@@ -780,7 +780,7 @@ def test_aba_dados_mostra_alterado_em_na_hora_local():
 # ---------------------------------------------------------------------------------------------- API REST /v1 (ADR 0027)
 def test_versao_simulador_nao_sobe_antes_da_release():
     from simulador.api import VERSAO_SIMULADOR
-    assert VERSAO_SIMULADOR == "1.0.18"
+    assert VERSAO_SIMULADOR == "1.0.19"
 
 
 def test_config_modo_api_retrocompativel_e_sem_chave_no_json(tmp_path, monkeypatch):
@@ -1282,7 +1282,7 @@ def test_esperar_usa_prefixo_do_cliente_em_erro_403_legado(monkeypatch):
     from simulador import config
     from simulador.api import ClienteApi, VERSAO_SIMULADOR
 
-    assert VERSAO_SIMULADOR == "1.0.18"
+    assert VERSAO_SIMULADOR == "1.0.19"
     assert not hasattr(ClienteApi, "testar_conexao_e_permissoes")
     assert not hasattr(ClienteApi, "listar_unidades_produto")
 
@@ -1727,7 +1727,7 @@ def test_formatar_historico_txt_e_seguranca_sem_segredos():
     from simulador.api import VERSAO_SIMULADOR
     from simulador.banco import Banco, formatar_historico_txt
 
-    assert VERSAO_SIMULADOR == "1.0.18"
+    assert VERSAO_SIMULADOR == "1.0.19"
     tz_manaus = timezone(timedelta(hours=-4))
     banco = Banco(":memory:")
     segredo_custom = "SEGREDO_EXTERNO_NAO_VAZAR_999"
@@ -2223,7 +2223,7 @@ def test_v1_0_18_subdominio_empresa_links_ambiente_e_retrocompatibilidade(tmp_pa
     from simulador import config
     from simulador.api import VERSAO_SIMULADOR
 
-    assert VERSAO_SIMULADOR == "1.0.18"
+    assert VERSAO_SIMULADOR == "1.0.19"
     assert config.normalizar_subdominio("Thathyany Auto Peças!") == "thathyany-auto-pecas"
     assert config.normalizar_subdominio("   ") == "thathyany"
     assert config.dominio_base_ambiente("https://erp.macuxifdv.com.br") == "macuxifdv.com.br"
@@ -2326,3 +2326,55 @@ def test_v1_0_18_diagnostico_saude_servidor_e_banco(monkeypatch):
     assert r.status == 200 and r.json["versao"] == "v0.3.80"
     assert requisicoes[0][0] == "GET" and requisicoes[0][1] == "https://erp.macuxifdv.com.br/v1/saude"
     assert not any(k_h.lower() == "authorization" for k_h in requisicoes[0][2])
+
+
+def test_v1_0_19_reiniciar_sincronizacao_limpar_historico_e_wal_close(tmp_path):
+    """Regressão auditoria v1.0.19: limpar_historico=True limpa erros_linha/historico, ativa WAL e fecha via context manager."""
+    arq = tmp_path / "simulador_wal.sqlite3"
+    with Banco(arq) as b:
+        assert b.con.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+        assert int(b.con.execute("PRAGMA busy_timeout").fetchone()[0]) >= 15000
+        b.gravar("produto", {"external_id": "P-WAL-1", "ativo": "1", "sku": "P-WAL-1", "nome": "Vela", "unidade": "UN"})
+        b.registrar_operacao_rest(
+            "produto", "lote", "POST /v1/produtos/lotes", "concluido_com_erros", 200, "lote-err-1",
+            recebidas=1, com_erro=1,
+            erros=[{"external_id": "P-WAL-1", "campo": "ncm", "codigo": "INVALIDO", "mensagem": "NCM inválido"}],
+        )
+        assert len(b.erros("lote-err-1")) == 1
+        assert len(b.historico()) == 1
+
+        removidos = b.reiniciar_sincronizacao(limpar_historico=True)
+        assert removidos["erros_linha"] == 1
+        assert removidos["historico"] == 1
+        assert b.erros("lote-err-1") == []
+        assert b.historico() == []
+        assert b.contar("produto") == 1
+
+    # Conexão secundária com inicializar=False lê a base sem recriar schema e fecha ao sair do bloco with
+    with Banco(arq, inicializar=False) as b_leitura:
+        assert b_leitura.contar("produto") == 1
+
+
+def test_v1_0_19_script_vm_thathyany_conta_como_real_e_ordem_delete():
+    """Regressão auditoria v1.0.19: INSERT em faturamento.titulo informa conta_como_real=false e ordemDelete inclui tabelas novas."""
+    from pathlib import Path
+
+    script = (Path(__file__).resolve().parent.parent / "ferramentas" / "implantar_vm_thathyany.mjs").read_text(encoding="utf-8")
+    assert "conta_como_real, parcela, total_parcelas" in script
+    assert "'homologacao', false, $5" in script
+    assert "AM2808" not in script
+    for tabela in (
+        "faturamento.transmissao",
+        "faturamento.inutilizacao",
+        "faturamento.contingencia",
+        "cadastros.bairro",
+        "cadastros.carga_portal",
+        "integracao_fdv.pedido_recebido",
+        "integracao_fdv.cliente_recebido",
+        "integracao_fdv.cliente_retorno",
+        "integracao_fdv.retorno_enviado",
+        "integracao_fdv.reconciliacao",
+        "integracao_fdv.conflito_chave",
+    ):
+        assert f"'{tabela}'" in script
+

@@ -1440,8 +1440,9 @@ class App(tk.Tk):
 
         def rodar() -> None:
             try:
-                op = OperadorUnitario(Banco(self.banco.caminho), cli, ao_erro_403=self._enfileirar_403)
-                ok, resp, err, erros_fmt = op.criar(cad, dados)
+                with Banco(self.banco.caminho, inicializar=False) as banco_bg:
+                    op = OperadorUnitario(banco_bg, cli, ao_erro_403=self._enfileirar_403)
+                    ok, resp, err, erros_fmt = op.criar(cad, dados)
                 if erros_fmt:
                     self.fila.put(("log_erro", f"POST {k.ROTULOS[cad]}: formato inválido ({'; '.join(erros_fmt)})."))
                 elif ok and resp:
@@ -1459,8 +1460,9 @@ class App(tk.Tk):
 
         def rodar() -> None:
             try:
-                op = OperadorUnitario(Banco(self.banco.caminho), cli, ao_erro_403=self._enfileirar_403)
-                ok, resp, err, erros_fmt = op.atualizar_parcial(cad, external_id, dados, campos_alterados)
+                with Banco(self.banco.caminho, inicializar=False) as banco_bg:
+                    op = OperadorUnitario(banco_bg, cli, ao_erro_403=self._enfileirar_403)
+                    ok, resp, err, erros_fmt = op.atualizar_parcial(cad, external_id, dados, campos_alterados)
                 if erros_fmt:
                     self.fila.put(("log_erro", f"PATCH {k.ROTULOS[cad]}: formato inválido ({'; '.join(erros_fmt)})."))
                 elif ok and resp:
@@ -1489,8 +1491,9 @@ class App(tk.Tk):
 
             def rodar_cancel() -> None:
                 try:
-                    op = OperadorUnitario(Banco(self.banco.caminho), cli, ao_erro_403=self._enfileirar_403)
-                    ok, resp, err = op.cancelar_pedido(str(ln["id"]), motivo.strip())
+                    with Banco(self.banco.caminho, inicializar=False) as banco_bg:
+                        op = OperadorUnitario(banco_bg, cli, ao_erro_403=self._enfileirar_403)
+                        ok, resp, err = op.cancelar_pedido(str(ln["id"]), motivo.strip())
                     if ok:
                         self.fila.put(f"Pedido {ln['id']} cancelado (HTTP {resp.status}).")
                     elif err:
@@ -1511,8 +1514,9 @@ class App(tk.Tk):
             def rodar_cancel_tit() -> None:
                 try:
                     spec = ep.buscar_endpoint("DELETE", "/v1/titulos/{id}")
-                    sim = SimuladorEndpoints(Banco(self.banco.caminho), cli, ao_erro_403=self._enfileirar_403)
-                    res = sim.executar(spec, params={"id": str(ln["id"])})
+                    with Banco(self.banco.caminho, inicializar=False) as banco_bg:
+                        sim = SimuladorEndpoints(banco_bg, cli, ao_erro_403=self._enfileirar_403)
+                        res = sim.executar(spec, params={"id": str(ln["id"])})
                     if res.ok:
                         self.fila.put(f"Título {ref_tit} cancelado no ERP (HTTP {res.resposta.status}).")
                     elif res.erro:
@@ -1532,8 +1536,9 @@ class App(tk.Tk):
                 if cli:
                     def rodar_del() -> None:
                         try:
-                            op = OperadorUnitario(Banco(self.banco.caminho), cli, ao_erro_403=self._enfileirar_403)
-                            ok, resp, err = op.inativar(chave, ln["external_id"])
+                            with Banco(self.banco.caminho, inicializar=False) as banco_bg:
+                                op = OperadorUnitario(banco_bg, cli, ao_erro_403=self._enfileirar_403)
+                                ok, resp, err = op.inativar(chave, ln["external_id"])
                             if ok:
                                 self.fila.put(f"DELETE {k.ROTULOS[chave]}: {ln['external_id']} inativado no ERP (HTTP {resp.status}).")
                             elif err:
@@ -1661,8 +1666,9 @@ class App(tk.Tk):
         self._atualizar_estado_execucao()
 
         if pasta_bap:
+            banco_bap = Banco(self.banco.caminho, inicializar=False)
             self.sinc_bap = SincronizadorBapCentral(
-                Banco(self.banco.caminho), cli, pasta_bap,
+                banco_bap, cli, pasta_bap,
                 url_repo_bap_central=repo_bap, aviso=self.fila.put, ao_erro_403=self._enfileirar_403,
             )
 
@@ -1684,12 +1690,14 @@ class App(tk.Tk):
                 except (ErroRede, FileNotFoundError, ValueError) as e:
                     self.fila.put(("log_erro", f"Envio: {e}"))
                 finally:
+                    banco_bap.close()
                     self.rodando = False
                     self.fila.put(("estado", None))
             self._em_fundo(rodar_bap)
             return
 
-        self.sinc = Sincronizador(Banco(self.banco.caminho), cli, aviso=self.fila.put, ao_erro_403=self._enfileirar_403)
+        banco_sinc = Banco(self.banco.caminho, inicializar=False)
+        self.sinc = Sincronizador(banco_sinc, cli, aviso=self.fila.put, ao_erro_403=self._enfileirar_403)
 
         def rodar() -> None:
             try:
@@ -1700,6 +1708,7 @@ class App(tk.Tk):
             except ErroRede as e:
                 self.fila.put(("log_erro", str(e)))
             finally:
+                banco_sinc.close()
                 self.rodando = False
                 self.fila.put(("estado", None))
         self._em_fundo(rodar)
@@ -1712,8 +1721,9 @@ class App(tk.Tk):
             return
         self.rodando = True
         self._atualizar_estado_execucao()
+        banco_receb = Banco(self.banco.caminho, inicializar=False)
         self.sinc_receb = SincronizadorRecebimento(
-            Banco(self.banco.caminho), cli, aviso=self.fila.put, ao_erro_403=self._enfileirar_403
+            banco_receb, cli, aviso=self.fila.put, ao_erro_403=self._enfileirar_403
         )
 
         def rodar() -> None:
@@ -1728,6 +1738,7 @@ class App(tk.Tk):
             except (ErroRede, ErroModoApi) as e:
                 self.fila.put(("log_erro", str(e)))
             finally:
+                banco_receb.close()
                 self.rodando = False
                 self.fila.put(("estado", None))
         self._em_fundo(rodar)
@@ -1807,8 +1818,9 @@ class App(tk.Tk):
 
         def rodar() -> None:
             try:
-                sim = SimuladorEndpoints(Banco(self.banco.caminho), cli, ao_erro_403=self._enfileirar_403)
-                res = sim.executar(spec, params=params, query=query, corpo=corpo)
+                with Banco(self.banco.caminho, inicializar=False) as banco_bg:
+                    sim = SimuladorEndpoints(banco_bg, cli, ao_erro_403=self._enfileirar_403)
+                    res = sim.executar(spec, params=params, query=query, corpo=corpo)
                 self.fila.put(("endpoint_res", res))
                 if res.ok:
                     self.fila.put(f"Endpoint {res.spec.metodo} {res.caminho_resolvido} → HTTP {res.resposta.status} ({res.latencia_ms} ms).")
@@ -1999,15 +2011,16 @@ class App(tk.Tk):
             try:
                 pendentes_nao_zero = []
                 total_pend = 0
-                for c in k.ORDEM:
-                    r = cli.cursor(c)
-                    if r.status != 200:
-                        self.fila.put(("pendencias_txt", (f"Pendências: HTTP {r.status} em {k.ROTULOS[c]}", VERMELHO)))
-                        return
-                    qtd = self.banco.pendentes(c, (r.json or {}).get("cursor"))
-                    total_pend += qtd
-                    if qtd > 0:
-                        pendentes_nao_zero.append(f"{k.ROTULOS[c]}: {qtd}")
+                with Banco(self.banco.caminho, inicializar=False) as banco_bg:
+                    for c in k.ORDEM:
+                        r = cli.cursor(c)
+                        if r.status != 200:
+                            self.fila.put(("pendencias_txt", (f"Pendências: HTTP {r.status} em {k.ROTULOS[c]}", VERMELHO)))
+                            return
+                        qtd = banco_bg.pendentes(c, (r.json or {}).get("cursor"))
+                        total_pend += qtd
+                        if qtd > 0:
+                            pendentes_nao_zero.append(f"{k.ROTULOS[c]}: {qtd}")
                 if total_pend == 0:
                     self.fila.put(("pendencias_txt", ("Pendências: 0", VERDE)))
                 else:
@@ -2190,8 +2203,9 @@ class App(tk.Tk):
 
         def rodar() -> None:
             try:
-                sinc = Sincronizador(Banco(self.banco.caminho), cli, aviso=self.fila.put, ao_erro_403=self._enfileirar_403)
-                sinc.confirmar_inativacao_lote(lote_id, cadastro, token.strip())
+                with Banco(self.banco.caminho, inicializar=False) as banco_bg:
+                    sinc = Sincronizador(banco_bg, cli, aviso=self.fila.put, ao_erro_403=self._enfileirar_403)
+                    sinc.confirmar_inativacao_lote(lote_id, cadastro, token.strip())
             except (ErroRede, ErroModoApi) as e:
                 self.fila.put(("log_erro", str(e)))
         self._em_fundo(rodar)

@@ -313,7 +313,7 @@ def data_hora_local(carimbo: str) -> str:
 
 
 def valor_exibido(coluna: str, valor: object) -> str:
-    """Valor de uma célula da aba Dados: carimbos UTC aparecem na hora do computador; o resto, igual."""
+    """Valor de uma célula da aba Endpoints: carimbos UTC aparecem na hora do computador; o resto, igual."""
     if valor is None or valor == "":
         return ""
     return data_hora_local(str(valor)) if coluna in COLUNAS_DATA_HORA else str(valor)
