@@ -513,13 +513,14 @@ def test_links_ambiente_saude_aviso_base_legada_e_reiniciar(app, monkeypatch):
     assert "API REST" not in str(app.lbl_modo_badge.cget("text"))
     assert app.faixa_empresa_status.winfo_manager() == "pack"
 
-    # Troca de conector com estado anterior dispara pergunta de reinício
+    # Troca de conector guarda o estado anterior em seu perfil.
     perguntas = []
     monkeypatch.setattr(messagebox, "askyesno", lambda tit, msg: perguntas.append((tit, msg)) or False)
     app.banco.salvar_cursor_recebimento("dest-ui", "pedidos", "2026-12-09T10:00:00.000Z", None, 1)
     app.vars["conector_id"].set("outroconector")
     app._salvar_empresa(conectar=False)
-    assert len(perguntas) == 1 and "Reiniciar sincronização" in perguntas[0][0]
+    assert perguntas == []
+    assert not app.banco.tem_estado_sincronizacao()
     app.vars["conector_id"].set("bancocliente")
     monkeypatch.setattr(messagebox, "askyesno", lambda *a, **kw: True)
     app._salvar_empresa(conectar=False)
@@ -543,3 +544,73 @@ def test_links_ambiente_saude_aviso_base_legada_e_reiniciar(app, monkeypatch):
     assert app.banco.tem_estado_sincronizacao() is False
     assert app.banco.contar("produto") == qtd_produtos_antes
     assert app.faixa_saude.winfo_manager() == ""
+
+
+def test_recebimento_em_andamento_fica_no_perfil_que_iniciou(tmp_path, monkeypatch):
+    import threading
+
+    from simulador import config
+    from simulador.api import ClienteApi, Resposta
+    from simulador.app import App
+    from simulador.banco import EnvioLote
+
+    if os.name != "nt" and not os.environ.get("DISPLAY"):
+        pytest.skip("sem tela")
+
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    primeira = config.Empresa(
+        erp_url="https://erp-a.example.test", conector_id="a", cnpj="11222333000181",
+        nome_fantasia="Empresa A", empresa_conectada=True,
+    )
+    segunda = config.Empresa(
+        erp_url="https://erp-b.example.test", conector_id="b", cnpj="12345678000195",
+        nome_fantasia="Empresa B", empresa_conectada=True,
+    )
+    config.registrar_empresa_salva(segunda)
+    primeira.empresas_salvas = segunda.empresas_salvas
+    config.registrar_empresa_salva(primeira)
+    config.salvar(primeira)
+    janela = App()
+    try:
+        def mudar(conector):
+            rotulo = next(rotulo for rotulo, item in janela._mapa_empresas_salvas.items()
+                          if item["conector_id"] == conector)
+            janela.var_empresa_salva.set(rotulo)
+            janela._ao_selecionar_empresa_salva()
+
+        def listar(cli, recurso, **_):
+            itens = [{"id": "pedido-a"}] if cli.conector_id == "a" and recurso == "pedidos" else []
+            return Resposta(200, {"itens": itens, "servidor_em": "2026-12-11T12:00:00Z"})
+
+        monkeypatch.setattr(ClienteApi, "listar_delta", listar)
+        monkeypatch.setattr(janela, "_ler_chave_ativa", lambda *_: "chave-ficticia")
+        banco_a = janela.banco.caminho
+        janela.banco.gravar("filial", {"external_id": "filial-a"})
+        pendente = EnvioLote("lote-a", "impressao-a", {"entidade": "filial"})
+        janela.banco.preparar_envio("destino-a", "filial", pendente, None)
+        threads = []
+        iniciar = threading.Thread.start
+        monkeypatch.setattr(threading.Thread, "start", lambda thread: threads.append(thread))
+
+        janela._receber()
+        [operacao] = threads
+        mudar("b")
+        assert janela.banco.caminho != banco_a
+        assert janela.banco.contar("filial") == 0
+        assert janela.banco.ler_envio("destino-a", "filial") is None
+        iniciar(operacao)
+        operacao.join(timeout=5)
+        assert not operacao.is_alive()
+        janela._ler_fila()
+        assert janela.banco.contar_recebidos("pedidos_erp") == 0
+
+        mudar("a")
+        assert janela.banco.caminho == banco_a
+        assert janela.banco.contar("filial") == 1
+        assert janela.banco.ler_envio("destino-a", "filial") == pendente
+        assert janela.banco.contar_recebidos("pedidos_erp") == 1
+        destino = ClienteApi(primeira.erp_url, "a", "chave-ficticia").destino
+        assert janela.banco.ler_cursor_recebimento(destino, "pedidos")
+    finally:
+        janela.banco.close()
+        janela.destroy()

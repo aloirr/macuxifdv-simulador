@@ -88,6 +88,59 @@ class ErpFalso:
         return Resposta(200, self.lotes[lid])
 
 
+def test_delta_estoque_envia_o_saldo_de_todos_os_depositos_do_par(monkeypatch):
+    class ErpComSaldo(ErpFalso):
+        saldos = {}
+
+        def enviar(self, corpo, idem):
+            for reg in corpo["registros"]:
+                self.saldos[reg["filial_external_id"], reg["produto_external_id"]] = reg["saldo"]
+            return super().enviar(corpo, idem)
+
+    monkeypatch.setattr(k, "LIMITE_REGISTROS_LOTE", 1)
+    with Banco(":memory:") as banco:
+        def gravar(ext, filial, produto, deposito, saldo, minuto):
+            banco.gravar("estoque", {
+                "external_id": ext, "filial_external_id": filial, "produto_external_id": produto,
+                "deposito_external_id": deposito, "saldo": saldo, "alterado_em": f"2026-12-11T12:{minuto}:00.000Z",
+            }, tocar=False)
+
+        gravar("F1-D1-P1", "F1", "P1", "D1", "7", "00")
+        gravar("F2-D1-P1", "F2", "P1", "D1", "5", "01")
+        gravar("F1-D1-P2", "F1", "P2", "D1", "2", "02")
+        gravar("F1-D2-P1", "F1", "P1", "D2", "4", "03")
+        erp = ErpComSaldo()
+        sinc = Sincronizador(banco, erp, espera_lote_s=0)
+        assert sinc.rodada(["estoque"])["parados"] == []
+        assert erp.saldos == {("F1", "P1"): 11, ("F2", "P1"): 5, ("F1", "P2"): 2}
+        gravar("F1-D1-P1", "F1", "P1", "D1", "9", "04")
+        assert sinc.rodada(["estoque"])["resumo"]["estoque"]["enviados"] == 1
+        assert erp.saldos == {("F1", "P1"): 13, ("F2", "P1"): 5, ("F1", "P2"): 2}
+        assert sinc.rodada(["estoque"])["resumo"]["estoque"]["enviados"] == 0
+        gravar("F1-D1-P1", "F1", "P1", "D1", "0", "05")
+        gravar("F1-D2-P1", "F1", "P1", "D2", "0", "06")
+        assert sinc.rodada(["estoque"])["parados"] == []
+        assert erp.saldos["F1", "P1"] == 0
+
+
+def test_banco_legado_so_e_copiado_quando_o_destino_e_atribuivel(tmp_path):
+    caminho = tmp_path / "banco_cliente.sqlite3"
+    with Banco(caminho) as legado:
+        legado.gravar_recebidos("pedidos_erp", [{"id": "pedido-legado"}])
+        legado.salvar_cursor_recebimento("origem-a", "pedidos", "2026-12-11T12:00:00Z", None, 1)
+    with Banco.abrir_perfil(tmp_path, "perfil-a", "origem-a") as atual:
+        assert atual.contar_recebidos("pedidos_erp") == 1
+        assert atual.ler_cursor_recebimento("origem-a", "pedidos")
+    with Banco.abrir_perfil(tmp_path, "perfil-b", "origem-b") as outro:
+        assert outro.contar_recebidos("pedidos_erp") == 0
+    with Banco(caminho) as legado:
+        legado.salvar_cursor_recebimento("origem-b", "pedidos", "2026-12-11T12:00:00Z", None, 1)
+    with Banco.abrir_perfil(tmp_path, "perfil-ambiguo", "origem-a") as ambiguo:
+        assert ambiguo.contar_recebidos("pedidos_erp") == 0
+    with Banco(caminho) as legado:
+        assert legado.contar_recebidos("pedidos_erp") == 1
+
+
 def test_sincronizador_envia_delta_em_ordem_e_depois_nada():
     b = Banco(":memory:")
     b.importar_pasta(RAIZ / "mockup-data")
@@ -2522,7 +2575,7 @@ def test_v1_0_20_empresas_salvas_sanitiza_chaves_e_perfis_no_cofre(tmp_path, mon
         conector_id="bancocliente",
     )
     pid = config.registrar_empresa_salva(e)
-    assert "bancocliente@erp.macuxifdv.com.br#11222333000181" == pid
+    assert pid == config.chave_banco_perfil(e)
     assert config.formatar_cnpj(e.cnpj) == "11.222.333/0001-81"
     assert "11.222.333/0001-81" in config.rotulo_empresa_salva(e.empresas_salvas[0])
 
