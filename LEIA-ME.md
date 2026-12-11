@@ -60,7 +60,7 @@ As três primeiras colunas são sempre `external_id` (a chave natural limpa do E
 A massa que vem pronta é a de uma **autopeças simulada**: o catálogo de produtos do BAP, com **preço e estoque fictícios**, 65 condições de pagamento e 4.466 clientes com nome, CPF/CNPJ e endereço **inventados**. Não há dado pessoal real. Para refazer a massa: `python ferramentas/gerar_mockup.py` (lê `ferramentas/dados/base_bap_catalogo.csv`; também aceita `--catalogo <BASE_BAP_UNIFICADA_PRODUTOS_BAP.xlsx>`).
 
 ## Onde ficam os dados
-- Bancos por perfil: `%APPDATA%\MacuxiFDV-Simulador\perfis\<id-do-perfil>\banco_cliente.sqlite3`. Rascunhos antes de conectar ficam em um banco separado.
+- Bancos por perfil: `%APPDATA%\MacuxiFDV-Simulador\perfis\<id-do-perfil>\banco_cliente.sqlite3`. Na primeira conexão de um perfil, o Simulador copia os cadastros do rascunho daquele endereço e conector. Para recuperar um rascunho preservado, selecione **Nova empresa…**, informe a origem do rascunho e use a exportação de CSV.
 - A base antiga `%APPDATA%\MacuxiFDV-Simulador\banco_cliente.sqlite3` é preservada. O Simulador copia a base se houver uma única empresa salva e os cursores ou lotes pendentes identificarem apenas aquele destino. Quando a origem for ambígua, mantenha uma cópia do arquivo antigo e separe os cadastros por empresa antes de reimportar os CSVs.
 - Configuração: `%APPDATA%\MacuxiFDV-Simulador\empresa.json`, sem a chave.
 

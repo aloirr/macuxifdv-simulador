@@ -107,23 +107,36 @@ class EnvioLote:
 
 class Banco:
     @classmethod
-    def abrir_perfil(cls, pasta: Path, perfil: str, destino_legado: str | None = None) -> Banco:
+    def abrir_perfil(
+        cls, pasta: Path, perfil: str, destino_legado: str | None = None, rascunho: Path | None = None,
+    ) -> Banco:
         pasta_perfil = pasta / "perfis" / perfil
         pasta_perfil.mkdir(parents=True, exist_ok=True)
         legado = pasta / "banco_cliente.sqlite3"
         caminho = pasta_perfil / legado.name
-        if destino_legado and legado.is_file() and not caminho.exists():
+        origens = []
+        if rascunho:
+            origens.append((rascunho, set()))
+        if destino_legado:
+            origens.append((legado, {destino_legado}))
+        for arquivo, destinos_esperados in origens:
+            if caminho.exists() or not arquivo.is_file():
+                continue
             with TemporaryDirectory(dir=pasta_perfil) as tmp:
                 copia = Path(tmp) / legado.name
-                with closing(sqlite3.connect(legado.resolve().as_uri() + "?mode=ro", uri=True)) as origem:
+                with closing(sqlite3.connect(arquivo.resolve().as_uri() + "?mode=ro", uri=True)) as origem:
                     with closing(sqlite3.connect(copia)) as snapshot:
                         origem.backup(snapshot)
                         destinos = set()
                         for tabela in ("cursores_recebimento", "envios_lotes"):
                             if snapshot.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tabela,)).fetchone():
                                 destinos.update(row[0] for row in snapshot.execute(f"SELECT DISTINCT destino FROM {tabela}"))
-                # Só adota um snapshot cujo estado existente identifica exatamente o perfil confirmado.
-                if destinos == {destino_legado}:
+                        if arquivo == rascunho and not any(
+                            snapshot.execute(f"SELECT 1 FROM {cad} LIMIT 1").fetchone() for cad in k.ORDEM
+                        ):
+                            continue
+                # O rascunho deve conter apenas cadastros locais. O legado precisa comprovar seu destino.
+                if destinos == destinos_esperados:
                     try:
                         os.link(copia, caminho)
                     except FileExistsError:

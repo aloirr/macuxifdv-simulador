@@ -142,6 +142,8 @@ def test_aba_empresa_opcao_b_empresas_salvas_sem_legado_e_chave_8_chars(app, mon
     assert app.empresa.intervalo_min == 20
     assert "Auto ativo (20m)" in str(app.lbl_estado.cget("text"))
 
+    # Um cadastro importado na preparação aparece no primeiro perfil após a confirmação.
+    app.banco.gravar("filial", {"external_id": "filial-do-rascunho"})
     # Aplica resposta puxada do ERP e confirma preenchimento somente leitura + dropdown Empresa salva
     app._aplicar_empresa_erp({
         "ok": True,
@@ -157,6 +159,7 @@ def test_aba_empresa_opcao_b_empresas_salvas_sem_legado_e_chave_8_chars(app, mon
         },
     })
     app.update_idletasks()
+    assert app.banco.linhas("filial", "filial-do-rascunho")
     assert str(app.lbl_emp_razao.cget("text")) == "Thathyany Autopeças Ltda"
     assert str(app.lbl_emp_cnpj.cget("text")) == "11.222.333/0001-81"
     assert str(app.lbl_emp_uf.cget("text")) == "AM"

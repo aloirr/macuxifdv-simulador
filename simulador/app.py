@@ -340,17 +340,17 @@ class App(tk.Tk):
             ))
         return chave
 
-    def _abrir_banco_perfil(self) -> Banco:
+    def _abrir_banco_perfil(self, rascunho: Path | None = None) -> Banco:
         return Banco.abrir_perfil(
             config.pasta_dados(), config.chave_banco_perfil(self.empresa),
-            config.destino_legado_atribuivel(self.empresa),
+            config.destino_legado_atribuivel(self.empresa), rascunho=rascunho,
         )
 
-    def _trocar_banco_perfil(self) -> None:
+    def _trocar_banco_perfil(self, rascunho: Path | None = None) -> None:
         self._geracao_perfil += 1
         if Path(self.banco.caminho).parent.name != config.chave_banco_perfil(self.empresa):
             anterior = self.banco
-            self.banco = self._abrir_banco_perfil()
+            self.banco = self._abrir_banco_perfil(rascunho)
             anterior.close()
         self._eventos_sessao.clear()
         self.lbl_live_status.config(text="Perfil alterado.")
@@ -668,6 +668,8 @@ class App(tk.Tk):
             return
         chave_atual = self._ler_chave_ativa()
         chave_anterior = config.chave_banco_perfil(self.empresa)
+        caminho_atual = Path(self.banco.caminho)
+        rascunho = caminho_atual if not self.empresa.empresa_conectada and caminho_atual.parent.name == chave_anterior else None
         self.empresa.razao_social = str(info.get("razao_social") or self.empresa.razao_social)
         self.empresa.nome_fantasia = str(info.get("nome_fantasia") or self.empresa.nome_fantasia or self.empresa.razao_social)
         self.empresa.cnpj = str(info.get("cnpj") or self.empresa.cnpj)
@@ -683,7 +685,7 @@ class App(tk.Tk):
             if chave_anterior != config.chave_banco_perfil(self.empresa):
                 config.remover_chave(chave_anterior)
         config.salvar(self.empresa)
-        self._trocar_banco_perfil()
+        self._trocar_banco_perfil(rascunho)
         self._sinal_status = (True, "Conectado")
         self._mostrar_status_empresa("Empresa conectada ao Macuxi ERP.", nivel="ok")
         self._atualizar_combo_empresas_salvas()
@@ -727,12 +729,19 @@ class App(tk.Tk):
             )
         elif self.banco.tem_estado_sincronizacao():
             self.lbl_resumo_sinc.config(
-                text="Estado: há retornos ou lotes de sincronização anterior (reinicie ao trocar de servidor).",
+                text="Este perfil tem retornos ou lotes de sincronização.",
+                foreground=AMBAR,
+            )
+        elif (config.pasta_dados() / "banco_cliente.sqlite3").is_file() and not any(
+            self.banco.contar(cad) for cad in k.ORDEM
+        ):
+            self.lbl_resumo_sinc.config(
+                text="O banco antigo foi preservado. Consulte a recuperação no LEIA-ME antes de importar.",
                 foreground=AMBAR,
             )
         else:
             self.lbl_resumo_sinc.config(
-                text="Estado: base pronta para sincronizar do zero com o servidor atual.",
+                text="Perfil sem histórico de sincronização.",
                 foreground=VERDE,
             )
 
