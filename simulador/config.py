@@ -5,6 +5,7 @@ A chave nunca vai para o `empresa.json`: fica no Gerenciador de Credenciais do W
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -156,11 +157,41 @@ def chave_perfil_empresa(erp_url: str, conector_id: str, cnpj: str = "") -> str:
     return f"{con}@{host}#{cnpj_limpo}" if cnpj_limpo else f"{con}@{host}"
 
 
+def destino_api(erp_url: str, conector_id: str, modo_api: str) -> str:
+    return hashlib.sha256(json.dumps([erp_url.rstrip("/"), conector_id, modo_api]).encode()).hexdigest()
+
+
+def chave_banco_perfil(empresa: Empresa) -> str:
+    """O destino inclui a URL completa e distingue perfis confirmados de rascunhos."""
+    identidade = (re.sub(r"\D", "", empresa.cnpj) or "confirmado") if empresa.empresa_conectada else "rascunho"
+    return destino_api(empresa.erp_url, empresa.conector_id, identidade)
+
+
+def chave_perfil_salvo(item: dict) -> str:
+    identidade = re.sub(r"\D", "", str(item.get("cnpj") or "")) or "confirmado"
+    return destino_api(str(item.get("erp_url") or ""), str(item.get("conector_id") or ""), identidade)
+
+
+def destino_legado_atribuivel(empresa: Empresa) -> str | None:
+    # Configuração com mais de uma empresa nunca comprova a origem de um SQLite compartilhado.
+    if not empresa.empresa_conectada or not empresa.cnpj or len(empresa.empresas_salvas) != 1:
+        return None
+    salvo = empresa.empresas_salvas[0]
+    if not isinstance(salvo, dict):
+        return None
+    perfil = (empresa.erp_url.rstrip("/"), empresa.conector_id, re.sub(r"\D", "", empresa.cnpj))
+    if perfil != (
+        str(salvo.get("erp_url") or "").rstrip("/"),
+        salvo.get("conector_id"),
+        re.sub(r"\D", "", str(salvo.get("cnpj") or "")),
+    ):
+        return None
+    return destino_api(empresa.erp_url, empresa.conector_id, MODO_REST_V1)
+
+
 def registrar_empresa_salva(e: Empresa) -> str:
     """Salva/atualiza a empresa conectada atual na lista local `empresas_salvas` (sem gravar chave da API)."""
-    perfil_id = chave_perfil_empresa(e.erp_url, e.conector_id, e.cnpj)
     item = {
-        "id": perfil_id,
         "razao_social": e.razao_social,
         "nome_fantasia": e.nome_fantasia,
         "cnpj": re.sub(r"\D", "", e.cnpj or ""),
@@ -172,7 +203,9 @@ def registrar_empresa_salva(e: Empresa) -> str:
         "conector_id": e.conector_id,
         "pasta_mockup": e.pasta_mockup,
     }
-    restantes = [p for p in (e.empresas_salvas or []) if isinstance(p, dict) and p.get("id") != perfil_id]
+    perfil_id = chave_perfil_salvo(item)
+    item["id"] = perfil_id
+    restantes = [p for p in (e.empresas_salvas or []) if isinstance(p, dict) and chave_perfil_salvo(p) != perfil_id]
     e.empresas_salvas = [item, *restantes][:20]
     return perfil_id
 

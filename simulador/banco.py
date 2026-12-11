@@ -11,11 +11,14 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
 import re
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, tzinfo
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Callable, Iterable
 
 from . import contrato as k
@@ -103,6 +106,54 @@ class EnvioLote:
 
 
 class Banco:
+    @classmethod
+    def abrir_perfil(
+        cls, pasta: Path, perfil: str, destino_legado: str | None = None, rascunho: Path | None = None,
+    ) -> Banco:
+        pasta_perfil = pasta / "perfis" / perfil
+        pasta_perfil.mkdir(parents=True, exist_ok=True)
+        legado = pasta / "banco_cliente.sqlite3"
+        caminho = pasta_perfil / legado.name
+        origens = []
+        if rascunho:
+            origens.append((rascunho, set()))
+        if destino_legado:
+            origens.append((legado, {destino_legado}))
+        for arquivo, destinos_esperados in origens:
+            if caminho.exists() or not arquivo.is_file():
+                continue
+            with TemporaryDirectory(dir=pasta_perfil) as tmp:
+                copia = Path(tmp) / legado.name
+                with closing(sqlite3.connect(arquivo.resolve().as_uri() + "?mode=ro", uri=True)) as origem:
+                    with closing(sqlite3.connect(copia)) as snapshot:
+                        origem.backup(snapshot)
+                        destinos = set()
+                        for tabela in ("cursores_recebimento", "envios_lotes"):
+                            if snapshot.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tabela,)).fetchone():
+                                destinos.update(row[0] for row in snapshot.execute(f"SELECT DISTINCT destino FROM {tabela}"))
+                        if arquivo == rascunho and not any(
+                            snapshot.execute(f"SELECT 1 FROM {cad} LIMIT 1").fetchone() for cad in k.ORDEM
+                        ):
+                            continue
+                # O rascunho deve conter apenas cadastros locais. O legado precisa comprovar seu destino.
+                if destinos == destinos_esperados:
+                    if arquivo == rascunho:
+                        # Um rascunho só pode ser adotado por um perfil, mesmo se a origem reutilizar o conector.
+                        marcador = arquivo.with_name("perfil_confirmado.txt")
+                        candidato = Path(tmp) / marcador.name
+                        candidato.write_text(perfil, encoding="utf-8")
+                        try:
+                            os.link(candidato, marcador)
+                        except FileExistsError:
+                            pass
+                        if marcador.read_text(encoding="utf-8") != perfil:
+                            continue
+                    try:
+                        os.link(copia, caminho)
+                    except FileExistsError:
+                        pass  # Outra instância já inicializou este perfil.
+        return cls(caminho)
+
     def __init__(self, caminho: str | Path, inicializar: bool = True):
         self.caminho = str(caminho)
         self.con = sqlite3.connect(self.caminho, timeout=15.0, check_same_thread=False)
@@ -356,6 +407,18 @@ class Banco:
             return self.con.execute(f"SELECT count(*) FROM {cad} WHERE (alterado_em > ?) OR (alterado_em = ? AND external_id > ?)",
                                     (cursor["alterado_em"], cursor["alterado_em"], cursor["external_id"])).fetchone()[0]
         return self.contar(cad)
+
+    def grupos_estoque(self, cursor: dict | None) -> list[list[dict]]:
+        """Agrupa a foto local por filial e produto, na ordem do último depósito alterado."""
+        grupos: dict[tuple[str, str], list[dict]] = {}
+        for linha in self.con.execute("SELECT * FROM estoque ORDER BY alterado_em, external_id"):
+            par = ((linha["filial_external_id"] or "").strip(), (linha["produto_external_id"] or "").strip())
+            grupos.setdefault(par, []).append(dict(linha))
+        ordenados = sorted(grupos.values(), key=lambda grupo: (grupo[-1]["alterado_em"], grupo[-1]["external_id"]))
+        if cursor is None:
+            return ordenados
+        marco = (cursor["alterado_em"], cursor["external_id"])
+        return [grupo for grupo in ordenados if (grupo[-1]["alterado_em"], grupo[-1]["external_id"]) > marco]
 
     # ------------------------------------------------------------------------------------------------- recebidos do ERP
     def _validar_tabela_recebidos(self, tabela: str) -> None:

@@ -99,8 +99,10 @@ class App(tk.Tk):
         self.empresa = config.carregar()
         # Interface opera exclusivamente em API REST (/v1)
         self.empresa.modo_api = config.MODO_REST_V1
-        self.banco = Banco(config.pasta_dados() / "banco_cliente.sqlite3")
+        self.banco = self._abrir_banco_perfil()
         self.fila: queue.Queue[object] = queue.Queue()
+        self._geracao_perfil = 0
+        self._contexto_fundo = threading.local()
         self.sinc: Sincronizador | None = None
         self.sinc_receb: SincronizadorRecebimento | None = None
         self.rodando = False
@@ -329,9 +331,33 @@ class App(tk.Tk):
         return config.chave_perfil_empresa(url, con, self.empresa.cnpj)
 
     def _ler_chave_ativa(self, conector_id: str | None = None) -> str:
-        con = (conector_id or self.empresa.conector_id).strip()
-        perfil_id = config.chave_perfil_empresa(self.empresa.erp_url, con, self.empresa.cnpj) if self.empresa.cnpj else ""
-        return config.ler_chave(con, perfil_id=perfil_id)
+        if conector_id and conector_id != self.empresa.conector_id:
+            return ""
+        chave = config.ler_chave(config.chave_banco_perfil(self.empresa))
+        if not chave and self.empresa.empresa_conectada and self.empresa.cnpj:
+            chave = config.ler_chave(config.chave_perfil_empresa(
+                self.empresa.erp_url, self.empresa.conector_id, self.empresa.cnpj,
+            ))
+        return chave
+
+    def _abrir_banco_perfil(self, rascunho: Path | None = None) -> Banco:
+        return Banco.abrir_perfil(
+            config.pasta_dados(), config.chave_banco_perfil(self.empresa),
+            config.destino_legado_atribuivel(self.empresa), rascunho=rascunho,
+        )
+
+    def _trocar_banco_perfil(self, rascunho: Path | None = None) -> None:
+        self._geracao_perfil += 1
+        if Path(self.banco.caminho).parent.name != config.chave_banco_perfil(self.empresa):
+            anterior = self.banco
+            self.banco = self._abrir_banco_perfil(rascunho)
+            anterior.close()
+        self._eventos_sessao.clear()
+        self.lbl_live_status.config(text="Perfil alterado.")
+        self.lbl_pendencias.config(text="Pendências: —", fg=TEXTO_APOIO)
+        self._limpar_resultados_endpoints()
+        self._atualizar_resumo_base_local()
+        self._listar_dados()
 
     def _campo_ro(self, parent, width: int | None = None, fonte: tuple = ("Segoe UI", 10), fg: str = GRAFITE) -> tk.Label:
         opts: dict[str, object] = {
@@ -535,17 +561,17 @@ class App(tk.Tk):
             return
         self._mapa_empresas_salvas.clear()
         opcoes: list[str] = []
-        ativo_id = config.chave_perfil_empresa(self.empresa.erp_url, self.empresa.conector_id, self.empresa.cnpj)
+        ativo_id = config.chave_banco_perfil(self.empresa)
         selecionado = ""
         for item in self.empresa.empresas_salvas or []:
             if not isinstance(item, dict):
                 continue
             rot = config.rotulo_empresa_salva(item)
             if rot in self._mapa_empresas_salvas:
-                rot = f"{rot} ({item.get('id', '')[:12]})"
+                rot = f"{rot} ({item.get('erp_url', '')})"
             self._mapa_empresas_salvas[rot] = item
             opcoes.append(rot)
-            if item.get("id") == ativo_id:
+            if config.chave_perfil_salvo(item) == ativo_id:
                 selecionado = rot
         opcoes.append(OPCAO_NOVA_EMPRESA)
         self.cb_empresas_salvas["values"] = opcoes
@@ -601,6 +627,8 @@ class App(tk.Tk):
             self.empresa.subdominio_empresa = ""
             self.empresa.filiais_erp = 0
             self.var_chave.set("")
+            config.salvar(self.empresa)
+            self._trocar_banco_perfil()
             self._atualizar_campos_empresa_erp()
             self._atualizar_rotulo_chave()
             self._atualizar_cabecalhos_modo()
@@ -624,7 +652,9 @@ class App(tk.Tk):
         self.vars["erp_url"].set(self.empresa.erp_url)
         self.vars["conector_id"].set(self.empresa.conector_id)
         self.vars["pasta_mockup"].set(self.empresa.pasta_mockup)
+        self.var_chave.set("")
         config.salvar(self.empresa)
+        self._trocar_banco_perfil()
         self._atualizar_campos_empresa_erp()
         self._atualizar_rotulo_chave()
         self._atualizar_cabecalhos_modo()
@@ -636,6 +666,10 @@ class App(tk.Tk):
         info = res_emp.get("empresa") if isinstance(res_emp, dict) else None
         if not isinstance(info, dict):
             return
+        chave_atual = self._ler_chave_ativa()
+        chave_anterior = config.chave_banco_perfil(self.empresa)
+        caminho_atual = Path(self.banco.caminho)
+        rascunho = caminho_atual if not self.empresa.empresa_conectada and caminho_atual.parent.name == chave_anterior else None
         self.empresa.razao_social = str(info.get("razao_social") or self.empresa.razao_social)
         self.empresa.nome_fantasia = str(info.get("nome_fantasia") or self.empresa.nome_fantasia or self.empresa.razao_social)
         self.empresa.cnpj = str(info.get("cnpj") or self.empresa.cnpj)
@@ -645,11 +679,15 @@ class App(tk.Tk):
         self.empresa.filiais_erp = int(info.get("filiais_erp") or res_emp.get("filiais_erp") or 0)
         self.empresa.empresa_conectada = True
 
-        perfil_id = config.registrar_empresa_salva(self.empresa)
-        chave_atual = self._ler_chave_ativa()
+        config.registrar_empresa_salva(self.empresa)
         if chave_atual:
-            config.gravar_chave(self.empresa.conector_id, chave_atual, perfil_id=perfil_id)
+            config.gravar_chave(config.chave_banco_perfil(self.empresa), chave_atual)
+            if chave_anterior != config.chave_banco_perfil(self.empresa):
+                config.remover_chave(chave_anterior)
         config.salvar(self.empresa)
+        self._trocar_banco_perfil(rascunho)
+        self._sinal_status = (True, "Conectado")
+        self._mostrar_status_empresa("Empresa conectada ao Macuxi ERP.", nivel="ok")
         self._atualizar_combo_empresas_salvas()
         self._atualizar_campos_empresa_erp()
         self._atualizar_rotulo_chave()
@@ -691,12 +729,19 @@ class App(tk.Tk):
             )
         elif self.banco.tem_estado_sincronizacao():
             self.lbl_resumo_sinc.config(
-                text="Estado: há retornos ou lotes de sincronização anterior (reinicie ao trocar de servidor).",
+                text="Este perfil tem retornos ou lotes de sincronização.",
+                foreground=AMBAR,
+            )
+        elif (config.pasta_dados() / "banco_cliente.sqlite3").is_file() and not any(
+            self.banco.contar(cad) for cad in k.ORDEM
+        ):
+            self.lbl_resumo_sinc.config(
+                text="O banco antigo foi preservado. Consulte a recuperação no LEIA-ME antes de importar.",
                 foreground=AMBAR,
             )
         else:
             self.lbl_resumo_sinc.config(
-                text="Estado: base pronta para sincronizar do zero com o servidor atual.",
+                text="Perfil sem histórico de sincronização.",
                 foreground=VERDE,
             )
 
@@ -742,10 +787,14 @@ class App(tk.Tk):
                 setattr(self.empresa, nome, valor)
         self.empresa.modo_api = config.MODO_REST_V1
         self.empresa.envio_automatico = bool(self.var_envio_auto.get())
+        trocou_destino = self.empresa.erp_url != url_anterior or self.empresa.conector_id != conector_anterior
+        if trocou_destino or chave_nova:
+            self.empresa.empresa_conectada = False
+            self.empresa.cnpj = ""
+            self._trocar_banco_perfil()
         config.salvar(self.empresa)
         if chave_nova:
-            perfil_id = self._perfil_ativo_id() if self.empresa.cnpj else ""
-            no_cofre = config.gravar_chave(self.empresa.conector_id, chave_nova, perfil_id=perfil_id)
+            no_cofre = config.gravar_chave(config.chave_banco_perfil(self.empresa), chave_nova)
             self.var_chave.set("")
             if not no_cofre:
                 messagebox.showinfo("Chave", "O cofre do sistema não respondeu: a chave vale só até fechar o programa.")
@@ -758,20 +807,6 @@ class App(tk.Tk):
             f"Configurações salvas (conector {self.empresa.conector_id} · auto "
             f"{'ligado ' + str(self.empresa.intervalo_min) + 'm' if self.empresa.envio_automatico else 'desligado'})."
         )
-
-        trocou_destino = bool(
-            chave_nova
-            or self.empresa.erp_url != url_anterior
-            or self.empresa.conector_id != conector_anterior
-        )
-        if trocou_destino and self.banco.tem_estado_sincronizacao():
-            if messagebox.askyesno(
-                "Reiniciar sincronização?",
-                "Há dados de sincronizações anteriores neste computador.\n\n"
-                "Se você trocou de servidor ou de base, deseja reiniciar a sincronização agora? "
-                "Os 8 cadastros locais continuam intactos.",
-            ):
-                self._executar_reinicio_sincronizacao()
 
         deve_conectar = (not os.environ.get("PYTEST_CURRENT_TEST")) if conectar is None else bool(conectar)
         chave_atual = self._ler_chave_ativa()
@@ -788,38 +823,43 @@ class App(tk.Tk):
             try:
                 r_saude = cli.consultar_saude()
                 info_saude = resumir_saude(r_saude)
-                self.fila.put(("saude", info_saude))
+                self._publicar_evento(("saude", info_saude))
                 if info_saude["nivel"] == "erro":
-                    self.fila.put(("status_empresa", (str(info_saude["resumo"]), "erro")))
-                    self.fila.put(("log_erro", f"Saúde do servidor: {info_saude['resumo']}"))
+                    self._publicar_evento(("status_empresa", (str(info_saude["resumo"]), "erro")))
+                    self._publicar_evento(("log_erro", f"Saúde do servidor: {info_saude['resumo']}"))
                     return
 
                 res_emp = cli.consultar_empresa_conectada()
                 if not res_emp.get("ok"):
                     erro = res_emp.get("erro")
                     msg = erro.mensagem if erro else "Chave recusada pelo ERP."
-                    self.fila.put(("sinal", (False, "Recusado")))
-                    self.fila.put(("status_empresa", (f"{info_saude['resumo']} · {msg}", "erro")))
-                    self.fila.put(("log_erro", f"Conexão empresa: {msg}"))
+                    self._publicar_evento(("sinal", (False, "Recusado")))
+                    self._publicar_evento(("status_empresa", (f"{info_saude['resumo']} · {msg}", "erro")))
+                    self._publicar_evento(("log_erro", f"Conexão empresa: {msg}"))
                     return
 
-                self.fila.put(("sinal", (True, "Conectado")))
-                self.fila.put(("empresa_erp", res_emp))
+                self._publicar_evento(("sinal", (True, "Conectado")))
+                self._publicar_evento(("empresa_erp", res_emp))
                 emp = res_emp.get("empresa") or {}
                 nome_emp = emp.get("nome_fantasia") or emp.get("razao_social") or conector
                 qtd_fil = emp.get("filiais_erp") or 0
                 fil_txt = f" · {qtd_fil} filial(is)" if qtd_fil else ""
-                self.fila.put(
+                self._publicar_evento(
                     ("status_empresa", (f"{info_saude['resumo']} · Empresa conectada: {nome_emp}{fil_txt}", "ok"))
                 )
-                self.fila.put(f"Empresa conectada no ERP: {nome_emp}{fil_txt}.")
+                self._publicar_evento(f"Empresa conectada no ERP: {nome_emp}{fil_txt}.")
             except ErroRede as e:
-                self.fila.put(("saude", {"nivel": "erro", "resumo": str(e)}))
-                self.fila.put(("status_empresa", (str(e), "erro")))
-                self.fila.put(("log_erro", str(e)))
+                self._publicar_evento(("saude", {"nivel": "erro", "resumo": str(e)}))
+                self._publicar_evento(("status_empresa", (str(e), "erro")))
+                self._publicar_evento(("log_erro", str(e)))
         self._em_fundo(rodar)
 
     def _carregar_pasta_csv(self, pasta_forcada: str | Path | None = None) -> tk.Toplevel | None:
+        if (self.vars["erp_url"].get().strip(), self.vars["conector_id"].get().strip()) != (
+            self.empresa.erp_url, self.empresa.conector_id,
+        ):
+            messagebox.showwarning("Perfil da importação", "Salve o endereço e o conector antes de importar os CSVs.")
+            return None
         if pasta_forcada is None:
             inicial = str(self.empresa.pasta_csv) if self.empresa.pasta_csv.exists() else str(config.pasta_programa())
             escolhida = filedialog.askdirectory(title="Selecione a pasta com os 8 arquivos CSV", initialdir=inicial)
@@ -831,6 +871,7 @@ class App(tk.Tk):
         return self._abrir_popup_check_csv(pasta)
 
     def _abrir_popup_check_csv(self, pasta: Path) -> tk.Toplevel:
+        geracao = self._geracao_perfil
         rel = validar_pasta_csv(pasta)
 
         jan = tk.Toplevel(self)
@@ -858,6 +899,9 @@ class App(tk.Tk):
         rodape.pack(side="bottom", fill="x", padx=12, pady=(0, 12))
 
         def confirmar() -> None:
+            if geracao != self._geracao_perfil:
+                jan.destroy()
+                return
             self.vars["pasta_mockup"].set(str(pasta))
             self.empresa.pasta_mockup = str(pasta)
             config.salvar(self.empresa)
@@ -1013,8 +1057,9 @@ class App(tk.Tk):
 
     def _limpar_chave(self) -> None:
         if messagebox.askyesno("Limpar chave", f"Remover a chave guardada para o conector '{self.empresa.conector_id}'?"):
-            perfil_id = self._perfil_ativo_id() if self.empresa.cnpj else ""
-            config.remover_chave(self.empresa.conector_id, perfil_id=perfil_id)
+            config.remover_chave(config.chave_banco_perfil(self.empresa))
+            if self.empresa.cnpj:
+                config.remover_chave(self._perfil_ativo_id())
             self.var_chave.set("")
             self._atualizar_rotulo_chave()
             self._mostrar_status_empresa("Chave removida do cofre.", nivel="aviso")
@@ -1910,6 +1955,7 @@ class App(tk.Tk):
         return " · ".join(partes)
 
     def _formulario(self, cad: str, linha: dict, novo: bool) -> None:
+        geracao = self._geracao_perfil
         jan = tk.Toplevel(self)
         jan.title(("Novo · " if novo else "Editar · ") + k.ROTULOS[cad])
         jan.configure(bg=PEROLA)
@@ -1945,6 +1991,9 @@ class App(tk.Tk):
         )
 
         def gravar() -> None:
+            if geracao != self._geracao_perfil:
+                jan.destroy()
+                return
             dados = {c: v.get().strip() for c, v in vs.items()}
             _, erros = k.para_registro(cad, dados)
             if erros and not messagebox.askyesno("Conferência", "O ERP vai recusar esta linha:\n\n" + "\n".join(erros) + "\n\nGravar mesmo assim?"):
@@ -1973,19 +2022,21 @@ class App(tk.Tk):
         if not cli:
             return
 
+        caminho_banco = self.banco.caminho
+
         def rodar() -> None:
             try:
-                with Banco(self.banco.caminho, inicializar=False) as banco_bg:
+                with Banco(caminho_banco, inicializar=False) as banco_bg:
                     op = OperadorUnitario(banco_bg, cli, ao_erro_403=self._enfileirar_403)
                     ok, resp, err, erros_fmt = op.criar(cad, dados)
                 if erros_fmt:
-                    self.fila.put(("log_erro", f"POST {k.ROTULOS[cad]}: formato inválido ({'; '.join(erros_fmt)})."))
+                    self._publicar_evento(("log_erro", f"POST {k.ROTULOS[cad]}: formato inválido ({'; '.join(erros_fmt)})."))
                 elif ok and resp:
-                    self.fila.put(f"POST {k.ROTULOS[cad]}: {dados['external_id']} criado (HTTP {resp.status}).")
+                    self._publicar_evento(f"POST {k.ROTULOS[cad]}: {dados['external_id']} criado (HTTP {resp.status}).")
                 elif err:
-                    self.fila.put(("log_erro", f"POST {k.ROTULOS[cad]}: {err.mensagem}"))
+                    self._publicar_evento(("log_erro", f"POST {k.ROTULOS[cad]}: {err.mensagem}"))
             except (ErroRede, ErroModoApi, ValueError) as e:
-                self.fila.put(("log_erro", str(e)))
+                self._publicar_evento(("log_erro", str(e)))
         self._em_fundo(rodar)
 
     def _executar_unitario_patch(self, cad: str, external_id: str, dados: dict, campos_alterados: set[str]) -> None:
@@ -1993,19 +2044,21 @@ class App(tk.Tk):
         if not cli:
             return
 
+        caminho_banco = self.banco.caminho
+
         def rodar() -> None:
             try:
-                with Banco(self.banco.caminho, inicializar=False) as banco_bg:
+                with Banco(caminho_banco, inicializar=False) as banco_bg:
                     op = OperadorUnitario(banco_bg, cli, ao_erro_403=self._enfileirar_403)
                     ok, resp, err, erros_fmt = op.atualizar_parcial(cad, external_id, dados, campos_alterados)
                 if erros_fmt:
-                    self.fila.put(("log_erro", f"PATCH {k.ROTULOS[cad]}: formato inválido ({'; '.join(erros_fmt)})."))
+                    self._publicar_evento(("log_erro", f"PATCH {k.ROTULOS[cad]}: formato inválido ({'; '.join(erros_fmt)})."))
                 elif ok and resp:
-                    self.fila.put(f"PATCH {k.ROTULOS[cad]}: {external_id} atualizado (HTTP {resp.status}).")
+                    self._publicar_evento(f"PATCH {k.ROTULOS[cad]}: {external_id} atualizado (HTTP {resp.status}).")
                 elif err:
-                    self.fila.put(("log_erro", f"PATCH {k.ROTULOS[cad]}: {err.mensagem}"))
+                    self._publicar_evento(("log_erro", f"PATCH {k.ROTULOS[cad]}: {err.mensagem}"))
             except (ErroRede, ErroModoApi, ValueError) as e:
-                self.fila.put(("log_erro", str(e)))
+                self._publicar_evento(("log_erro", str(e)))
         self._em_fundo(rodar)
 
     def _inativar_dado(self) -> None:
@@ -2024,17 +2077,19 @@ class App(tk.Tk):
             if not cli:
                 return
 
+            caminho_banco = self.banco.caminho
+
             def rodar_cancel() -> None:
                 try:
-                    with Banco(self.banco.caminho, inicializar=False) as banco_bg:
+                    with Banco(caminho_banco, inicializar=False) as banco_bg:
                         op = OperadorUnitario(banco_bg, cli, ao_erro_403=self._enfileirar_403)
                         ok, resp, err = op.cancelar_pedido(str(ln["id"]), motivo.strip())
                     if ok:
-                        self.fila.put(f"Pedido {ln['id']} cancelado (HTTP {resp.status}).")
+                        self._publicar_evento(f"Pedido {ln['id']} cancelado (HTTP {resp.status}).")
                     elif err:
-                        self.fila.put(("log_erro", f"Cancelar pedido: {err.mensagem}"))
+                        self._publicar_evento(("log_erro", f"Cancelar pedido: {err.mensagem}"))
                 except (ErroRede, ErroModoApi) as e:
-                    self.fila.put(("log_erro", str(e)))
+                    self._publicar_evento(("log_erro", str(e)))
             self._em_fundo(rodar_cancel)
             return
 
@@ -2046,18 +2101,20 @@ class App(tk.Tk):
             if not cli:
                 return
 
+            caminho_banco = self.banco.caminho
+
             def rodar_cancel_tit() -> None:
                 try:
                     spec = ep.buscar_endpoint("DELETE", "/v1/titulos/{id}")
-                    with Banco(self.banco.caminho, inicializar=False) as banco_bg:
+                    with Banco(caminho_banco, inicializar=False) as banco_bg:
                         sim = SimuladorEndpoints(banco_bg, cli, ao_erro_403=self._enfileirar_403)
                         res = sim.executar(spec, params={"id": str(ln["id"])})
                     if res.ok:
-                        self.fila.put(f"Título {ref_tit} cancelado no ERP (HTTP {res.resposta.status}).")
+                        self._publicar_evento(f"Título {ref_tit} cancelado no ERP (HTTP {res.resposta.status}).")
                     elif res.erro:
-                        self.fila.put(("log_erro", f"Cancelar título: {res.erro.mensagem}"))
+                        self._publicar_evento(("log_erro", f"Cancelar título: {res.erro.mensagem}"))
                 except (ErroRede, ErroModoApi, ValueError) as e:
-                    self.fila.put(("log_erro", str(e)))
+                    self._publicar_evento(("log_erro", str(e)))
             self._em_fundo(rodar_cancel_tit)
             return
 
@@ -2069,17 +2126,19 @@ class App(tk.Tk):
             if self._ler_chave_ativa():
                 cli = self._cliente(exigir_rest=True)
                 if cli:
+                    caminho_banco = self.banco.caminho
+
                     def rodar_del() -> None:
                         try:
-                            with Banco(self.banco.caminho, inicializar=False) as banco_bg:
+                            with Banco(caminho_banco, inicializar=False) as banco_bg:
                                 op = OperadorUnitario(banco_bg, cli, ao_erro_403=self._enfileirar_403)
                                 ok, resp, err = op.inativar(chave, ln["external_id"])
                             if ok:
-                                self.fila.put(f"DELETE {k.ROTULOS[chave]}: {ln['external_id']} inativado no ERP (HTTP {resp.status}).")
+                                self._publicar_evento(f"DELETE {k.ROTULOS[chave]}: {ln['external_id']} inativado no ERP (HTTP {resp.status}).")
                             elif err:
-                                self.fila.put(("log_erro", f"DELETE {k.ROTULOS[chave]}: {err.mensagem}"))
+                                self._publicar_evento(("log_erro", f"DELETE {k.ROTULOS[chave]}: {err.mensagem}"))
                         except (ErroRede, ErroModoApi, ValueError) as e:
-                            self.fila.put(("log_erro", str(e)))
+                            self._publicar_evento(("log_erro", str(e)))
                     self._em_fundo(rodar_del)
 
     def _excluir_dado(self) -> None:
@@ -2127,20 +2186,30 @@ class App(tk.Tk):
 
     # ------------------------------------------------------------------------------------------------------- Operações HTTP (Enviar tudo / Receber tudo / Testar tudo / Executar)
     def _enfileirar_403(self, erro: ErroAmigavel) -> None:
-        self.fila.put(("erro_403", erro))
+        self._publicar_evento(("erro_403", erro))
 
     def _enfileirar_progresso(self, dados: dict) -> None:
-        self.fila.put(("progresso", dados))
+        self._publicar_evento(("progresso", dados))
 
     def _cliente(self, exigir_rest: bool = False) -> ClienteApi | None:
         chave = self._ler_chave_ativa()
-        if not chave:
+        if not chave or not self.empresa.empresa_conectada:
             messagebox.showwarning("Chave", "Informe a Chave da API na aba Empresa e clique em Salvar e conectar.")
             return None
         return ClienteApi(self.empresa.erp_url, self.empresa.conector_id, chave, modo_api=config.MODO_REST_V1)
 
+    def _publicar_evento(self, evento: object) -> None:
+        geracao = getattr(self._contexto_fundo, "geracao", self._geracao_perfil)
+        self.fila.put((geracao, evento))
+
     def _em_fundo(self, alvo) -> None:
-        threading.Thread(target=alvo, daemon=True).start()
+        geracao = self._geracao_perfil
+
+        def executar() -> None:
+            self._contexto_fundo.geracao = geracao
+            alvo()
+
+        threading.Thread(target=executar, daemon=True).start()
 
     def _enviar(self, confirmar: bool = True) -> None:
         if self.rodando:
@@ -2148,6 +2217,8 @@ class App(tk.Tk):
         cli = self._cliente()
         if not cli:
             return
+        caminho_banco = self.banco.caminho
+        geracao = self._geracao_perfil
 
         if confirmar:
             avisos_legada = self.banco.detectar_base_legada()
@@ -2176,6 +2247,8 @@ class App(tk.Tk):
             if not ok:
                 return
 
+        if geracao != self._geracao_perfil:
+            return
         self.rodando = True
         self._atualizar_estado_execucao()
         self.pb_live["value"] = 2
@@ -2183,10 +2256,10 @@ class App(tk.Tk):
             text=f"↻ Iniciando envio ({'carga completa' if carga_completa else 'delta'})…", fg=AZUL_NOITE
         )
 
-        banco_sinc = Banco(self.banco.caminho, inicializar=False)
+        banco_sinc = Banco(caminho_banco, inicializar=False)
         self.sinc = Sincronizador(
             banco_sinc, cli,
-            aviso=self.fila.put,
+            aviso=self._publicar_evento,
             ao_erro_403=self._enfileirar_403,
             ao_progresso=self._enfileirar_progresso,
         )
@@ -2194,19 +2267,19 @@ class App(tk.Tk):
         def rodar() -> None:
             try:
                 rot_modo = "carga completa" if carga_completa else "delta"
-                self.fila.put(f"Envio iniciado ({rot_modo} · {cli.prefixo}).")
+                self._publicar_evento(f"Envio iniciado ({rot_modo} · {cli.prefixo}).")
                 res = self.sinc.rodada(modo=modo_envio)
-                self.fila.put(("fim_progresso", None))
-                self.fila.put(
+                self._publicar_evento(("fim_progresso", None))
+                self._publicar_evento(
                     "Envio concluído."
                     + (f" Parados: {', '.join(k.ROTULOS[c] for c in res['parados'])}." if res["parados"] else "")
                 )
             except ErroRede as e:
-                self.fila.put(("log_erro", str(e)))
+                self._publicar_evento(("log_erro", str(e)))
             finally:
                 banco_sinc.close()
                 self.rodando = False
-                self.fila.put(("estado", None))
+                self._publicar_evento(("estado", None))
         self._em_fundo(rodar)
 
     def _receber(self) -> None:
@@ -2223,27 +2296,27 @@ class App(tk.Tk):
         banco_receb = Banco(self.banco.caminho, inicializar=False)
         self.sinc_receb = SincronizadorRecebimento(
             banco_receb, cli,
-            aviso=self.fila.put,
+            aviso=self._publicar_evento,
             ao_erro_403=self._enfileirar_403,
             ao_progresso=self._enfileirar_progresso,
         )
 
         def rodar() -> None:
             try:
-                self.fila.put("Recebimento de pedidos, pré-cadastros, notas fiscais e títulos iniciado.")
+                self._publicar_evento("Recebimento de pedidos, pré-cadastros, notas fiscais e títulos iniciado.")
                 res = self.sinc_receb.rodada()
-                self.fila.put(("recebidos", res))
-                self.fila.put(("fim_progresso", None))
+                self._publicar_evento(("recebidos", res))
+                self._publicar_evento(("fim_progresso", None))
                 if res["bloqueados"]:
-                    self.fila.put(("log_erro", f"Recebimento com bloqueio/erro em: {', '.join(res['bloqueados'])}."))
+                    self._publicar_evento(("log_erro", f"Recebimento com bloqueio/erro em: {', '.join(res['bloqueados'])}."))
                 else:
-                    self.fila.put("Recebimento concluído sem bloqueios.")
+                    self._publicar_evento("Recebimento concluído sem bloqueios.")
             except (ErroRede, ErroModoApi) as e:
-                self.fila.put(("log_erro", str(e)))
+                self._publicar_evento(("log_erro", str(e)))
             finally:
                 banco_receb.close()
                 self.rodando = False
-                self.fila.put(("estado", None))
+                self._publicar_evento(("estado", None))
         self._em_fundo(rodar)
 
     def _testar_tudo(self) -> None:
@@ -2259,33 +2332,33 @@ class App(tk.Tk):
             try:
                 r_saude = cli.consultar_saude()
                 info_saude = resumir_saude(r_saude)
-                self.fila.put(("saude", info_saude))
+                self._publicar_evento(("saude", info_saude))
                 if info_saude["nivel"] == "erro":
-                    self.fila.put(("log_erro", f"Saúde do servidor: {info_saude['resumo']}"))
+                    self._publicar_evento(("log_erro", f"Saúde do servidor: {info_saude['resumo']}"))
                 else:
-                    self.fila.put(f"Saúde do servidor: {info_saude['resumo']}")
+                    self._publicar_evento(f"Saúde do servidor: {info_saude['resumo']}")
                 res = cli.testar_permissoes()
                 if not res["sinal_ok"]:
                     erro = res.get("erro_sinal")
                     msg = erro.mensagem if erro else explicar(res["sinal"])
-                    self.fila.put(("sinal", (False, "Recusado")))
-                    self.fila.put(("log_erro", f"Conexão recusada: {msg}"))
+                    self._publicar_evento(("sinal", (False, "Recusado")))
+                    self._publicar_evento(("log_erro", f"Conexão recusada: {msg}"))
                     if erro and erro.status == 403:
-                        self.fila.put(("erro_403", erro))
+                        self._publicar_evento(("erro_403", erro))
                     return
-                self.fila.put(("sinal", (True, "Conectado")))
-                self.fila.put(("permissoes", res))
+                self._publicar_evento(("sinal", (True, "Conectado")))
+                self._publicar_evento(("permissoes", res))
                 total = len(res["permissoes"])
                 lib = sum(1 for p in res["permissoes"] if p["liberado"])
-                self.fila.put(("fim_progresso", None))
-                self.fila.put(f"Teste concluído: {lib}/{total} recursos liberados.")
+                self._publicar_evento(("fim_progresso", None))
+                self._publicar_evento(f"Teste concluído: {lib}/{total} recursos liberados.")
             except ErroRede as e:
-                self.fila.put(("saude", {"nivel": "erro", "resumo": str(e)}))
-                self.fila.put(("sinal", (False, "Sem rede")))
-                self.fila.put(("log_erro", str(e)))
+                self._publicar_evento(("saude", {"nivel": "erro", "resumo": str(e)}))
+                self._publicar_evento(("sinal", (False, "Sem rede")))
+                self._publicar_evento(("log_erro", str(e)))
             finally:
                 self.rodando = False
-                self.fila.put(("estado", None))
+                self._publicar_evento(("estado", None))
         self._em_fundo(rodar)
 
     def _atualizar_status_permissoes(self, resultado: dict) -> None:
@@ -2322,18 +2395,20 @@ class App(tk.Tk):
 
         self.lbl_live_status.config(text=f"↻ Executando {spec.metodo} {spec.caminho_completo}…", fg=AZUL_NOITE)
 
+        caminho_banco = self.banco.caminho
+
         def rodar() -> None:
             try:
-                with Banco(self.banco.caminho, inicializar=False) as banco_bg:
+                with Banco(caminho_banco, inicializar=False) as banco_bg:
                     sim = SimuladorEndpoints(banco_bg, cli, ao_erro_403=self._enfileirar_403)
                     res = sim.executar(spec, params=params, query=query, corpo=corpo)
-                self.fila.put(("endpoint_res", res))
+                self._publicar_evento(("endpoint_res", res))
                 if res.ok:
-                    self.fila.put(f"Endpoint {res.spec.metodo} {res.caminho_resolvido} → HTTP {res.resposta.status} ({res.latencia_ms} ms).")
+                    self._publicar_evento(f"Endpoint {res.spec.metodo} {res.caminho_resolvido} → HTTP {res.resposta.status} ({res.latencia_ms} ms).")
                 elif res.erro:
-                    self.fila.put(("log_erro", f"Endpoint {res.spec.id}: {res.erro.mensagem}"))
+                    self._publicar_evento(("log_erro", f"Endpoint {res.spec.id}: {res.erro.mensagem}"))
             except (ErroRede, ErroModoApi, ValueError) as e:
-                self.fila.put(("log_erro", str(e)))
+                self._publicar_evento(("log_erro", str(e)))
         self._em_fundo(rodar)
 
     def _salvar_resposta_binaria_endpoint(self) -> None:
@@ -2371,27 +2446,29 @@ class App(tk.Tk):
         cli = ClienteApi(self.empresa.erp_url, self.empresa.conector_id, chave, modo_api=config.MODO_REST_V1)
         self.lbl_pendencias.config(text="Pendências: consultando…", fg=TEXTO_SEC)
 
+        caminho_banco = self.banco.caminho
+
         def rodar() -> None:
             try:
                 pendentes_nao_zero = []
                 total_pend = 0
-                with Banco(self.banco.caminho, inicializar=False) as banco_bg:
+                with Banco(caminho_banco, inicializar=False) as banco_bg:
                     for c in k.ORDEM:
                         r = cli.cursor(c)
                         if r.status != 200:
-                            self.fila.put(("pendencias_txt", (f"Pendências: HTTP {r.status} em {k.ROTULOS[c]}", VERMELHO)))
+                            self._publicar_evento(("pendencias_txt", (f"Pendências: HTTP {r.status} em {k.ROTULOS[c]}", VERMELHO)))
                             return
                         qtd = banco_bg.pendentes(c, (r.json or {}).get("cursor"))
                         total_pend += qtd
                         if qtd > 0:
                             pendentes_nao_zero.append(f"{k.ROTULOS[c]}: {qtd}")
                 if total_pend == 0:
-                    self.fila.put(("pendencias_txt", ("Pendências: 0", VERDE)))
+                    self._publicar_evento(("pendencias_txt", ("Pendências: 0", VERDE)))
                 else:
                     resumo = " · ".join(pendentes_nao_zero[:3]) + ("…" if len(pendentes_nao_zero) > 3 else "")
-                    self.fila.put(("pendencias_txt", (f"Pendências ({total_pend}): {resumo}", AMBAR)))
+                    self._publicar_evento(("pendencias_txt", (f"Pendências ({total_pend}): {resumo}", AMBAR)))
             except ErroRede:
-                self.fila.put(("pendencias_txt", ("Pendências: ERP inacessível", VERMELHO)))
+                self._publicar_evento(("pendencias_txt", ("Pendências: ERP inacessível", VERMELHO)))
         self._em_fundo(rodar)
 
     def _ler_intervalo_datas_hist(self, mostrar_aviso: bool = False) -> tuple[bool, object | None, object | None]:
@@ -2578,13 +2655,15 @@ class App(tk.Tk):
         if not cli:
             return
 
+        caminho_banco = self.banco.caminho
+
         def rodar() -> None:
             try:
-                with Banco(self.banco.caminho, inicializar=False) as banco_bg:
-                    sinc = Sincronizador(banco_bg, cli, aviso=self.fila.put, ao_erro_403=self._enfileirar_403)
+                with Banco(caminho_banco, inicializar=False) as banco_bg:
+                    sinc = Sincronizador(banco_bg, cli, aviso=self._publicar_evento, ao_erro_403=self._enfileirar_403)
                     sinc.confirmar_inativacao_lote(lote_id, cadastro, token.strip())
             except (ErroRede, ErroModoApi) as e:
-                self.fila.put(("log_erro", str(e)))
+                self._publicar_evento(("log_erro", str(e)))
         self._em_fundo(rodar)
 
     # ------------------------------------------------------------------------------------------------------- Log da sessão e fila
@@ -2604,6 +2683,10 @@ class App(tk.Tk):
         mudou_dados = False
         while not self.fila.empty():
             evento = self.fila.get()
+            if isinstance(evento, tuple) and len(evento) == 2 and isinstance(evento[0], int):
+                geracao, evento = evento
+                if geracao != self._geracao_perfil and evento != ("estado", None):
+                    continue
             if isinstance(evento, tuple) and len(evento) == 2:
                 tipo, dado = evento
                 if tipo == "estado":

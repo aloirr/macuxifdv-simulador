@@ -12,6 +12,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
+from decimal import Decimal
+from math import isfinite
 from typing import Callable
 from uuid import uuid4
 
@@ -261,7 +263,7 @@ class ClienteApi:
         self.chave = chave
         self.tempo_limite = tempo_limite
         # Inclui modo_api para isolar pendências entre API REST (/v1) e legado (/v1/entrada).
-        self.destino = hashlib.sha256(json.dumps([self.base_url, conector_id, self.modo_api]).encode()).hexdigest()
+        self.destino = config.destino_api(self.base_url, conector_id, self.modo_api)
 
     def _exigir_rest(self, operacao: str) -> None:
         if self.modo_api != config.MODO_REST_V1:
@@ -1012,16 +1014,38 @@ class Sincronizador:
                         })
                         return enviados, True
                     cursor = (r.json or {}).get("cursor")
-                linhas = self.banco.delta(cad, cursor)
+                grupos_estoque = self.banco.grupos_estoque(cursor) if cad == "estoque" else []
+                if cad == "estoque":
+                    linhas = [grupo[-1] for grupo in grupos_estoque[:k.LIMITE_REGISTROS_LOTE]]
+                else:
+                    linhas = self.banco.delta(cad, cursor)
                 if not linhas:
                     break
                 regs, invalidas = [], 0
-                for ln in linhas:
-                    reg, erros = k.para_registro(cad, ln)
-                    if erros:
-                        invalidas += 1
-                    else:
-                        regs.append(reg)
+                if cad == "estoque":
+                    for grupo in grupos_estoque[:k.LIMITE_REGISTROS_LOTE]:
+                        depositos = []
+                        for linha in grupo:
+                            reg, erros = k.para_registro(cad, linha)
+                            if erros or not isfinite(reg["saldo"]):
+                                invalidas += 1
+                            else:
+                                depositos.append(reg)
+                        if len(depositos) == len(grupo):
+                            # O ERP grava a foto do saldo agregado, inclusive quando cai a zero.
+                            # A última linha do grupo mantém o cursor já conhecido pelo servidor.
+                            saldo = float(sum(Decimal(str(d["saldo"])) for d in depositos if d["ativo"]))
+                            if isfinite(saldo):
+                                regs.append({**depositos[-1], "saldo": saldo, "ativo": True})
+                            else:
+                                invalidas += 1
+                else:
+                    for ln in linhas:
+                        reg, erros = k.para_registro(cad, ln)
+                        if erros:
+                            invalidas += 1
+                        else:
+                            regs.append(reg)
                 if invalidas:
                     self.aviso(f"{rotulo}: {invalidas} linha(s) fora do formato; corrija na aba Endpoints (Ações › Conferir formato) e envie de novo")
                     self._emitir_progresso({
@@ -1034,7 +1058,10 @@ class Sincronizador:
                 if modo == "completo":
                     parte += 1
                     ultimo_cursor_enviado = {"alterado_em": linhas[-1]["alterado_em"], "external_id": linhas[-1]["external_id"]}
-                    restantes = self.banco.pendentes(cad, ultimo_cursor_enviado)
+                    restantes = (
+                        len(grupos_estoque) - len(linhas) if cad == "estoque"
+                        else self.banco.pendentes(cad, ultimo_cursor_enviado)
+                    )
                     sessao = {"id": sessao_atual, "parte": parte, "ultimo": restantes == 0}
                 corpo = k.envelope(cad, regs, cursor, modo=modo, sessao=sessao)
                 # A hora muda a cada rodada. Para reconhecer um delta já recusado, compare os demais campos.
