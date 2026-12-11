@@ -780,7 +780,7 @@ def test_aba_dados_mostra_alterado_em_na_hora_local():
 # ---------------------------------------------------------------------------------------------- API REST /v1 (ADR 0027)
 def test_versao_simulador_nao_sobe_antes_da_release():
     from simulador.api import VERSAO_SIMULADOR
-    assert VERSAO_SIMULADOR == "1.0.19"
+    assert VERSAO_SIMULADOR == "1.0.20"
 
 
 def test_config_modo_api_retrocompativel_e_sem_chave_no_json(tmp_path, monkeypatch):
@@ -1282,7 +1282,7 @@ def test_esperar_usa_prefixo_do_cliente_em_erro_403_legado(monkeypatch):
     from simulador import config
     from simulador.api import ClienteApi, VERSAO_SIMULADOR
 
-    assert VERSAO_SIMULADOR == "1.0.19"
+    assert VERSAO_SIMULADOR == "1.0.20"
     assert not hasattr(ClienteApi, "testar_conexao_e_permissoes")
     assert not hasattr(ClienteApi, "listar_unidades_produto")
 
@@ -1727,7 +1727,7 @@ def test_formatar_historico_txt_e_seguranca_sem_segredos():
     from simulador.api import VERSAO_SIMULADOR
     from simulador.banco import Banco, formatar_historico_txt
 
-    assert VERSAO_SIMULADOR == "1.0.19"
+    assert VERSAO_SIMULADOR == "1.0.20"
     tz_manaus = timezone(timedelta(hours=-4))
     banco = Banco(":memory:")
     segredo_custom = "SEGREDO_EXTERNO_NAO_VAZAR_999"
@@ -2223,7 +2223,7 @@ def test_v1_0_18_subdominio_empresa_links_ambiente_e_retrocompatibilidade(tmp_pa
     from simulador import config
     from simulador.api import VERSAO_SIMULADOR
 
-    assert VERSAO_SIMULADOR == "1.0.19"
+    assert VERSAO_SIMULADOR == "1.0.20"
     assert config.normalizar_subdominio("Thathyany Auto Peças!") == "thathyany-auto-pecas"
     assert config.normalizar_subdominio("   ") == "thathyany"
     assert config.dominio_base_ambiente("https://erp.macuxifdv.com.br") == "macuxifdv.com.br"
@@ -2378,3 +2378,181 @@ def test_v1_0_19_script_vm_thathyany_conta_como_real_e_ordem_delete():
     ):
         assert f"'{tabela}'" in script
 
+
+def test_v1_0_20_consultar_empresa_conectada_sinal_e_fallback_filiais(monkeypatch):
+    """Puxa automaticamente razão social, fantasia, CNPJ, cidade/UF e filiais do ERP pela chave da API."""
+    from simulador.api import ClienteApi
+
+    cli = ClienteApi("https://erp.macuxifdv.com.br", "bancocliente", "mk_live_TESTE_EMP_123")
+
+    # Cenário 1: /sinal sem objeto empresa -> fallback automático para GET /v1/filiais escolhendo filial padrão
+    def fake_chamar_filiais(metodo, caminho, corpo=None, idem=None, cabecalhos_extras=None):
+        if metodo == "POST" and caminho == "/sinal":
+            return Resposta(200, {"conector_id": "bancocliente", "recebido_em": "2026-12-11T14:00:00Z"})
+        if metodo == "GET" and caminho.startswith("/filiais"):
+            return Resposta(200, {
+                "itens": [
+                    {"id": "f2", "nome": "Filial Porto Velho", "cnpj": "11222333000262", "cidade": "Porto Velho", "uf": "RO", "padrao": False, "ativo": True},
+                    {"id": "f1", "razao_social": "Thathyany Autopeças Ltda", "nome_fantasia": "Thathyany Autopeças", "cnpj": "11222333000181", "cidade": "Manaus", "uf": "AM", "padrao": True, "ativo": True},
+                ]
+            })
+        return Resposta(404, {})
+
+    monkeypatch.setattr(cli, "_chamar", fake_chamar_filiais)
+    res = cli.consultar_empresa_conectada()
+    assert res["ok"] is True
+    assert res["filiais_erp"] == 2
+    emp = res["empresa"]
+    assert emp["razao_social"] == "Thathyany Autopeças Ltda"
+    assert emp["nome_fantasia"] == "Thathyany Autopeças"
+    assert emp["cnpj"] == "11222333000181"
+    assert emp["cidade"] == "Manaus" and emp["uf"] == "AM"
+    assert emp["subdominio_empresa"] == "thathyany-autopecas"
+
+    # Cenário 2: /sinal já devolve objeto empresa (prioridade sobre filial)
+    def fake_chamar_sinal_emp(metodo, caminho, corpo=None, idem=None, cabecalhos_extras=None):
+        if metodo == "POST" and caminho == "/sinal":
+            return Resposta(200, {
+                "conector_id": "bancocliente",
+                "empresa": {"razao_social": "BAP Distribuidora S/A", "nome_fantasia": "BAP", "cnpj": "04123456000190", "cidade": "Manaus", "uf": "AM", "subdominio": "bap"},
+            })
+        return Resposta(200, {"itens": []})
+
+    monkeypatch.setattr(cli, "_chamar", fake_chamar_sinal_emp)
+    res2 = cli.consultar_empresa_conectada()
+    assert res2["ok"] is True
+    assert res2["empresa"]["razao_social"] == "BAP Distribuidora S/A"
+    assert res2["empresa"]["subdominio_empresa"] == "bap"
+
+    # Cenário 3: chave inválida (HTTP 401)
+    monkeypatch.setattr(cli, "_chamar", lambda *_a, **_kw: Resposta(401, {"codigo": "NAO_AUTORIZADO", "mensagem": "Chave inválida"}))
+    res3 = cli.consultar_empresa_conectada()
+    assert res3["ok"] is False and res3["erro"].status == 401
+
+
+def test_v1_0_20_validar_pasta_csv_8_arquivos_ok_ausente_cabecalho_e_erros(tmp_path):
+    """Confere os 8 CSVs obrigatórios: pasta real OK, arquivo ausente, cabeçalho inválido e erro de formato."""
+    from pathlib import Path
+    from simulador.banco import validar_pasta_csv
+
+    # Pasta oficial mockup-data do repositório: 8/8 OK, 0 erros
+    pasta_oficial = Path(__file__).resolve().parent.parent / "mockup-data"
+    rel_ok = validar_pasta_csv(pasta_oficial)
+    assert rel_ok["ok"] is True
+    assert rel_ok["presentes"] == 8 and rel_ok["total_arquivos"] == 8
+    assert rel_ok["total_erros"] == 0
+    assert rel_ok["total_validas"] == rel_ok["total_linhas"] > 0
+
+    # Pasta com 1 arquivo ausente e 1 cabeçalho inválido + 1 erro de formato (amostra rápida)
+    pasta_bad = tmp_path / "csv-incompleto"
+    pasta_bad.mkdir()
+    for arq in pasta_oficial.glob("*.csv"):
+        if arq.name == "cliente.csv":
+            continue  # ausente de propósito
+        if arq.name == "filial.csv":
+            (pasta_bad / arq.name).write_text("codigo;nome\n01;Sem external_id\n", encoding="utf-8")
+        elif arq.name == "preco.csv":
+            (pasta_bad / arq.name).write_text("external_id;ativo;alterado_em;tabela_external_id;produto_external_id;unidade;preco_cents\nPR-1;1;;T1;P1;;1500\n", encoding="utf-8")
+        else:
+            linhas_amostra = arq.read_text(encoding="utf-8-sig").splitlines()[:20]
+            (pasta_bad / arq.name).write_text("\n".join(linhas_amostra) + "\n", encoding="utf-8")
+
+    rel_bad = validar_pasta_csv(pasta_bad)
+    assert rel_bad["ok"] is False
+    assert rel_bad["presentes"] == 7
+    por_cad = {a["cadastro"]: a for a in rel_bad["arquivos"]}
+    assert por_cad["cliente"]["status"] == "ausente"
+    assert por_cad["filial"]["status"] == "erro" and "external_id" in por_cad["filial"]["detalhe"]
+    assert por_cad["preco"]["status"] == "erro" and por_cad["preco"]["erros"] == 1
+
+
+def test_v1_0_20_detectar_base_legada():
+    """Detecta base SQLite antiga com preços sem unidade ou clientes sem endereço principal."""
+    banco = Banco(":memory:")
+    assert banco.detectar_base_legada() == []
+    banco.gravar("preco", {"external_id": "PR-OLD", "ativo": "1", "tabela_external_id": "T1", "produto_external_id": "P1", "unidade": "", "preco_cents": "1000"})
+    banco.gravar("cliente", {"external_id": "CL-OLD", "ativo": "1", "razao_social": "Cliente Sem Endereco"})
+    avisos = banco.detectar_base_legada()
+    assert len(avisos) == 2
+    assert any("preço(s) sem unidade" in a for a in avisos)
+    assert any("cliente(s) sem endereço principal" in a for a in avisos)
+    banco.close()
+
+
+def test_v1_0_20_empresas_salvas_sanitiza_chaves_e_perfis_no_cofre(tmp_path, monkeypatch):
+    """Lista local empresas_salvas guarda perfis no empresa.json sem jamais gravar chave ou token."""
+    from simulador import config
+
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.setattr(config, "keyring", None)
+
+    e = config.Empresa(
+        razao_social="Thathyany Autopeças Ltda",
+        nome_fantasia="Thathyany",
+        cnpj="11222333000181",
+        cidade="Manaus",
+        uf="AM",
+        filiais_erp=2,
+        empresa_conectada=True,
+        erp_url="https://erp.macuxifdv.com.br",
+        conector_id="bancocliente",
+    )
+    pid = config.registrar_empresa_salva(e)
+    assert "bancocliente@erp.macuxifdv.com.br#11222333000181" == pid
+    assert config.formatar_cnpj(e.cnpj) == "11.222.333/0001-81"
+    assert "11.222.333/0001-81" in config.rotulo_empresa_salva(e.empresas_salvas[0])
+
+    # Injeta tentativa indevida de chave no perfil e garante que salvar() sanitiza
+    e.empresas_salvas[0]["chave_api"] = "mk_live_NAO_GRAVAR_NO_JSON"
+    config.gravar_chave(e.conector_id, "mk_live_CHAVE_PERFIL_1", perfil_id=pid)
+    config.salvar(e)
+
+    bruto = (config.pasta_dados() / "empresa.json").read_text(encoding="utf-8")
+    assert "mk_live_" not in bruto and "chave_api" not in bruto
+    assert config.ler_chave(e.conector_id, perfil_id=pid) == "mk_live_CHAVE_PERFIL_1"
+    config.remover_chave(e.conector_id, perfil_id=pid)
+    assert config.ler_chave(e.conector_id, perfil_id=pid) == ""
+
+
+def test_v1_0_20_progresso_tempo_real_sincronizador_e_recebimento(monkeypatch):
+    """Callbacks ao_progresso emitem etapas ao vivo durante envio de cadastros e recebimento delta."""
+    from simulador.api import ClienteApi, Sincronizador, SincronizadorRecebimento
+
+    banco = Banco(":memory:")
+    banco.gravar("filial", {"external_id": "F1", "ativo": "1", "codigo": "01", "nome": "Matriz", "crt": "3"})
+    cli = ClienteApi("https://erp.macuxifdv.com.br", "bancocliente", "mk_live_TESTE_PROG")
+
+    cursor_estado: list[dict | None] = [None]
+
+    def fake_chamar(metodo, caminho, corpo=None, idem=None, cabecalhos_extras=None):
+        if metodo == "GET" and caminho.startswith("/cursores/"):
+            return Resposta(200, {"cursor": cursor_estado[0]})
+        if metodo == "POST" and caminho.endswith("/lotes"):
+            reg = corpo["registros"][-1]
+            cursor_estado[0] = {"alterado_em": reg["alterado_em"], "external_id": reg["external_id"]}
+            return Resposta(202, {"lote_id": "lote-prog-1"})
+        if metodo == "GET" and caminho.startswith("/lotes/"):
+            return Resposta(200, {
+                "lote_id": "lote-prog-1",
+                "status": "concluido",
+                "cursor": cursor_estado[0],
+                "contagens": {"recebidas": 1, "novas": 1, "atualizadas": 0, "inalteradas": 0, "obsoletas": 0, "com_erro": 0},
+                "erros": [],
+            })
+        if metodo == "GET" and caminho.startswith("/pedidos"):
+            return Resposta(200, {"itens": [], "tem_mais": False, "servidor_em": "2026-12-11T15:00:00Z"})
+        return Resposta(200, {})
+
+    monkeypatch.setattr(cli, "_chamar", fake_chamar)
+    eventos_env: list[dict] = []
+    sinc = Sincronizador(banco, cli, aviso=lambda _m: None, ao_progresso=eventos_env.append)
+    sinc.rodada(cadastros=["filial"])
+    assert any(ev["status"] == "enviando" and ev["endpoint"] == "POST /v1/filiais/lotes" for ev in eventos_env)
+    assert any(ev["status"] == "concluido" and ev["enviados_cad"] == 1 for ev in eventos_env)
+
+    eventos_rec: list[dict] = []
+    rec = SincronizadorRecebimento(banco, cli, aviso=lambda _m: None, ao_progresso=eventos_rec.append)
+    rec.rodada(recursos=["pedidos"])
+    assert any(ev["fase"] == "recebimento" and ev["status"] == "enviando" for ev in eventos_rec)
+    assert any(ev["fase"] == "recebimento" and ev["status"] == "concluido" for ev in eventos_rec)
+    banco.close()

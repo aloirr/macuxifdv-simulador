@@ -315,6 +315,22 @@ class Banco:
                 res[cad] = self.importar_csv(cad, arq)
         return res
 
+    def detectar_base_legada(self) -> list[str]:
+        """Detecta dados no SQLite oriundos de versões antigas (ex.: preços sem unidade ou clientes sem endereço)."""
+        avisos: list[str] = []
+        sem_un = self.con.execute(
+            "SELECT count(*) FROM preco WHERE trim(coalesce(unidade, '')) = ''"
+        ).fetchone()[0]
+        if sem_un:
+            avisos.append(f"{sem_un} preço(s) sem unidade")
+        sem_end = self.con.execute(
+            "SELECT count(*) FROM cliente WHERE trim(coalesce(endereco_principal_logradouro, '')) = '' "
+            "OR trim(coalesce(endereco_principal_cep, '')) = ''"
+        ).fetchone()[0]
+        if sem_end:
+            avisos.append(f"{sem_end} cliente(s) sem endereço principal")
+        return avisos
+
     def exportar_csv(self, cad: str, arquivo: Path) -> int:
         cols = k.colunas(cad)
         with open(arquivo, "w", encoding="utf-8-sig", newline="") as f:
@@ -826,3 +842,140 @@ def formatar_historico_txt(
 
     return "\n".join(linhas) + "\n"
 
+
+def validar_pasta_csv(pasta: Path | str) -> dict:
+    """Confere todos os 8 CSVs obrigatórios de uma pasta antes da importação/integração."""
+    raiz = Path(pasta)
+    arquivos_res: list[dict] = []
+    presentes = 0
+    total_linhas = 0
+    total_validas = 0
+    total_erros = 0
+    tem_pendencia = False
+
+    for cad in k.ORDEM:
+        nome_arq = f"{cad}.csv"
+        arq = raiz / nome_arq
+        if not arq.exists():
+            tem_pendencia = True
+            arquivos_res.append({
+                "cadastro": cad,
+                "rotulo": k.ROTULOS[cad],
+                "arquivo": nome_arq,
+                "existe": False,
+                "status": "ausente",
+                "linhas": 0,
+                "validas": 0,
+                "erros": 0,
+                "detalhe": "Arquivo não encontrado na pasta",
+            })
+            continue
+
+        presentes += 1
+        try:
+            texto = arq.read_text(encoding="utf-8-sig")
+            primeira = texto.split("\n", 1)[0]
+            sep = ";" if primeira.count(";") >= primeira.count(",") else ","
+            leitor = csv.DictReader(io.StringIO(texto), delimiter=sep)
+            cab = {c.strip() for c in (leitor.fieldnames or ()) if c}
+            if "external_id" not in cab:
+                tem_pendencia = True
+                arquivos_res.append({
+                    "cadastro": cad,
+                    "rotulo": k.ROTULOS[cad],
+                    "arquivo": nome_arq,
+                    "existe": True,
+                    "status": "erro",
+                    "linhas": 0,
+                    "validas": 0,
+                    "erros": 1,
+                    "detalhe": "Cabeçalho inválido (falta coluna external_id)",
+                })
+                total_erros += 1
+                continue
+
+            linhas_n = 0
+            validas_n = 0
+            erros_n = 0
+            motivos: dict[str, int] = {}
+            for bruta in leitor:
+                linha = {(a or "").strip(): ("" if b is None else str(b)).strip() for a, b in bruta.items() if a}
+                if not any(linha.values()):
+                    continue
+                linhas_n += 1
+                _, errs = k.para_registro(cad, linha)
+                if errs:
+                    erros_n += 1
+                    chave_m = errs[0]
+                    motivos[chave_m] = motivos.get(chave_m, 0) + 1
+                else:
+                    validas_n += 1
+
+            total_linhas += linhas_n
+            total_validas += validas_n
+            total_erros += erros_n
+            if linhas_n == 0:
+                tem_pendencia = True
+                arquivos_res.append({
+                    "cadastro": cad,
+                    "rotulo": k.ROTULOS[cad],
+                    "arquivo": nome_arq,
+                    "existe": True,
+                    "status": "erro",
+                    "linhas": 0,
+                    "validas": 0,
+                    "erros": 0,
+                    "detalhe": "Arquivo sem linhas de dados",
+                })
+            elif erros_n > 0:
+                tem_pendencia = True
+                top = sorted(motivos.items(), key=lambda x: -x[1])[:2]
+                resumo_m = "; ".join(f"{n} × {m}" for m, n in top)
+                arquivos_res.append({
+                    "cadastro": cad,
+                    "rotulo": k.ROTULOS[cad],
+                    "arquivo": nome_arq,
+                    "existe": True,
+                    "status": "erro",
+                    "linhas": linhas_n,
+                    "validas": validas_n,
+                    "erros": erros_n,
+                    "detalhe": resumo_m,
+                })
+            else:
+                arquivos_res.append({
+                    "cadastro": cad,
+                    "rotulo": k.ROTULOS[cad],
+                    "arquivo": nome_arq,
+                    "existe": True,
+                    "status": "ok",
+                    "linhas": linhas_n,
+                    "validas": validas_n,
+                    "erros": 0,
+                    "detalhe": f"{validas_n:,}".replace(",", ".") + " linha(s) válida(s)",
+                })
+        except OSError as exc:
+            tem_pendencia = True
+            total_erros += 1
+            arquivos_res.append({
+                "cadastro": cad,
+                "rotulo": k.ROTULOS[cad],
+                "arquivo": nome_arq,
+                "existe": True,
+                "status": "erro",
+                "linhas": 0,
+                "validas": 0,
+                "erros": 1,
+                "detalhe": f"Erro ao ler arquivo: {exc}",
+            })
+
+    return {
+        "pasta": str(raiz),
+        "ok": (not tem_pendencia) and presentes == len(k.ORDEM) and total_erros == 0,
+        "presentes": presentes,
+        "total_arquivos": len(k.ORDEM),
+        "total_linhas": total_linhas,
+        "total_validas": total_validas,
+        "total_erros": total_erros,
+        "arquivos": arquivos_res,
+    }
