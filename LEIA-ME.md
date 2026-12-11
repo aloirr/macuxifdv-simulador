@@ -1,15 +1,14 @@
-# Macuxi FDV · Simulador do banco do cliente (`v1.0.20`)
+# Macuxi FDV · Simulador do banco do cliente (`v1.0.21`)
 
 Programa para Windows que faz o papel do **banco de dados do cliente** numa demonstração do **Macuxi ERP** (alinhado ao contrato REST v1 — ADR 0027 + ADR 0035). Ele guarda os cadastros num banco de verdade (SQLite, um arquivo só), mostra e edita tudo numa tela enxuta de **2 abas** (`Empresa` e `Endpoints`, já com Log e atividade em tempo real integrados), envia cadastros em lote ou de forma unitária pela **API REST central (`/v1/...`)** (86 endpoints em 44 caminhos) e recebe de volta pedidos, pré-cadastros, notas fiscais e títulos do ERP. Roda no notebook, sem nuvem.
 
 ## Instalar
-**Pacote em Python (sem .exe), para o PC que bloqueia executável:**
-1. Baixe `MacuxiSimulador-python.zip` em **Releases** (link direto: https://github.com/aloirr/macuxifdv-simulador/releases/latest/download/MacuxiSimulador-python.zip).
-2. Descompacte numa pasta, por exemplo `C:\MacuxiSimulador`. Ficam lá o `Iniciar Simulador.bat`, o `iniciar.py`, as pastas `simulador`, `bibliotecas` e `mockup-data` e este LEIA-ME.
-3. Dê dois cliques no `Iniciar Simulador.bat`. Precisa do **Python 3.12** instalado (python.org, com a opção "tcl/tk" marcada, que já vem marcada). As bibliotecas já estão na pasta `bibliotecas`: não precisa de `pip` nem de internet para instalar nada.
-   - Sem o .bat: abra um prompt na pasta e rode `python iniciar.py`.
-
-**Alternativa com .exe** (só no PC que permite executável): baixe `MacuxiSimulador-windows.zip`, descompacte e dê dois cliques no `MacuxiSimulador.exe`. Na primeira vez o Windows pode avisar "editor desconhecido": clique em **Mais informações → Executar assim mesmo**.
+**Um único pacote (`MacuxiSimulador.zip`), já com `.exe` e Python juntos:**
+1. Baixe `MacuxiSimulador.zip` em **Releases** (link direto: https://github.com/aloirr/macuxifdv-simulador/releases/latest/download/MacuxiSimulador.zip).
+2. Descompacte numa pasta, por exemplo `C:\MacuxiSimulador`. Ficam lá o `MacuxiSimulador.exe`, o `Iniciar Simulador.bat`, o `iniciar.py`, as pastas `simulador`, `bibliotecas` e `mockup-data` e este LEIA-ME.
+3. Para abrir, escolha o modo que funcionar melhor no seu PC:
+   - **Com `.exe` (sem precisar instalar Python):** dê dois cliques em `MacuxiSimulador.exe`. Na primeira vez o Windows pode avisar "editor desconhecido": clique em **Mais informações → Executar assim mesmo**.
+   - **Sem `.exe` (para PC que bloqueia executável):** dê dois cliques em `Iniciar Simulador.bat` (usa o **Python 3.12** instalado; as bibliotecas já estão na pasta `bibliotecas`, sem precisar de `pip`). Ou rode `python iniciar.py` no terminal.
 
 Na primeira abertura, o programa carrega sozinho os CSV da pasta `mockup-data`.
 

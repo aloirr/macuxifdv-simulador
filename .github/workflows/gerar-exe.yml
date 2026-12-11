@@ -1,9 +1,8 @@
 name: gerar-exe
 
-# Gera, a cada push no main e em cada tag v*, os dois pacotes do simulador para Windows:
-# - MacuxiSimulador-python.zip: código Python + bibliotecas + mockup-data + LEIA-ME, sem .exe (o principal);
-# - MacuxiSimulador-windows.zip: o MacuxiSimulador.exe + mockup-data + LEIA-ME (alternativa).
-# Os .zip ficam em Actions → execução → Artifacts; nas tags v*, também em Releases.
+# Gera, a cada push no main e em cada tag v*, um único pacote MacuxiSimulador.zip para Windows
+# contendo tudo junto: MacuxiSimulador.exe + Iniciar Simulador.bat + código Python + bibliotecas + mockup-data + LEIA-ME.
+# O .zip fica em Actions → execução → Artifacts; nas tags v* (e quando VERSAO_SIMULADOR muda no main), também em Releases.
 on:
   push:
     branches: [main]
@@ -29,36 +28,22 @@ jobs:
         run: python -m pytest -q tests
       - name: Gerar o .exe
         run: pyinstaller --noconfirm --onefile --windowed --name MacuxiSimulador --hidden-import keyring.backends.Windows iniciar.py
-      - name: Montar o pacote
+      - name: Montar o pacote único (exe + Python)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force pacote | Out-Null
           Copy-Item dist/MacuxiSimulador.exe pacote/
+          Copy-Item iniciar.py, LEIA-ME.md, requirements.txt, 'Iniciar Simulador.bat' pacote/
+          Copy-Item -Recurse simulador pacote/simulador
           Copy-Item -Recurse mockup-data pacote/mockup-data
-          Copy-Item LEIA-ME.md pacote/
-          Compress-Archive -Path pacote/* -DestinationPath MacuxiSimulador-windows.zip -Force
-      # Pacote em Python, sem .exe (para o PC que bloqueia executável): o código, a mockup-data
-      # e as bibliotecas já baixadas na pasta "bibliotecas". Abre com "Iniciar Simulador.bat".
-      - name: Montar o pacote Python (sem .exe)
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force pacote-python | Out-Null
-          Copy-Item iniciar.py, LEIA-ME.md, requirements.txt, 'Iniciar Simulador.bat' pacote-python/
-          Copy-Item -Recurse simulador pacote-python/simulador
-          Copy-Item -Recurse mockup-data pacote-python/mockup-data
-          python -m pip install --no-compile --target pacote-python/bibliotecas -r requirements.txt importlib_metadata backports.tarfile
-          Get-ChildItem -Path pacote-python -Recurse -Directory -Filter __pycache__ | Remove-Item -Recurse -Force
-          python -c "import sys; sys.path.insert(0, 'pacote-python/bibliotecas'); import keyring, truststore, keyring.backends.Windows; print('bibliotecas ok')"
-          Compress-Archive -Path pacote-python/* -DestinationPath MacuxiSimulador-python.zip -Force
+          python -m pip install --no-compile --target pacote/bibliotecas -r requirements.txt importlib_metadata backports.tarfile
+          Get-ChildItem -Path pacote -Recurse -Directory -Filter __pycache__ | Remove-Item -Recurse -Force
+          python -c "import sys; sys.path.insert(0, 'pacote/bibliotecas'); import keyring, truststore, keyring.backends.Windows; print('bibliotecas ok')"
+          Compress-Archive -Path pacote/* -DestinationPath MacuxiSimulador.zip -Force
       - uses: actions/upload-artifact@v4
         with:
-          name: MacuxiSimulador-windows
-          path: MacuxiSimulador-windows.zip
-          retention-days: 30
-      - uses: actions/upload-artifact@v4
-        with:
-          name: MacuxiSimulador-python
-          path: MacuxiSimulador-python.zip
+          name: MacuxiSimulador
+          path: MacuxiSimulador.zip
           retention-days: 30
       - name: Versão (VERSAO_SIMULADOR) e se a Release já existe
         id: versao
@@ -78,5 +63,4 @@ jobs:
           target_commitish: ${{ github.sha }}
           name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || steps.versao.outputs.tag }}
           files: |
-            MacuxiSimulador-python.zip
-            MacuxiSimulador-windows.zip
+            MacuxiSimulador.zip
