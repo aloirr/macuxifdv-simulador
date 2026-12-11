@@ -141,6 +141,18 @@ def test_banco_legado_so_e_copiado_quando_o_destino_e_atribuivel(tmp_path):
         assert legado.contar_recebidos("pedidos_erp") == 1
 
 
+def test_banco_do_rascunho_e_adotado_por_um_unico_perfil(tmp_path):
+    with Banco.abrir_perfil(tmp_path, "rascunho") as base:
+        base.gravar("filial", {"external_id": "filial-a"})
+        rascunho = Path(base.caminho)
+    with Banco.abrir_perfil(tmp_path, "perfil-a", rascunho=rascunho) as primeiro:
+        assert primeiro.contar("filial") == 1
+    with Banco.abrir_perfil(tmp_path, "perfil-b", rascunho=rascunho) as segundo:
+        assert segundo.contar("filial") == 0
+    with Banco(rascunho) as base:
+        assert base.contar("filial") == 1
+
+
 def test_sincronizador_envia_delta_em_ordem_e_depois_nada():
     b = Banco(":memory:")
     b.importar_pasta(RAIZ / "mockup-data")

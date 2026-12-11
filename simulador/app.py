@@ -855,6 +855,11 @@ class App(tk.Tk):
         self._em_fundo(rodar)
 
     def _carregar_pasta_csv(self, pasta_forcada: str | Path | None = None) -> tk.Toplevel | None:
+        if (self.vars["erp_url"].get().strip(), self.vars["conector_id"].get().strip()) != (
+            self.empresa.erp_url, self.empresa.conector_id,
+        ):
+            messagebox.showwarning("Perfil da importação", "Salve o endereço e o conector antes de importar os CSVs.")
+            return None
         if pasta_forcada is None:
             inicial = str(self.empresa.pasta_csv) if self.empresa.pasta_csv.exists() else str(config.pasta_programa())
             escolhida = filedialog.askdirectory(title="Selecione a pasta com os 8 arquivos CSV", initialdir=inicial)

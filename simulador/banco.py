@@ -137,6 +137,17 @@ class Banco:
                             continue
                 # O rascunho deve conter apenas cadastros locais. O legado precisa comprovar seu destino.
                 if destinos == destinos_esperados:
+                    if arquivo == rascunho:
+                        # Um rascunho só pode ser adotado por um perfil, mesmo se a origem reutilizar o conector.
+                        marcador = arquivo.with_name("perfil_confirmado.txt")
+                        candidato = Path(tmp) / marcador.name
+                        candidato.write_text(perfil, encoding="utf-8")
+                        try:
+                            os.link(candidato, marcador)
+                        except FileExistsError:
+                            pass
+                        if marcador.read_text(encoding="utf-8") != perfil:
+                            continue
                     try:
                         os.link(copia, caminho)
                     except FileExistsError:
