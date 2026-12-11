@@ -20,7 +20,7 @@ from . import contrato as k
 from . import endpoints as ep
 from .banco import Banco, EnvioLote
 
-VERSAO_SIMULADOR = "1.0.19"
+VERSAO_SIMULADOR = "1.0.20"
 
 STATUS_FINAIS_LOTE = ("concluido", "concluido_com_erros", "falhou", "aguardando_confirmacao")
 
@@ -721,6 +721,69 @@ class ClienteApi:
             "erro_sinal": None,
         }
 
+    def consultar_empresa_conectada(self) -> dict:
+        """Autentica a chave via POST /v1/sinal e extrai os dados da empresa (do /sinal ou GET /v1/filiais)."""
+        r_sinal = self.sinal()
+        if r_sinal.status != 200:
+            erro = explicar_resposta(
+                r_sinal,
+                endpoint=f"POST {self.prefixo}/sinal",
+                conector_id=self.conector_id,
+                chave_prefixo=config.prefixo(self.chave),
+            )
+            return {
+                "ok": False,
+                "sinal": r_sinal,
+                "empresa": None,
+                "filiais_erp": 0,
+                "erro": erro,
+            }
+
+        corpo_sinal = r_sinal.json if isinstance(r_sinal.json, dict) else {}
+        emp_sinal = corpo_sinal.get("empresa") if isinstance(corpo_sinal.get("empresa"), dict) else {}
+
+        filiais_itens: list[dict] = []
+        if self.modo_api == config.MODO_REST_V1:
+            r_fil = self._chamar("GET", "/filiais?limite=20&incluir_inativos=false")
+            if r_fil.status == 200 and isinstance(r_fil.json, dict):
+                bruto_itens = r_fil.json.get("itens")
+                if isinstance(bruto_itens, list):
+                    filiais_itens = [f for f in bruto_itens if isinstance(f, dict)]
+
+        ativas = [f for f in filiais_itens if f.get("ativo") is not False and f.get("deleted_at") is None]
+        matriz = (
+            next((f for f in ativas if f.get("padrao") is True), None)
+            or next((f for f in ativas if f.get("emissora") is True), None)
+            or (ativas[0] if ativas else None)
+            or (filiais_itens[0] if filiais_itens else {})
+        )
+
+        razao = str(emp_sinal.get("razao_social") or matriz.get("razao_social") or matriz.get("nome") or "").strip()
+        fantasia = str(emp_sinal.get("nome_fantasia") or matriz.get("nome_fantasia") or matriz.get("nome") or razao).strip()
+        cnpj = str(emp_sinal.get("cnpj") or matriz.get("cnpj") or "").strip()
+        cidade = str(emp_sinal.get("cidade") or emp_sinal.get("municipio") or matriz.get("cidade") or "").strip()
+        uf = str(emp_sinal.get("uf") or matriz.get("uf") or "").strip().upper()
+        sub = str(emp_sinal.get("subdominio") or emp_sinal.get("slug_subdominio") or "").strip()
+        if not sub and (fantasia or razao):
+            sub = config.normalizar_subdominio(fantasia or razao)
+
+        empresa_info = {
+            "razao_social": razao,
+            "nome_fantasia": fantasia,
+            "cnpj": cnpj,
+            "cidade": cidade,
+            "uf": uf,
+            "subdominio_empresa": sub,
+            "filiais_erp": len(ativas) if ativas else len(filiais_itens),
+        }
+        return {
+            "ok": True,
+            "sinal": r_sinal,
+            "empresa": empresa_info,
+            "filiais_erp": empresa_info["filiais_erp"],
+            "erro": None,
+        }
+
 
 # Alias retrocompatível com o código e testes anteriores
 ClienteEntrada = ClienteApi
@@ -856,10 +919,18 @@ class Sincronizador:
     cliente: ClienteApi
     aviso: Callable[[str], None] = print
     ao_erro_403: Callable[[ErroAmigavel], None] | None = None
+    ao_progresso: Callable[[dict], None] | None = None
     parar_acima_de: float = 0.10  # fração de linhas com erro que para o cadastro (e os que dependem dele)
     espera_lote_s: float = 3.0
     tempo_max_lote_s: float = 1200.0
     cancelado: bool = field(default=False)
+
+    def _emitir_progresso(self, dados: dict) -> None:
+        if self.ao_progresso:
+            try:
+                self.ao_progresso(dados)
+            except Exception:  # noqa: BLE001
+                pass
 
     def _modo_cliente(self) -> str:
         return getattr(self.cliente, "modo_api", config.MODO_REST_V1)
@@ -904,14 +975,24 @@ class Sincronizador:
             time.sleep(self.espera_lote_s)
         return {"lote_id": lote_id, "status": "tempo_esgotado"}
 
-    def _sincronizar(self, cad: str, modo: str = "delta", sessao_id: str | None = None) -> tuple[int, bool]:
+    def _sincronizar(
+        self,
+        cad: str,
+        modo: str = "delta",
+        sessao_id: str | None = None,
+        indice: int = 1,
+        total_cadastros: int = 1,
+    ) -> tuple[int, bool]:
         enviados = 0
         destino = self.cliente.destino
         rotulo = k.ROTULOS[cad]
         endpoint_lote = self._endpoint_lote(cad)
         parte = 0
+        lote_num = 0
         ultimo_cursor_enviado: dict | None = None
         sessao_atual = sessao_id or (str(uuid4()) if modo == "completo" else None)
+        total_local_cad = self.banco.contar(cad)
+        lotes_est = max(1, (total_local_cad + k.LIMITE_REGISTROS_LOTE - 1) // k.LIMITE_REGISTROS_LOTE)
 
         while not self.cancelado:
             envio = self.banco.ler_envio(destino, cad)
@@ -924,6 +1005,11 @@ class Sincronizador:
                         endpoint_cur = f"GET {getattr(self.cliente, 'prefixo', '/v1')}/cursores/{k.recurso_cursor(cad)}"
                         erro = self._notificar_erro(r, cad, "ler", endpoint_cur)
                         self.aviso(f"{rotulo}: {erro.mensagem}")
+                        self._emitir_progresso({
+                            "fase": "envio", "cadastro": cad, "rotulo": rotulo, "endpoint": endpoint_lote,
+                            "indice": indice, "total_cadastros": total_cadastros, "status": "erro",
+                            "http_status": r.status, "texto": f"{rotulo}: erro ao consultar cursor (HTTP {r.status})",
+                        })
                         return enviados, True
                     cursor = (r.json or {}).get("cursor")
                 linhas = self.banco.delta(cad, cursor)
@@ -937,7 +1023,12 @@ class Sincronizador:
                     else:
                         regs.append(reg)
                 if invalidas:
-                    self.aviso(f"{rotulo}: {invalidas} linha(s) fora do formato; corrija na aba Endpoints (Ações › Conferir dados) e envie de novo")
+                    self.aviso(f"{rotulo}: {invalidas} linha(s) fora do formato; corrija na aba Endpoints (Ações › Conferir formato) e envie de novo")
+                    self._emitir_progresso({
+                        "fase": "envio", "cadastro": cad, "rotulo": rotulo, "endpoint": endpoint_lote,
+                        "indice": indice, "total_cadastros": total_cadastros, "status": "erro",
+                        "http_status": 0, "texto": f"{rotulo}: {invalidas} linha(s) fora do formato",
+                    })
                     return enviados, True
                 sessao = None
                 if modo == "completo":
@@ -951,6 +1042,11 @@ class Sincronizador:
                 impressao = hashlib.sha256(json.dumps(dados_delta, sort_keys=True).encode()).hexdigest()
                 if envio is not None and envio.recusado and envio.impressao == impressao:
                     self.aviso(f"{rotulo}: o mesmo delta já foi recusado; confira o erro anterior e corrija os registros antes de reenviar")
+                    self._emitir_progresso({
+                        "fase": "envio", "cadastro": cad, "rotulo": rotulo, "endpoint": endpoint_lote,
+                        "indice": indice, "total_cadastros": total_cadastros, "status": "parado",
+                        "http_status": 0, "texto": f"{rotulo}: delta já recusado anteriormente",
+                    })
                     return enviados, True
                 novo_envio = EnvioLote(f"sim-{cad}-{uuid4().hex}", impressao, corpo)
                 if not self.banco.preparar_envio(destino, cad, novo_envio, envio):
@@ -961,6 +1057,16 @@ class Sincronizador:
                 break
             corpo = envio.corpo
             assert corpo is not None
+            lote_num += 1
+            qtd_lote = len(corpo["registros"])
+            self._emitir_progresso({
+                "fase": "envio", "cadastro": cad, "rotulo": rotulo, "endpoint": endpoint_lote,
+                "indice": indice, "total_cadastros": total_cadastros,
+                "lote_num": lote_num, "lotes_est": max(lotes_est, lote_num),
+                "enviados_cad": enviados, "qtd_lote": qtd_lote, "total_cad": total_local_cad,
+                "status": "enviando", "http_status": 202,
+                "texto": f"Enviando {rotulo} ({indice}/{total_cadastros}) · lote {lote_num}/{max(lotes_est, lote_num)} ({qtd_lote} reg.)",
+            })
             operacao = self._operacao_lote(str(corpo.get("modo") or "delta"))
             lote_id = envio.lote_id
             if lote_id is None:
@@ -970,6 +1076,11 @@ class Sincronizador:
                         self.banco.encerrar_envio(destino, cad, envio, recusado=p.status == 409)
                     erro = self._notificar_erro(p, cad, "lote", endpoint_lote)
                     self.aviso(f"{rotulo}: {erro.mensagem}")
+                    self._emitir_progresso({
+                        "fase": "envio", "cadastro": cad, "rotulo": rotulo, "endpoint": endpoint_lote,
+                        "indice": indice, "total_cadastros": total_cadastros, "status": "erro",
+                        "http_status": p.status, "texto": f"{rotulo}: HTTP {p.status}",
+                    })
                     return enviados, True
                 lote_id = p.json.get("lote_id") if isinstance(p.json, dict) else None
                 if not isinstance(lote_id, str) or not lote_id:
@@ -999,8 +1110,13 @@ class Sincronizador:
                 self.aviso(
                     f"{rotulo}: lote {lote_id[:8]} aguardando_confirmacao (trava 30% · "
                     f"{candidatos} candidatos · {percentual}% · expira em {expira_em}). "
-                    f"Confirme na aba Log ou em Plataforma › Integração."
+                    f"Confirme no Log da aba Endpoints ou em Plataforma › Integração."
                 )
+                self._emitir_progresso({
+                    "fase": "envio", "cadastro": cad, "rotulo": rotulo, "endpoint": endpoint_lote,
+                    "indice": indice, "total_cadastros": total_cadastros, "status": "aviso",
+                    "http_status": 200, "enviados_cad": enviados, "texto": f"{rotulo}: aguardando confirmação (30%)",
+                })
                 return enviados, True
 
             self.aviso(
@@ -1011,6 +1127,11 @@ class Sincronizador:
                 self.banco.registrar_lote(cad, res)
                 if estado == "consulta_recusada":
                     self.aviso(f"{rotulo}: {res['detalhe']}")
+                self._emitir_progresso({
+                    "fase": "envio", "cadastro": cad, "rotulo": rotulo, "endpoint": endpoint_lote,
+                    "indice": indice, "total_cadastros": total_cadastros, "status": "parado",
+                    "http_status": res.get("http_status") or 0, "texto": f"{rotulo}: {estado}",
+                })
                 return enviados, True
 
             novo_cursor = res.get("cursor")
@@ -1020,13 +1141,25 @@ class Sincronizador:
             recusado = estado != "falhou" and (permanente or estado == "concluido") and (muitos_erros or not avancou)
             self.banco.encerrar_envio(destino, cad, envio, recusado, res)
             if estado == "falhou" or muitos_erros:
-                self.aviso(f"{rotulo}: parado (veja os erros na aba Log)")
+                self.aviso(f"{rotulo}: parado (veja os erros no Log)")
+                self._emitir_progresso({
+                    "fase": "envio", "cadastro": cad, "rotulo": rotulo, "endpoint": endpoint_lote,
+                    "indice": indice, "total_cadastros": total_cadastros, "status": "erro",
+                    "http_status": 200, "enviados_cad": enviados, "com_erro": c.get("com_erro", 0),
+                    "texto": f"{rotulo}: {c.get('com_erro', 0)} erro(s)",
+                })
                 return enviados, True
             if not avancou and modo != "completo":
                 self.aviso(f"{rotulo}: o cursor não avançou; parado")
                 return enviados, True
             if modo == "completo" and (corpo.get("sessao") or {}).get("ultimo"):
                 break
+        self._emitir_progresso({
+            "fase": "envio", "cadastro": cad, "rotulo": rotulo, "endpoint": endpoint_lote,
+            "indice": indice, "total_cadastros": total_cadastros, "status": "concluido",
+            "http_status": 200, "enviados_cad": enviados,
+            "texto": f"{rotulo}: {enviados} enviado(s)" if enviados else f"{rotulo}: em dia",
+        })
         return enviados, False
 
     def confirmar_inativacao_lote(self, lote_id: str, cadastro: str, token_confirmacao: str) -> tuple[bool, Resposta, ErroAmigavel | None]:
@@ -1066,14 +1199,21 @@ class Sincronizador:
     def rodada(self, cadastros: list[str] | None = None, modo: str = "delta", sessao_id: str | None = None) -> dict:
         parados: set[str] = set()
         resumo: dict[str, dict] = {}
-        for cad in cadastros or k.ORDEM:
+        lista = list(cadastros or k.ORDEM)
+        total_cads = len(lista)
+        for idx, cad in enumerate(lista, start=1):
             if self.cancelado:
                 break
             if any(d in parados for d in k.DEPENDE.get(cad, [])):
                 parados.add(cad)
                 self.aviso(f"{k.ROTULOS[cad]}: pulado (um cadastro de que ele depende parou)")
+                self._emitir_progresso({
+                    "fase": "envio", "cadastro": cad, "rotulo": k.ROTULOS[cad],
+                    "endpoint": self._endpoint_lote(cad), "indice": idx, "total_cadastros": total_cads,
+                    "status": "parado", "http_status": 0, "texto": f"{k.ROTULOS[cad]}: pulado (dependência parada)",
+                })
                 continue
-            enviados, parou = self._sincronizar(cad, modo=modo, sessao_id=sessao_id)
+            enviados, parou = self._sincronizar(cad, modo=modo, sessao_id=sessao_id, indice=idx, total_cadastros=total_cads)
             if parou:
                 parados.add(cad)
             resumo[cad] = {"enviados": enviados}
@@ -1087,8 +1227,16 @@ class SincronizadorRecebimento:
     cliente: ClienteApi
     aviso: Callable[[str], None] = print
     ao_erro_403: Callable[[ErroAmigavel], None] | None = None
+    ao_progresso: Callable[[dict], None] | None = None
     limite_pagina: int = 500
     cancelado: bool = field(default=False)
+
+    def _emitir_progresso(self, dados: dict) -> None:
+        if self.ao_progresso:
+            try:
+                self.ao_progresso(dados)
+            except Exception:  # noqa: BLE001
+                pass
 
     def receber_recurso(
         self,
@@ -1096,6 +1244,8 @@ class SincronizadorRecebimento:
         incluir_itens: bool | None = None,
         dias: int | None = None,
         emitida_desde: str | None = None,
+        indice: int = 1,
+        total_recursos: int = 1,
     ) -> dict:
         if recurso not in k.RECURSOS_RETORNO_ERP:
             raise ValueError(f"Recurso de retorno desconhecido: {recurso}")
@@ -1103,6 +1253,11 @@ class SincronizadorRecebimento:
         tabela = str(info["tabela"])
         rotulo = str(info["rotulo"])
         endpoint = f"GET /v1/{recurso}"
+        self._emitir_progresso({
+            "fase": "recebimento", "recurso": recurso, "rotulo": rotulo, "endpoint": endpoint,
+            "indice": indice, "total_cadastros": total_recursos, "status": "enviando",
+            "http_status": 0, "texto": f"Recebendo {rotulo} ({indice}/{total_recursos})…",
+        })
 
         cursor_salvo = self.banco.ler_cursor_recebimento(self.cliente.destino, recurso)
         watermark_anterior = cursor_salvo["watermark"] if cursor_salvo else None
@@ -1146,6 +1301,11 @@ class SincronizadorRecebimento:
                     detalhe=erro.mensagem,
                 )
                 self.aviso(f"{rotulo}: {erro.mensagem}")
+                self._emitir_progresso({
+                    "fase": "recebimento", "recurso": recurso, "rotulo": rotulo, "endpoint": endpoint,
+                    "indice": indice, "total_cadastros": total_recursos, "status": "erro",
+                    "http_status": r.status, "texto": f"{rotulo}: HTTP {r.status}",
+                })
                 return {
                     "recurso": recurso,
                     "ok": False,
@@ -1198,6 +1358,11 @@ class SincronizadorRecebimento:
             + (f" (watermark {novo_watermark})" if novo_watermark else "")
             + "."
         )
+        self._emitir_progresso({
+            "fase": "recebimento", "recurso": recurso, "rotulo": rotulo, "endpoint": endpoint,
+            "indice": indice, "total_cadastros": total_recursos, "status": "concluido",
+            "http_status": 200, "enviados_cad": total, "texto": f"{rotulo}: {total} recebido(s)",
+        })
         return {
             "recurso": recurso,
             "ok": True,
@@ -1213,10 +1378,12 @@ class SincronizadorRecebimento:
         resumo: dict[str, dict] = {}
         bloqueados: list[str] = []
         erros: list[ErroAmigavel] = []
-        for rec in recursos or list(k.RECURSOS_RETORNO_ERP.keys()):
+        lista = list(recursos or list(k.RECURSOS_RETORNO_ERP.keys()))
+        total_rec = len(lista)
+        for idx, rec in enumerate(lista, start=1):
             if self.cancelado:
                 break
-            r = self.receber_recurso(rec)
+            r = self.receber_recurso(rec, indice=idx, total_recursos=total_rec)
             resumo[rec] = r
             if not r["ok"]:
                 bloqueados.append(rec)

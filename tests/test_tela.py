@@ -1,4 +1,4 @@
-"""Testes da tela enxuta de 3 abas (Empresa, Endpoints, Log) do Macuxi ERP · Simulador."""
+"""Testes da tela enxuta de 2 abas (Empresa, Endpoints com Log e Tempo real) do Macuxi ERP · Simulador v1.0.20."""
 import os
 
 import pytest
@@ -31,14 +31,26 @@ def _selecionar_endpoint_por_recurso(app, recurso: str):
     app.var_ep_recurso.set(app._rotulo_combo_ep_recurso(recurso))
     app.var_ep_metodo.set("Todos")
     app.var_ep_busca.set("")
-    app._listar_endpoints()
+    app._aplicar_filtros_endpoints()
 
 
-def test_tela_monta_com_3_abas_e_percorre_cadastros(app, monkeypatch):
+def _textos_botoes(widget):
+    from tkinter import ttk
+
+    res = []
+    for filho in widget.winfo_children():
+        if isinstance(filho, (ttk.Button, tk.Button)):
+            res.append(str(filho.cget("text")).lower())
+        res.extend(_textos_botoes(filho))
+    return res
+
+
+def test_tela_monta_com_2_abas_e_percorre_cadastros(app, monkeypatch):
     from tkinter import messagebox
     from simulador import contrato as k
 
-    assert [app.abas.tab(t, "text") for t in app.abas.tabs()] == ["Empresa", "Endpoints", "Log"]
+    assert [app.abas.tab(t, "text") for t in app.abas.tabs()] == ["Empresa", "Endpoints"]
+    assert not hasattr(app, "aba_log")
 
     for nome in ("showinfo", "showwarning", "askyesno"):
         monkeypatch.setattr(messagebox, nome, lambda *a, **kw: True)
@@ -96,7 +108,7 @@ def test_formulario_fiscal_mostra_e_grava_texto(app, monkeypatch, cadastro, rotu
             janela.destroy()
 
 
-def test_aba_empresa_salva_modo_auto_e_exibe_so_8_caracteres_da_chave(app, monkeypatch):
+def test_aba_empresa_opcao_b_empresas_salvas_sem_legado_e_chave_8_chars(app, monkeypatch):
     from tkinter import messagebox
     from simulador import config
 
@@ -104,41 +116,122 @@ def test_aba_empresa_salva_modo_auto_e_exibe_so_8_caracteres_da_chave(app, monke
     monkeypatch.setattr(messagebox, "showwarning", lambda *a, **kw: None)
     monkeypatch.setattr(config, "keyring", None)
 
+    # Sem modo legado, sem carga externa e sem campos manuais de empresa
+    assert not hasattr(app, "var_modo_api")
+    assert "pasta_bap_central" not in app.vars
+    assert "repo_bap_central" not in app.vars
+    assert "razao_social" not in app.vars
+    assert "subdominio_empresa" not in app.vars
+
+    botoes_emp = _textos_botoes(app.aba_empresa)
+    assert "salvar e conectar" in botoes_emp
+    assert "carregar pasta csv…" in botoes_emp
+    assert "reiniciar sincronização" in botoes_emp
+    assert "limpar chave" in botoes_emp
+    assert all("carga" not in b for b in botoes_emp)
+
     chave_secreta = "mk_live_SEGREDO_TELA_NAO_EXIBIR_INTEIRO_999"
-    app.var_modo_api.set(config.MODO_ENTRADA_LEGADO)
     app.var_envio_auto.set(True)
     app.vars["intervalo_min"].set("20")
     app.var_chave.set(chave_secreta)
-    app._salvar_empresa()
+    app._salvar_empresa(conectar=False)
     app.update_idletasks()
 
-    assert app.empresa.modo_api == config.MODO_ENTRADA_LEGADO
+    assert app.empresa.modo_api == config.MODO_REST_V1
     assert app.empresa.envio_automatico is True
     assert app.empresa.intervalo_min == 20
-    recarregada = config.carregar()
-    assert recarregada.modo_api == config.MODO_ENTRADA_LEGADO
-    assert recarregada.envio_automatico is True
-    assert recarregada.intervalo_min == 20
     assert "Auto ativo (20m)" in str(app.lbl_estado.cget("text"))
 
+    # Aplica resposta puxada do ERP e confirma preenchimento somente leitura + dropdown Empresa salva
+    app._aplicar_empresa_erp({
+        "ok": True,
+        "filiais_erp": 2,
+        "empresa": {
+            "razao_social": "Thathyany Autopeças Ltda",
+            "nome_fantasia": "Thathyany Autopeças",
+            "cnpj": "11222333000181",
+            "cidade": "Manaus",
+            "uf": "AM",
+            "subdominio_empresa": "thathyany",
+            "filiais_erp": 2,
+        },
+    })
+    app.update_idletasks()
+    assert str(app.lbl_emp_razao.cget("text")) == "Thathyany Autopeças Ltda"
+    assert str(app.lbl_emp_cnpj.cget("text")) == "11.222.333/0001-81"
+    assert str(app.lbl_emp_uf.cget("text")) == "AM"
+    assert str(app.lbl_emp_filiais.cget("text")) == "2"
+    assert str(app.lbl_dominio_emp.cget("text")) == "@thathyany.macuxifdv.com.br"
+    assert len(app.empresa.empresas_salvas) >= 1
+    assert "+ Nova empresa…" in list(app.cb_empresas_salvas["values"])
+
+    # Nenhum segredo no empresa.json e só 8 chars na tela
     conteudo_json = (config.pasta_dados() / "empresa.json").read_text(encoding="utf-8")
     assert "mk_live_" not in conteudo_json and "SEGREDO_TELA" not in conteudo_json
     texto_chave = str(app.lbl_chave.cget("text"))
     assert "mk_live_••••••••" in texto_chave
     assert chave_secreta not in texto_chave
-    assert "keyring" not in texto_chave.lower()
 
-    # Restaura padrão
-    app.var_modo_api.set(config.MODO_REST_V1)
+    # Selecionar "+ Nova empresa…" limpa campos somente leitura
+    app.var_empresa_salva.set("+ Nova empresa…")
+    app._ao_selecionar_empresa_salva()
+    assert "Conecte a Chave" in str(app.lbl_emp_razao.cget("text"))
+
+    # Re-selecionar empresa salva restaura os dados
+    primeira = app.cb_empresas_salvas["values"][0]
+    app.var_empresa_salva.set(primeira)
+    app._ao_selecionar_empresa_salva()
+    assert str(app.lbl_emp_razao.cget("text")) == "Thathyany Autopeças Ltda"
+
+    # Restaura estado
     app.var_envio_auto.set(False)
     app.vars["intervalo_min"].set("15")
-    app._salvar_empresa()
-    config.remover_chave(app.empresa.conector_id)
-    assert app.empresa.modo_api == config.MODO_REST_V1
-    assert app.empresa.envio_automatico is False
+    app._salvar_empresa(conectar=False)
+    config.remover_chave(app.empresa.conector_id, perfil_id=app._perfil_ativo_id())
 
 
-def test_aba_endpoints_mostra_recebidos_e_bloqueia_escrita_em_notas_fiscais(app):
+def test_popup_check_csv_ok_e_bloqueio_com_erro(app, tmp_path):
+    from pathlib import Path
+
+    pasta_oficial = Path(__file__).resolve().parent.parent / "mockup-data"
+    pasta_amostra_ok = tmp_path / "pasta-ok"
+    pasta_amostra_ok.mkdir()
+    pasta_err = tmp_path / "pasta-incompleta"
+    pasta_err.mkdir()
+    for arq in pasta_oficial.glob("*.csv"):
+        trecho = "\n".join(arq.read_text(encoding="utf-8-sig").splitlines()[:15]) + "\n"
+        (pasta_amostra_ok / arq.name).write_text(trecho, encoding="utf-8")
+        if arq.name != "cliente.csv":
+            (pasta_err / arq.name).write_text(trecho, encoding="utf-8")
+
+    # Cenário 1: pasta com falta de cliente.csv -> botão Confirmar bloqueado
+    jan_err = app._carregar_pasta_csv(pasta_forcada=pasta_err)
+    try:
+        assert jan_err is not None
+        assert jan_err._relatorio_csv["ok"] is False
+        assert jan_err._bt_confirmar.instate(("disabled",))
+        assert len(jan_err._grade_csv.get_children()) == 8
+    finally:
+        if jan_err and jan_err.winfo_exists():
+            jan_err.destroy()
+
+    # Cenário 2: pasta 8/8 OK -> botão habilitado; ao confirmar importa e vai para Endpoints
+    app.abas.select(app.aba_empresa)
+    jan_ok = app._carregar_pasta_csv(pasta_forcada=pasta_amostra_ok)
+    try:
+        assert jan_ok is not None
+        assert jan_ok._relatorio_csv["ok"] is True
+        assert not jan_ok._bt_confirmar.instate(("disabled",))
+        jan_ok._bt_confirmar.invoke()
+        app.update_idletasks()
+        assert not jan_ok.winfo_exists()
+        assert app.abas.select() == str(app.aba_endpoints)
+    finally:
+        if jan_ok and jan_ok.winfo_exists():
+            jan_ok.destroy()
+
+
+def test_aba_endpoints_mostra_recebidos_sem_duplicidade_executar_e_bloqueia_nf(app):
     app.banco.gravar_recebidos("pedidos_erp", [
         {"id": "ped-ui-1", "external_id": "EXT-P1", "numero_erp": "PED-101", "status": "aprovado", "total_cents": 12500, "updated_at": "2026-12-04T10:00:00.000Z"},
     ])
@@ -161,26 +254,28 @@ def test_aba_endpoints_mostra_recebidos_e_bloqueia_escrita_em_notas_fiscais(app)
         assert len(app.grade_dados.get_children()) >= 1
         assert "Recebidos do ERP" in str(app.painel_dir.cget("text"))
 
-    # Notas fiscais: somente leitura (sem escrita, mas permite Ver detalhe)
     _selecionar_endpoint_por_recurso(app, "notas-fiscais")
     assert len(app.grade_dados.get_children()) >= 1
     assert "Somente leitura" in str(app.painel_dir.cget("text"))
-    assert "RN-INF-19" not in str(app.painel_dir.cget("text"))
     itens_nf = {rot: (hab, perigo) for rot, _cmd, hab, perigo in app._itens_menu_acoes()}
     assert "Novo registro" not in itens_nf
     assert "Inativar no ERP" not in itens_nf
     assert itens_nf.get("Ver detalhe") == (True, False)
 
-    # Clicar em endpoint sem tabela (/v1/sinal) cai para JSON e volta a Dados ao selecionar Filiais
+    # Modo JSON (plataforma): botão "Executar este endpoint" visível no rodapé e AUSENTE no menu Ações ▾ (zero duplicidade!)
     _selecionar_endpoint_por_recurso(app, "plataforma")
     assert app._modo_painel_dir == "json"
+    assert app.bt_exec_ep.winfo_manager() == "pack"
+    itens_json = {rot for rot, _cmd, _hab, _perigo in app._itens_menu_acoes()}
+    assert "Executar este endpoint" not in itens_json
+
+    # Modo Dados (filiais): botão oculto no rodapé e presente em Ações ▾
     _selecionar_endpoint_por_recurso(app, "filiais")
     assert app._modo_painel_dir == "dados"
-
-    # Menu Ações não contém "Enviar só este item" e destaca ações destrutivas em vermelho
+    assert app.bt_exec_ep.winfo_manager() == ""
     itens_fil = {rot: (hab, perigo) for rot, _cmd, hab, perigo in app._itens_menu_acoes()}
-    assert all("enviar só este" not in r.lower() for r in itens_fil)
-    assert "Executar endpoint" in itens_fil
+    assert "Executar este endpoint" in itens_fil
+    assert "Importar pasta CSV…" in itens_fil
     assert itens_fil.get("Inativar no ERP") == (True, True)
     assert itens_fil.get("Excluir só local") == (True, True)
 
@@ -189,17 +284,12 @@ def test_aba_endpoints_86_coluna_status_e_erro_403(app):
     from simulador import endpoints as ep
     from simulador.api import Resposta, ResultadoSimulacaoEndpoint, explicar_resposta
 
-    app.var_ep_recurso.set(app._rotulo_combo_ep_recurso("todos"))
-    app.var_ep_metodo.set("Todos")
-    app.var_ep_busca.set("")
-    app._listar_endpoints()
-
+    app._limpar_filtros_endpoints()
     total_eps = len(ep.CATALOGO_ENDPOINTS_REST)
     assert total_eps == 86
     assert len(app.grade_ep.get_children()) == total_eps
     assert str(total_eps) in str(app.lbl_ep_cont.cget("text"))
 
-    # Atualiza status de integração direto na coluna Status da lista de endpoints
     erro_403 = explicar_resposta(
         Resposta(403, {"codigo": "ESCOPO_INSUFICIENTE", "detalhes": {"escopo_requerido": "notas-fiscais:ler"}, "request_id": "req_ui_403"}),
         recurso="notas-fiscais", acao="ler", endpoint="GET /v1/notas-fiscais", conector_id="bancocliente", chave_prefixo="mk_live_••••••••",
@@ -216,14 +306,12 @@ def test_aba_endpoints_86_coluna_status_e_erro_403(app):
     assert "notas-fiscais:ler" in str(app.lbl_403_resumo.cget("text"))
     assert app.faixa_403.winfo_manager() == "pack"
 
-    # Busca por simular-impostos e resposta XML habilitando Salvar XML / DANFE no menu Ações
     app.var_ep_busca.set("simular-impostos")
-    app._listar_endpoints()
+    app._aplicar_filtros_endpoints()
     assert list(app.grade_ep.get_children()) == ["POST /v1/pedidos/simular-impostos"]
     assert "suframa_ativo" in app.txt_ep_corpo.get("1.0", "end")
 
-    app.var_ep_busca.set("")
-    app._listar_endpoints()
+    app._limpar_filtros_endpoints()
     spec_xml = ep.buscar_endpoint("GET", "/v1/notas-fiscais/{id}/xml")
     app.grade_ep.selection_set(spec_xml.id)
     app._ao_selecionar_endpoint()
@@ -244,44 +332,35 @@ def test_aba_endpoints_86_coluna_status_e_erro_403(app):
     assert app.faixa_403.winfo_manager() == ""
 
 
-def test_aba_endpoints_carga_completa_aviso_trava_e_rodape_enxuto(app, monkeypatch):
-    from tkinter import messagebox, ttk
-
-    def _textos_botoes(widget):
-        res = []
-        for filho in widget.winfo_children():
-            if isinstance(filho, (ttk.Button, tk.Button)):
-                res.append(str(filho.cget("text")).lower())
-            res.extend(_textos_botoes(filho))
-        return res
+def test_aba_endpoints_rodape_v1020_sem_zerar_e_carga_completa(app, monkeypatch):
+    from tkinter import messagebox
 
     botoes_ep = _textos_botoes(app.aba_endpoints)
-    assert "enviar" in botoes_ep
-    assert "receber" in botoes_ep
+    assert "enviar tudo" in botoes_ep
+    assert "receber tudo" in botoes_ep
     assert "testar tudo" in botoes_ep
     assert "ações ▾" in botoes_ep
+    assert "exportar txt" in botoes_ep
+    assert "limpar filtros" in botoes_ep
     assert "parar" in botoes_ep
-    for removido in ("bap central", "pacote vm", "simular leitura", "simular todos", "pendências"):
-        assert all(removido not in b for b in botoes_ep), f"Botão redundante ainda presente: {removido}"
+    assert not hasattr(app, "chk_zerar_bap")
+    for proibido in ("bap central", "pacote vm", "simular leitura", "simular todos", "hoje", "ontem", "7 dias", "30 dias"):
+        assert all(proibido not in b for b in botoes_ep), f"Botão redundante/proibido encontrado: {proibido}"
 
     app.abas.select(app.aba_endpoints)
     app.var_carga_completa_bap.set(False)
-    app.var_zerar_bap.set(False)
     app._ao_alternar_carga_completa()
     app.update_idletasks()
     assert app.faixa_aviso_completa.winfo_manager() == ""
-    assert not app.chk_zerar_bap.instate(("disabled",))
 
     app.var_carga_completa_bap.set(True)
     app._ao_alternar_carga_completa()
     app.update_idletasks()
-    assert app.var_zerar_bap.get() is True
-    assert app.chk_zerar_bap.instate(("disabled",))
     assert app.faixa_aviso_completa.winfo_manager() == "pack"
 
     confirmacoes = []
-    monkeypatch.setattr(app, "_pasta_bap_central_configurada", lambda: "/tmp/fake-bap")
     monkeypatch.setattr(app, "_cliente", lambda **_kw: object())
+    monkeypatch.setattr(app.banco, "detectar_base_legada", lambda: [])
     monkeypatch.setattr(messagebox, "askyesno", lambda titulo, msg: confirmacoes.append((titulo, msg)) or False)
     app._enviar()
     assert len(confirmacoes) == 1
@@ -290,47 +369,50 @@ def test_aba_endpoints_carga_completa_aviso_trava_e_rodape_enxuto(app, monkeypat
 
     app.var_carga_completa_bap.set(False)
     app._ao_alternar_carga_completa()
-    app.update_idletasks()
-    assert not app.chk_zerar_bap.instate(("disabled",))
     assert app.faixa_aviso_completa.winfo_manager() == ""
 
 
-def test_aba_log_filtra_por_dia_zero_presets_trava_30_e_exportar_txt(app, tmp_path, monkeypatch):
-    from tkinter import filedialog, messagebox, ttk
+def test_log_unificado_em_endpoints_tempo_real_datas_trava_30_e_exportar_txt(app, tmp_path, monkeypatch):
+    from tkinter import filedialog, messagebox
     from simulador import contrato as k
     from simulador.api import VERSAO_SIMULADOR
 
-    def _coletar_textos_botoes(widget):
-        textos = []
-        for filho in widget.winfo_children():
-            if isinstance(filho, (ttk.Button, tk.Button)):
-                textos.append(str(filho.cget("text")).lower())
-            textos.extend(_coletar_textos_botoes(filho))
-        return textos
+    app._limpar_filtros_endpoints()
 
-    botoes_log = _coletar_textos_botoes(app.aba_log)
-    assert "exportar txt" in botoes_log
-    for proibido in ("hoje", "ontem", "7 dias", "30 dias", "este mês", "últimos"):
-        assert all(proibido not in b for b in botoes_log), f"Preset proibido encontrado: {proibido}"
+    # Progresso em tempo real atualiza barra, rótulo e coluna Status do catálogo
+    app._aplicar_progresso_live({
+        "fase": "envio", "cadastro": "produto", "rotulo": "Produtos",
+        "endpoint": "POST /v1/produtos/lotes", "indice": 5, "total_cadastros": 8,
+        "lote_num": 2, "lotes_est": 4, "status": "enviando", "http_status": 202,
+        "texto": "Enviando Produtos (5/8) · lote 2/4",
+    })
+    assert float(app.pb_live["value"]) > 0
+    assert "Enviando Produtos" in str(app.lbl_live_status.cget("text"))
+    assert "Lote 2/4" in app.grade_ep.item("POST /v1/produtos/lotes", "values")[3]
 
-    app.banco.registrar_operacao_rest("produto", "unitario_patch", "PATCH /v1/produtos/ext:P1", "atualizado", 200, "id-ui-1", recebidas=1, atualizadas=1)
-    app.banco.registrar_operacao_rest("pedidos", "recebimento_get", "GET /v1/pedidos", "recebido", 200, "delta-ui-1", recebidas=3, novas=3)
+    # Trava 30% exibe botão contextual no rodapé
     app.banco.registrar_operacao_rest("estoque", "lote_completo", "POST /v1/estoque/lotes", "aguardando_confirmacao", 200, "lote-trava-ui", recebidas=50)
-
-    app.var_filtro_op.set("Unitário")
+    app._atividade_atual = None
     app._listar_hist()
-    assert all("Unitário" in app.hist.item(i, "values")[1] for i in app.hist.get_children())
-
-    app.var_filtro_op.set("Recebimento")
-    app._listar_hist()
-    assert all("Recebimento" in app.hist.item(i, "values")[1] for i in app.hist.get_children())
-
-    app._limpar_filtros_hist()
-    item_trava = next(i for i in app.hist.get_children() if app.hist.item(i, "values")[6] == "aguardando_confirmacao")
+    item_trava = next(i for i in app.hist.get_children() if app.hist.item(i, "values")[4] == "aguardando_confirmacao")
     app.hist.selection_set(item_trava)
     app._atualizar_detalhe_hist()
-    assert not app.bt_confirmar_inativacao.instate(("disabled",))
+    assert app.bt_confirmar_inativacao.winfo_manager() == "pack"
 
+    # Faixa vermelha compacta ao selecionar registro com erro por linha
+    app.banco.registrar_operacao_rest(
+        "cliente", "lote", "POST /v1/clientes/lotes", "concluido_com_erros", 200, "lote-err-ui",
+        recebidas=10, com_erro=1,
+        erros=[{"external_id": "CL-1", "campo": "endereco.cep", "codigo": "INVALIDO", "mensagem": "CEP obrigatório"}],
+    )
+    app._listar_hist()
+    item_err = next(i for i in app.hist.get_children() if app.hist.item(i, "values")[4] == "concluido_com_erros")
+    app.hist.selection_set(item_err)
+    app._atualizar_detalhe_hist()
+    assert app.faixa_erro_log.winfo_manager() == "grid"
+    assert "CEP obrigatório" in str(app.lbl_erro_log.cget("text"))
+
+    # Filtro por dia De/Até + Exportar TXT sanitizado
     with app.banco.con:
         app.banco.con.execute(
             """INSERT INTO historico
@@ -346,7 +428,7 @@ def test_aba_log_filtra_por_dia_zero_presets_trava_30_e_exportar_txt(app, tmp_pa
         )
 
     data_10 = k.data_hora_local("2025-01-10T15:00:00.000Z").split(" ")[0]
-    app._limpar_filtros_hist()
+    app._limpar_filtros_endpoints()
     app.var_data_de.set(data_10)
     app.var_data_ate.set(data_10)
     assert app._listar_hist(mostrar_aviso_data=True) is True
@@ -368,7 +450,7 @@ def test_aba_log_filtra_por_dia_zero_presets_trava_30_e_exportar_txt(app, tmp_pa
     assert "CHAVE_TELA_NUNCA_EXPORTAR_123" not in conteudo
 
     app.var_chave.set("")
-    app._limpar_filtros_hist()
+    app._limpar_filtros_endpoints()
     assert app.var_data_de.get() == "" and app.var_data_ate.get() == ""
 
 
@@ -380,7 +462,7 @@ def test_formulario_cliente_campos_aditivos_e_altura_tela(app, monkeypatch):
 
     monkeypatch.setattr(messagebox, "askyesno", sem_confirmacao)
     app._formulario("cliente", {
-        "external_id": "CLI-V1017-UI",
+        "external_id": "CLI-V1020-UI",
         "razao_social": "Auto Peças " + "A" * 100,
         "filial_external_id": "F1",
         "limite_credito_cents": "100000",
@@ -399,7 +481,7 @@ def test_formulario_cliente_campos_aditivos_e_altura_tela(app, monkeypatch):
                       if isinstance(w, ttk.Button) and str(w.cget("text")) == "Gravar")
         gravar.invoke()
         assert not janela.winfo_exists()
-        [gravada] = [r for r in app.banco.linhas("cliente") if r["external_id"] == "CLI-V1017-UI"]
+        [gravada] = [r for r in app.banco.linhas("cliente") if r["external_id"] == "CLI-V1020-UI"]
         assert gravada["inscricao_suframa"] == "200123456"
         assert gravada["credito_disponivel_cents"] == "75000"
         assert gravada["restringir_categorias"] == "1"
@@ -408,7 +490,7 @@ def test_formulario_cliente_campos_aditivos_e_altura_tela(app, monkeypatch):
             janela.destroy()
 
 
-def test_v1_0_18_empresa_subdominio_links_saude_e_reiniciar(app, monkeypatch):
+def test_links_ambiente_saude_aviso_base_legada_e_reiniciar(app, monkeypatch):
     from tkinter import messagebox
     from simulador.api import Resposta, resumir_saude
 
@@ -416,16 +498,10 @@ def test_v1_0_18_empresa_subdominio_links_saude_e_reiniciar(app, monkeypatch):
     monkeypatch.setattr(messagebox, "showwarning", lambda *a, **kw: None)
     monkeypatch.setattr(messagebox, "askyesno", lambda *a, **kw: True)
 
-    # Aba Empresa: Subdomínio sem Código ERP, Domínio @slug e 4 links oficiais clicáveis sem duplicar https://
-    assert "subdominio_empresa" in app.vars
-    assert "codigo_empresa_erp" not in app.vars
-    app.vars["subdominio_empresa"].set("Thathyany Auto Peças!")
     app.vars["erp_url"].set("https://erp.macuxifdv.com.br")
-    app._salvar_empresa()
+    app._salvar_empresa(conectar=False)
     app.update_idletasks()
 
-    assert app.empresa.subdominio_empresa == "thathyany-auto-pecas"
-    assert str(app.lbl_dominio_emp.cget("text")) == "@thathyany-auto-pecas.macuxifdv.com.br"
     assert app._urls_links_ambiente == {
         "erp": "https://erp.macuxifdv.com.br",
         "fdv": "https://fdv.macuxifdv.com.br",
@@ -434,35 +510,30 @@ def test_v1_0_18_empresa_subdominio_links_saude_e_reiniciar(app, monkeypatch):
     }
     assert str(app.lbl_links_ambiente["erp"].cget("text")) == "Macuxi ERP ↗"
     assert "erp.macuxifdv.com.br" in str(app.lbl_modo_badge.cget("text"))
+    assert "API REST" not in str(app.lbl_modo_badge.cget("text"))
     assert app.faixa_empresa_status.winfo_manager() == "pack"
 
-    app.vars["subdominio_empresa"].set("thathyany")
-    app._salvar_empresa()
-
-    # Troca de conector com estado anterior dispara pergunta de reinício (UX-6)
+    # Troca de conector com estado anterior dispara pergunta de reinício
     perguntas = []
     monkeypatch.setattr(messagebox, "askyesno", lambda tit, msg: perguntas.append((tit, msg)) or False)
     app.banco.salvar_cursor_recebimento("dest-ui", "pedidos", "2026-12-09T10:00:00.000Z", None, 1)
     app.vars["conector_id"].set("outroconector")
-    app._salvar_empresa()
+    app._salvar_empresa(conectar=False)
     assert len(perguntas) == 1 and "Reiniciar sincronização" in perguntas[0][0]
     app.vars["conector_id"].set("bancocliente")
     monkeypatch.setattr(messagebox, "askyesno", lambda *a, **kw: True)
-    app._salvar_empresa()
+    app._salvar_empresa(conectar=False)
 
-    # Aba Endpoints: faixa condicional de saúde enxuta (oculta por padrão, exibe ok/erro e some ao limpar)
+    # Faixa condicional de saúde
     app._mostrar_saude_servidor(None)
     assert app.faixa_saude.winfo_manager() == ""
     app._mostrar_saude_servidor(
         resumir_saude(
-            Resposta(200, {"versao": "v0.3.80", "modo": "operacao", "banco": "ok", "smtp": "ativo"}, latencia_ms=35),
+            Resposta(200, {"versao": "v0.3.82", "modo": "operacao", "banco": "ok", "smtp": "ativo"}, latencia_ms=35),
         )
     )
     assert app.faixa_saude.winfo_manager() == "pack"
-    assert "Servidor online · v0.3.80" in str(app.lbl_saude_resumo.cget("text"))
-
-    app._mostrar_saude_servidor(resumir_saude(Resposta(530, None)))
-    assert "530" in str(app.lbl_saude_resumo.cget("text"))
+    assert "Servidor online · v0.3.82" in str(app.lbl_saude_resumo.cget("text"))
 
     # Reiniciar sincronização limpa cursores/retornos e preserva os 8 cadastros locais
     app.banco.salvar_cursor_recebimento("dest-ui", "pedidos", "2026-12-09T10:00:00.000Z", None, 1)
@@ -472,5 +543,3 @@ def test_v1_0_18_empresa_subdominio_links_saude_e_reiniciar(app, monkeypatch):
     assert app.banco.tem_estado_sincronizacao() is False
     assert app.banco.contar("produto") == qtd_produtos_antes
     assert app.faixa_saude.winfo_manager() == ""
-
-

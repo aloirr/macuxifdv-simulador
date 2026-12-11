@@ -1,6 +1,6 @@
-# Macuxi FDV · Simulador do banco do cliente (`v1.0.19`)
+# Macuxi FDV · Simulador do banco do cliente (`v1.0.20`)
 
-Programa para Windows que faz o papel do **banco de dados do cliente** numa demonstração do **Macuxi ERP** (alinhado ao contrato REST v1 — ADR 0027 + ADR 0035). Ele guarda os cadastros num banco de verdade (SQLite, um arquivo só), mostra e edita tudo numa tela enxuta de **3 abas** (`Empresa`, `Endpoints` e `Log`), envia cadastros em lote ou de forma unitária pela **API REST central (`/v1/...`)** (86 endpoints em 44 caminhos) e recebe de volta pedidos, pré-cadastros, notas fiscais e títulos do ERP. Também mantém o modo legado (`/v1/entrada`) para transição. Roda no notebook, sem nuvem.
+Programa para Windows que faz o papel do **banco de dados do cliente** numa demonstração do **Macuxi ERP** (alinhado ao contrato REST v1 — ADR 0027 + ADR 0035). Ele guarda os cadastros num banco de verdade (SQLite, um arquivo só), mostra e edita tudo numa tela enxuta de **2 abas** (`Empresa` e `Endpoints`, já com Log e atividade em tempo real integrados), envia cadastros em lote ou de forma unitária pela **API REST central (`/v1/...`)** (86 endpoints em 44 caminhos) e recebe de volta pedidos, pré-cadastros, notas fiscais e títulos do ERP. Roda no notebook, sem nuvem.
 
 ## Instalar
 **Pacote em Python (sem .exe), para o PC que bloqueia executável:**
@@ -14,20 +14,20 @@ Programa para Windows que faz o papel do **banco de dados do cliente** numa demo
 Na primeira abertura, o programa carrega sozinho os CSV da pasta `mockup-data`.
 
 ## Usar
-- **Empresa**: dados da empresa simulada (padrão: Thathyany Autopeças, subdomínio `thathyany` → domínio `@thathyany.macuxifdv.com.br`, sem código da empresa), faixa **Links do ambiente** (`Macuxi ERP`, `Macuxi FDV`, `Biblioteca` e `Webmail`, clicáveis e derivados automaticamente do endereço configurado), resumo da **Base local e sincronização** e dados da integração:
-  endereço do ERP (`https://erp.macuxifdv.com.br`), conector (`bancocliente`), **Envio automático**, **Modo da API** (`API REST (/v1)` padrão ou `Legado (/v1/entrada)`), pastas CSV/carga externa e **Chave da API**. Digite a chave e clique em **Salvar configurações** (ou **Testar conexão** para diagnosticar o servidor na hora). Ela vai para o cofre do sistema (`keyring`), nunca para um arquivo, e a tela mostra só os 8 primeiros caracteres.
-  - **Troca de servidor ou base**: ao trocar o endereço do ERP, o conector ou a chave da API quando já houver dados de sincronizações anteriores, o Simulador pergunta se você deseja reiniciar a sincronização. Você também pode clicar em **Reiniciar sincronização** no rodapé (limpa lotes pendentes e retornos recebidos mantendo os 8 cadastros locais intactos).
-- **Endpoints**: tela unificada com o catálogo oficial dos **86 endpoints** (**44 caminhos**) à esquerda e painel contextual à direita (**Dados** do recurso local/recebido ou **JSON** de requisição/resposta, com suporte a XML NF-e e PDF DANFE):
-  - **Enviar**: envia delta ou **Carga completa** (com trava de 30% e opção **Zerar banco local** acima do rodapé), integrando direto a pasta de carga externa quando configurada;
-  - **Receber**: sincroniza Pedidos, Pré-cadastros, Notas fiscais (somente leitura — RN-INF-19, com filtros `incluir_itens`, `dias` e `emitida_desde`) e Títulos do ERP por cursor delta;
-  - **Testar tudo**: consulta primeiro a saúde do servidor (exibindo faixa com versão, latência, eventual espera de configuração inicial ou indisponibilidade) e depois testa `POST /v1/sinal` e as permissões dos 12 recursos, destacando eventuais bloqueios HTTP 403 sem ecoar chave nem corpo;
-  - **Ações ▾**: alterna Dados/JSON, executa o endpoint selecionado, cria/edita/inativa/exclui registros locais, confere formato e importa/exporta CSV;
-  - **Parar**: interrompe depois da operação em andamento.
-- **Log**: mostra lotes REST/legado, operações unitárias, recebimentos e execuções de endpoints por dia e por endpoint, resumo do período, pendências a enviar, filtro por data (`De:`/`Até:` em `DD/MM/AAAA`, zero presets), botão **Exportar TXT**, erros por linha e confirmação explícita da trava de 30% (`aguardando_confirmacao`).
+- **Empresa**: informe apenas o **Endereço do ERP** (`https://erp.macuxifdv.com.br`), o **Conector** (`bancocliente`), a **Chave da API** e a **Pasta dos CSV**, e clique em **Salvar e conectar**. O Simulador autentica a chave, puxa automaticamente do ERP os dados da empresa (Razão social, Nome fantasia, CNPJ, Cidade/UF, quantidade de filiais e domínio `@subdominio.macuxifdv.com.br`, todos somente leitura) e grava a empresa no dropdown **Empresa salva** para trocar facilmente entre ambientes. A chave fica só no cofre do sistema (`keyring`), nunca em arquivo, e a tela mostra só os 8 primeiros caracteres.
+  - **Carregar pasta CSV… (Conferência automática)**: ao escolher uma pasta CSV, abre uma popup que confere os **8 arquivos obrigatórios** (`filial.csv`, `vendedor.csv`, `forma_pagamento.csv`, `prazo_pagamento.csv`, `produto.csv`, `preco.csv`, `estoque.csv`, `cliente.csv`), cabeçalhos e formato das linhas antes de importar. Se algum arquivo estiver ausente ou com erro, o botão **Confirmar e ir para Endpoints** fica bloqueado até corrigir.
+  - **Aviso de base antiga e reinício**: a faixa **Base local e sincronização** mostra os contadores dos 8 cadastros e avisa se detectar registros de versão antiga (ex.: preços sem unidade ou clientes sem endereço). Ao trocar de servidor/conector ou clicar em **Reiniciar sincronização**, limpa lotes pendentes e retornos mantendo os 8 cadastros locais intactos.
+- **Endpoints**: tela unificada com barra única de filtros no topo (`Recurso`, `Método`, `De`, `Até` e `Buscar`), catálogo dos **86 endpoints** (**44 caminhos**) à esquerda com status em tempo real, painel contextual **Dados / JSON** no topo direito e **Log e atividade em tempo real** (com barra de progresso, resumo do período, pendências e erros por linha) no quadrante inferior direito:
+  - **Enviar tudo**: envia todos os 8 cadastros ativos em modo delta ou **Carga completa** (inativando registros antigos no ERP, com trava de 30% confirmável direto no Log);
+  - **Receber tudo**: sincroniza Pedidos, Pré-cadastros, Notas fiscais (somente leitura — RN-INF-19) e Títulos do ERP por cursor delta;
+  - **Testar tudo**: consulta a saúde do servidor (`GET /v1/saude`), testa `POST /v1/sinal` e sonda as permissões dos 12 recursos, destacando eventuais bloqueios HTTP 403 sem ecoar chave nem corpo;
+  - **Ações ▾**: alterna Dados/JSON, executa o endpoint selecionado (quando em Dados), atualiza pendências, cria/edita/inativa/exclui registros locais, confere formato e abre **Importar pasta CSV…** (com conferência);
+  - **Executar este endpoint**: aparece no rodapé no modo JSON para disparar só o endpoint selecionado;
+  - **Exportar TXT** / **Limpar filtros** / **Parar**: exporta o log filtrado em `.txt` (sem segredos), limpa os filtros do topo ou interrompe a operação em andamento.
 
 **Excluir × Inativar**: **Excluir só local** tira só do banco simulado. Para o registro ficar inativo no ERP, use **Inativar no ERP** (`DELETE`, exclusão lógica).
 
-**Atenção**: a primeira vez que você clicar em **Enviar**, vão cerca de 56 mil registros. Se a empresa do ERP estiver ligada ao Macuxi FDV, eles aparecem também no app dos vendedores. Para demonstrar sem esse efeito, use uma empresa de teste sem FDV (troque o subdomínio, o conector e a chave na aba Empresa).
+**Atenção**: a primeira vez que você clicar em **Enviar tudo**, vão cerca de 56 mil registros. Se a empresa do ERP estiver ligada ao Macuxi FDV, eles aparecem também no app dos vendedores. Para demonstrar sem esse efeito, use uma empresa de teste sem FDV (selecione `+ Nova empresa…` e conecte a chave dela na aba Empresa).
 
 ## A pasta `mockup-data`
 Um CSV por cadastro, com o nome que a API usa, separado por `;`, em UTF-8 (abre no Excel):

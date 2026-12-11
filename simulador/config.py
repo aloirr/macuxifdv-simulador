@@ -10,7 +10,7 @@ import os
 import re
 import sys
 import unicodedata
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -38,6 +38,14 @@ def normalizar_subdominio(texto: str, padrao: str = SUBDOMINIO_PADRAO) -> str:
     slug = re.sub(r"[^a-z0-9-]+", "-", bruto)
     slug = re.sub(r"-{2,}", "-", slug).strip("-")[:32].strip("-")
     return slug or padrao
+
+
+def formatar_cnpj(valor: str) -> str:
+    """Formata 14 dígitos em 00.000.000/0000-00 (devolve o original se não tiver 14 dígitos)."""
+    d = re.sub(r"\D", "", valor or "")
+    if len(d) != 14:
+        return (valor or "").strip()
+    return f"{d[:2]}.{d[2:5]}.{d[5:8]}/{d[8:12]}-{d[12:]}"
 
 
 def host_erp(erp_url: str) -> str:
@@ -98,15 +106,17 @@ def pasta_dados() -> Path:
 
 @dataclass
 class Empresa:
-    # empresa simulada (o "cliente" do ERP)
-    razao_social: str = "Thathyany Autopeças Ltda (simulada)"
-    nome_fantasia: str = "Thathyany Autopeças"
-    cnpj: str = "11222333000181"
-    subdominio_empresa: str = SUBDOMINIO_PADRAO
+    # empresa conectada (puxada automaticamente do ERP pela chave da API)
+    razao_social: str = ""
+    nome_fantasia: str = ""
+    cnpj: str = ""
+    subdominio_empresa: str = ""
     codigo_empresa_erp: str = ""
-    cidade: str = "Manaus"
-    uf: str = "AM"
-    # integração
+    cidade: str = ""
+    uf: str = ""
+    filiais_erp: int = 0
+    empresa_conectada: bool = False
+    # integração (sempre API REST /v1 na interface; modo_api mantido só por retrocompatibilidade)
     erp_url: str = "https://erp.macuxifdv.com.br"
     conector_id: str = "bancocliente"
     modo_api: str = MODO_REST_V1
@@ -115,16 +125,69 @@ class Empresa:
     pasta_mockup: str = ""
     pasta_bap_central: str = PASTA_BAP_CENTRAL_PADRAO
     repo_bap_central: str = REPO_BAP_CENTRAL_PADRAO
+    empresas_salvas: list[dict] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.modo_api not in MODOS_API:
             self.modo_api = MODO_REST_V1
         self.envio_automatico = bool(self.envio_automatico)
-        self.subdominio_empresa = normalizar_subdominio(self.subdominio_empresa or self.nome_fantasia)
+        self.empresa_conectada = bool(self.empresa_conectada)
+        try:
+            self.filiais_erp = max(0, int(self.filiais_erp or 0))
+        except (TypeError, ValueError):
+            self.filiais_erp = 0
+        if self.subdominio_empresa or self.nome_fantasia or self.razao_social:
+            self.subdominio_empresa = normalizar_subdominio(
+                self.subdominio_empresa or self.nome_fantasia or self.razao_social
+            )
+        if not isinstance(self.empresas_salvas, list):
+            self.empresas_salvas = []
 
     @property
     def pasta_csv(self) -> Path:
         return Path(self.pasta_mockup) if self.pasta_mockup else pasta_programa() / "mockup-data"
+
+
+def chave_perfil_empresa(erp_url: str, conector_id: str, cnpj: str = "") -> str:
+    """Identificador estável do perfil salvo no cofre local (sem conter segredos)."""
+    cnpj_limpo = re.sub(r"\D", "", cnpj or "")
+    host = host_erp(erp_url)
+    con = (conector_id or "bancocliente").strip()
+    return f"{con}@{host}#{cnpj_limpo}" if cnpj_limpo else f"{con}@{host}"
+
+
+def registrar_empresa_salva(e: Empresa) -> str:
+    """Salva/atualiza a empresa conectada atual na lista local `empresas_salvas` (sem gravar chave da API)."""
+    perfil_id = chave_perfil_empresa(e.erp_url, e.conector_id, e.cnpj)
+    item = {
+        "id": perfil_id,
+        "razao_social": e.razao_social,
+        "nome_fantasia": e.nome_fantasia,
+        "cnpj": re.sub(r"\D", "", e.cnpj or ""),
+        "subdominio_empresa": e.subdominio_empresa,
+        "cidade": e.cidade,
+        "uf": e.uf,
+        "filiais_erp": int(e.filiais_erp or 0),
+        "erp_url": e.erp_url,
+        "conector_id": e.conector_id,
+        "pasta_mockup": e.pasta_mockup,
+    }
+    restantes = [p for p in (e.empresas_salvas or []) if isinstance(p, dict) and p.get("id") != perfil_id]
+    e.empresas_salvas = [item, *restantes][:20]
+    return perfil_id
+
+
+def rotulo_empresa_salva(item: dict) -> str:
+    """Texto amigável de um perfil para o dropdown local de empresas conectadas."""
+    nome = str(item.get("nome_fantasia") or item.get("razao_social") or item.get("conector_id") or "Empresa").strip()
+    cnpj_fmt = formatar_cnpj(str(item.get("cnpj") or ""))
+    con = str(item.get("conector_id") or "").strip()
+    partes = [nome]
+    if cnpj_fmt:
+        partes.append(cnpj_fmt)
+    if con:
+        partes.append(con)
+    return " · ".join(partes)
 
 
 def carregar() -> Empresa:
@@ -133,9 +196,9 @@ def carregar() -> Empresa:
         dados = json.loads(arq.read_text(encoding="utf-8"))
         campos = Empresa.__dataclass_fields__
         filtrados = {a: b for a, b in dados.items() if a in campos}
-        if not filtrados.get("subdominio_empresa"):
+        if not filtrados.get("subdominio_empresa") and (filtrados.get("nome_fantasia") or filtrados.get("razao_social")):
             filtrados["subdominio_empresa"] = normalizar_subdominio(
-                str(filtrados.get("nome_fantasia") or SUBDOMINIO_PADRAO)
+                str(filtrados.get("nome_fantasia") or filtrados.get("razao_social") or SUBDOMINIO_PADRAO)
             )
         if filtrados.get("modo_api") not in MODOS_API:
             filtrados["modo_api"] = MODO_REST_V1
@@ -146,46 +209,66 @@ def carregar() -> Empresa:
 def salvar(e: Empresa) -> None:
     if e.modo_api not in MODOS_API:
         e.modo_api = MODO_REST_V1
-    e.subdominio_empresa = normalizar_subdominio(e.subdominio_empresa or e.nome_fantasia)
+    if e.subdominio_empresa or e.nome_fantasia or e.razao_social:
+        e.subdominio_empresa = normalizar_subdominio(
+            e.subdominio_empresa or e.nome_fantasia or e.razao_social
+        )
+    # Sanitiza perfis para jamais gravar chave no JSON (Regra 1)
+    limpos = []
+    for p in (e.empresas_salvas or []):
+        if isinstance(p, dict):
+            limpos.append({k_p: v_p for k_p, v_p in p.items() if "chave" not in str(k_p).lower() and "token" not in str(k_p).lower()})
+    e.empresas_salvas = limpos
     (pasta_dados() / "empresa.json").write_text(json.dumps(asdict(e), ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 _chave_memoria: dict[str, str] = {}
 
 
-def ler_chave(conector_id: str) -> str:
+def ler_chave(conector_id: str, perfil_id: str = "") -> str:
+    chaves_busca = [c for c in (perfil_id, conector_id) if c]
     if keyring:
-        try:
-            valor = keyring.get_password(SERVICO_COFRE, conector_id)
-            if valor:
-                return valor
-        except Exception:  # noqa: BLE001
-            pass
-    return _chave_memoria.get(conector_id, "")
+        for chave_ref in chaves_busca:
+            try:
+                valor = keyring.get_password(SERVICO_COFRE, chave_ref)
+                if valor:
+                    return valor
+            except Exception:  # noqa: BLE001
+                pass
+    for chave_ref in chaves_busca:
+        if _chave_memoria.get(chave_ref):
+            return _chave_memoria[chave_ref]
+    return ""
 
 
-def gravar_chave(conector_id: str, chave: str) -> bool:
+def gravar_chave(conector_id: str, chave: str, perfil_id: str = "") -> bool:
     """Devolve True quando a chave ficou no cofre do Windows; False quando ficou só na memória."""
-    _chave_memoria[conector_id] = chave
-    if keyring:
-        try:
-            keyring.set_password(SERVICO_COFRE, conector_id, chave)
-            return True
-        except Exception:  # noqa: BLE001
-            return False
-    return False
+    alvos = [c for c in dict.fromkeys([conector_id, perfil_id]) if c]
+    ok_cofre = True
+    for alvo in alvos:
+        _chave_memoria[alvo] = chave
+        if keyring:
+            try:
+                keyring.set_password(SERVICO_COFRE, alvo, chave)
+            except Exception:  # noqa: BLE001
+                ok_cofre = False
+        else:
+            ok_cofre = False
+    return ok_cofre
 
 
-def remover_chave(conector_id: str) -> bool:
+def remover_chave(conector_id: str, perfil_id: str = "") -> bool:
     """Remove a chave do cofre do Windows (keyring) e da memória."""
-    _chave_memoria.pop(conector_id, None)
-    if keyring:
-        try:
-            keyring.delete_password(SERVICO_COFRE, conector_id)
-            return True
-        except Exception:  # noqa: BLE001
-            return False
-    return True
+    alvos = [c for c in dict.fromkeys([conector_id, perfil_id]) if c]
+    ok = True
+    for alvo in alvos:
+        _chave_memoria.pop(alvo, None)
+        if keyring:
+            try:
+                keyring.delete_password(SERVICO_COFRE, alvo)
+            except Exception:  # noqa: BLE001
+                ok = False
+    return ok
 
 
 def prefixo(chave: str) -> str:
