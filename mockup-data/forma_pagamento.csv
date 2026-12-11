@@ -1,6 +1,6 @@
 ﻿external_id;ativo;alterado_em;codigo;nome
-THA-FOR-BOLETO;1;;BOLETO;Boleto
-THA-FOR-CREDITO;1;;CARTAO_CREDITO;Cartão de crédito
-THA-FOR-DEBITO;1;;CARTAO_DEBITO;Cartão de débito
-THA-FOR-DINHEIRO;1;;DINHEIRO;Dinheiro
-THA-FOR-PIX;1;;PIX;PIX
+BOLETO;1;;BOLETO;Boleto
+CARTAO_CREDITO;1;;CARTAO_CREDITO;Cartão de crédito
+CARTAO_DEBITO;1;;CARTAO_DEBITO;Cartão de débito
+DINHEIRO;1;;DINHEIRO;Dinheiro
+PIX;1;;PIX;PIX

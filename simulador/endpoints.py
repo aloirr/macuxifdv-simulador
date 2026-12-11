@@ -611,61 +611,62 @@ def _linha_exemplo_cadastro(
     """Monta uma linha de cadastro fictícia válida (priorizando IDs criados no contexto da simulação)."""
     ctx = contexto or {}
     filial = _primeira_linha(banco, "filial")
-    fil_ext = ctx.get("filial_external_id") or (filial or {}).get("external_id") or "SIM-FIL-01"
+    fil_ext = ctx.get("filial_external_id") or (filial or {}).get("external_id") or "0101001"
     vendedor = _primeira_linha(banco, "vendedor")
-    ven_ext = ctx.get("vendedor_external_id") or (vendedor or {}).get("external_id") or "SIM-VEN-01"
+    ven_ext = ctx.get("vendedor_external_id") or (vendedor or {}).get("external_id") or "000001"
     forma = _primeira_linha(banco, "forma_pagamento")
-    for_ext = ctx.get("forma_pagamento_external_id") or (forma or {}).get("external_id") or "SIM-FOR-PIX"
+    for_ext = ctx.get("forma_pagamento_external_id") or (forma or {}).get("external_id") or "PIX"
     prod = _primeira_linha(banco, "produto")
-    pro_ext = ctx.get("produto_external_id") or (prod or {}).get("external_id") or "SIM-PRO-01"
+    pro_ext = ctx.get("produto_external_id") or (prod or {}).get("external_id") or "TST-001"
 
     existente = _primeira_linha(banco, cad) if sufixo_sim is None else None
     if existente:
         return dict(existente)
 
     tag = sufixo_sim or "001"
+    id_tst = f"TST-{tag}"
     hoje = date.today().isoformat()
     modelos: dict[str, dict[str, str]] = {
         "filial": {
-            "external_id": f"SIM-FIL-{tag}", "ativo": "1", "codigo": f"S{tag[:8]}",
+            "external_id": id_tst, "ativo": "1", "codigo": f"T{tag[:8]}",
             "nome": f"Filial Simulada {tag}", "cnpj": _gerar_cnpj_ficticio(tag), "crt": "3",
             "logradouro": "Av. Simulada", "numero": "100", "bairro": "Centro",
             "cidade": "Manaus", "uf": "AM", "cep": "69000000", "regime_pis_cofins": "nao_cumulativo",
         },
         "vendedor": {
-            "external_id": f"SIM-VEN-{tag}", "ativo": "1",
+            "external_id": id_tst, "ativo": "1",
             "nome": f"Vendedor Simulado {tag}", "filial_external_id": fil_ext,
         },
         "forma_pagamento": {
-            "external_id": f"SIM-FOR-{tag}", "ativo": "1", "codigo": "PIX", "nome": f"PIX Simulado {tag}",
+            "external_id": id_tst, "ativo": "1", "codigo": "PIX", "nome": f"PIX Simulado {tag}",
         },
         "prazo_pagamento": {
             # RN-CAD-15: forma à vista (PIX/Dinheiro/Débito) exige parcelas [0] (e [0] também é aceito em boleto/cartão).
-            "external_id": f"SIM-PRA-{tag}", "ativo": "1", "forma_external_id": for_ext,
+            "external_id": id_tst, "ativo": "1", "forma_external_id": for_ext,
             "codigo": f"P{tag[:8]}", "parcelas_dias": "0", "descricao": f"Prazo Simulado {tag}",
         },
         "produto": {
-            "external_id": f"SIM-PRO-{tag}", "ativo": "1", "sku": f"SIM-SKU-{tag}",
+            "external_id": id_tst, "ativo": "1", "sku": id_tst,
             "nome": f"Filtro de Óleo Simulado {tag}", "unidade": "UN",
             "caixa_master_unidade": "CX", "caixa_master_quantidade": "12", "caixa_master_ean": "7891234567895",
             "marca": "BAP SIM", "ncm": "84212300", "cest": "0103700",
             "arvore_catalogo": "PEÇAS|FILTRAÇÃO|FILTROS DE ÓLEO|LEVE",
         },
         "preco": {
-            "external_id": f"SIM-PRC-{tag}", "ativo": "1", "tabela_external_id": f"TAB-SIM-{tag}",
+            "external_id": f"{fil_ext}-{id_tst}-{pro_ext}-UN"[:200], "ativo": "1", "tabela_external_id": id_tst,
             "tabela_nome": f"Tabela Simulada {tag}", "vigencia_inicio": hoje,
             "produto_external_id": pro_ext, "unidade": "UN", "preco_cents": "4990", "filial_external_id": fil_ext,
         },
         "estoque": {
-            "external_id": f"SIM-EST-{tag}", "ativo": "1", "deposito_external_id": "DEP-SIM-01",
-            "deposito_nome": "Depósito Central Simulado", "produto_external_id": pro_ext,
+            "external_id": f"{fil_ext}-01-{pro_ext}"[:200], "ativo": "1", "deposito_external_id": f"{fil_ext}-01",
+            "deposito_nome": "Depósito 01", "produto_external_id": pro_ext,
             "saldo": "25", "filial_external_id": fil_ext,
         },
         "cliente": {
-            "external_id": f"SIM-CLI-{tag}", "ativo": "1", "razao_social": f"Oficina Simulada {tag} Ltda",
+            "external_id": f"{id_tst}-01", "ativo": "1", "razao_social": f"Oficina Simulada {tag} Ltda",
             "nome_fantasia": f"Oficina Simulada {tag}", "documento": _gerar_cpf_ficticio(tag),
             "vendedor_external_id": ven_ext, "filial_external_id": fil_ext,
-            "tabela_preco_external_id": ctx.get("tabela_preco_external_id") or f"TAB-SIM-{tag}",
+            "tabela_preco_external_id": ctx.get("tabela_preco_external_id") or id_tst,
             "limite_credito_cents": "250000", "formas_pagamento": "PIX|BOLETO",
             "telefone": "92999990001", "email": f"contato.simulado.{tag.lower()}@exemplo.invalid",
             "endereco_principal_codigo_uf": "13", "endereco_principal_uf": "AM",
@@ -717,6 +718,7 @@ def gerar_exemplo_endpoint(
     query = spec.query_padrao
     corpo: dict | None = None
     tag = sufixo_sim or "001"
+    id_tst = f"TST-{tag}"
 
     # Documentação e Plataforma
     if spec.caminho == "/openapi.json":
@@ -780,7 +782,7 @@ def gerar_exemplo_endpoint(
         if spec.metodo == "POST" and spec.caminho == "/pedidos/simular-impostos":
             item_sim: dict = {
                 "sequencia": 1,
-                "codigo": f"SIM-SKU-{tag}",
+                "codigo": id_tst,
                 "quantidade_escala4": 20000,  # Qtd4 (× 10^4): 2 UN (RN-PED-12)
                 "valor_unitario_cents": 4990,
                 "desconto_cents": 0,
@@ -805,7 +807,7 @@ def gerar_exemplo_endpoint(
         if spec.metodo == "POST" and spec.caminho == "/pedidos":
             corpo_ped: dict = {
                 "origem": "bko",
-                "external_id": f"SIM-PED-{tag}",
+                "external_id": id_tst,
                 # RN-PED-03: filial não emissora gera pendência bloqueante; prioriza filial emissora ativa da empresa.
                 "filial_id": ctx.get("filial_emissora_id") or ctx.get("filial_id") or _UUID_PLACEHOLDER_FILIAL,
                 "cliente_id": ctx.get("cliente_id") or _UUID_PLACEHOLDER_CLIENTE,
@@ -825,7 +827,7 @@ def gerar_exemplo_endpoint(
             return {}, "", corpo_ped
         if spec.metodo == "POST" and spec.caminho == "/pedidos/{id}/retorno":
             prod_local = _primeira_linha(banco, "produto")
-            prod_ext = ctx.get("produto_external_id") or (prod_local or {}).get("external_id") or f"SIM-PRO-{tag}"
+            prod_ext = ctx.get("produto_external_id") or (prod_local or {}).get("external_id") or id_tst
             return params, "", {
                 "posicao_operacional": "em_separacao",
                 "criticas": [
@@ -873,7 +875,7 @@ def gerar_exemplo_endpoint(
             fil = _primeira_linha(banco, "filial")
             ven = _primeira_linha(banco, "vendedor")
             return {}, "", {
-                "external_id": f"SIM-PRE-{tag}",
+                "external_id": id_tst,
                 "cliente_uuid": str(uuid4()),
                 "razao_social": f"Auto Center Simulado {tag} Ltda",
                 "documento": _gerar_cnpj_ficticio(f"pre:{tag}"),
@@ -881,8 +883,8 @@ def gerar_exemplo_endpoint(
                 "cidade": "Manaus",
                 "uf": "AM",
                 "cep": "69000000",
-                "filial_external_id": ctx.get("filial_external_id") or (fil or {}).get("external_id") or "SIM-FIL-01",
-                "vendedor_external_id": ctx.get("vendedor_external_id") or (ven or {}).get("external_id") or "SIM-VEN-01",
+                "filial_external_id": ctx.get("filial_external_id") or (fil or {}).get("external_id") or "0101001",
+                "vendedor_external_id": ctx.get("vendedor_external_id") or (ven or {}).get("external_id") or "000001",
             }
         if spec.metodo == "PATCH":
             return params, "", {
@@ -913,7 +915,7 @@ def gerar_exemplo_endpoint(
         if spec.metodo == "POST" and spec.caminho == "/titulos":
             parcela = max(1, min(999, int(ctx.get("titulo_parcela_livre") or 1)))
             return {}, "", {
-                "external_id": f"SIM-TIT-{tag}",
+                "external_id": f"{id_tst}-{parcela}",
                 "nota_id": nf_id,
                 "parcela": parcela,
                 "total_parcelas": parcela,
@@ -924,7 +926,7 @@ def gerar_exemplo_endpoint(
             return params, "", {"vencimento": (date.today() + timedelta(days=45)).isoformat()}
         if spec.caminho.endswith("/baixas"):
             return params, "", {
-                "external_id": f"SIM-BX-{tag}",
+                "external_id": f"{id_tst}-BX",
                 "valor_cents": 12500,
                 "forma": "PIX",
                 "data_baixa": date.today().isoformat(),

@@ -3,14 +3,19 @@
  * Implantação controlada na VM do Macuxi ERP: zeragem opcional + hierarquia comercial
  * (Gerente -> Supervisores -> Vendedores) + histórico de pedidos, notas (Homologação) e títulos.
  *
- * 100% genérico: nenhum dado pessoal ou comercial real fica neste script.
+ * 100% genérico e agnóstico a prefixo de `external_id`: nenhum dado pessoal ou comercial real fica neste script.
  * Os dados vêm exclusivamente do arquivo JSON privado gerado fora do Git pelo Simulador.
+ *
+ * ATENÇÃO — Migração de chaves legadas (`THA-*` / `BAP-*`) para chaves naturais limpas:
+ * Antes de recarregar um tenant de homologação que já possuía registros com chaves prefixadas (`THA-*`/`BAP-*`),
+ * execute obrigatoriamente o Passo A (`--somente-zerar`, automaticamente bloqueado pela trava fiscal quando o
+ * tenant possuir qualquer nota em `ambiente = 'producao'`) para evitar duplicação entre chaves antigas e limpas.
  *
  * Uso na VM do ERP (recomendado fazer backup via `dbctl` antes):
  *   1) Conferência seca (não altera nada):
  *      DATABASE_URL=... node implantar_vm_thathyany.mjs --empresa thathyany --pacote /tmp/pacote_vm_thathyany.json --seco
  *
- *   2) Passo A — Zerar base fictícia anterior da empresa (preserva tenant, admin, credenciais API e FDV):
+ *   2) Passo A — Zerar base anterior de homologação (preserva tenant, admin, credenciais API e FDV; bloqueado em produção):
  *      DATABASE_URL=... node implantar_vm_thathyany.mjs --empresa thathyany --somente-zerar --executar --confirmar-empresa thathyany
  *
  *   3) Passo B — No PC, clique em "Enviar" na aba Endpoints do Simulador (sobe os 8 cadastros via REST /v1).
@@ -268,7 +273,7 @@ async function aplicarHierarquia(client, tenantId, pessoas) {
 
   for (const p of ordenadas) {
     const perfil = ['gerente', 'supervisor', 'vendedor'].includes(p.perfil_erp) ? p.perfil_erp : 'vendedor';
-    const ext = String(p.external_id || '').slice(0, 64);
+    const ext = String(p.external_id || '').slice(0, 200);
     const nome = String(p.nome || '').trim().slice(0, 80);
     if (!ext || nome.length < 2) continue;
 
@@ -359,7 +364,7 @@ async function aplicarPedidosHistoricos(client, tenantId, pedidos) {
   let proxNum = Number(maxNumQ.rows[0]?.m ?? 0) + 1;
 
   for (const p of pedidos) {
-    const ext = String(p.external_id || '').slice(0, 64);
+    const ext = String(p.external_id || '').slice(0, 200);
     if (!ext) continue;
     const ja = await client.query(`SELECT id FROM pedido.pedido WHERE tenant_id = $1 AND external_id = $2 LIMIT 1`, [tenantId, ext]);
     if (ja.rows[0]) {
@@ -452,7 +457,7 @@ async function aplicarNotasETitulos(client, tenantId, notas, titulos) {
   await client.query(`SET LOCAL session_replication_role = 'replica'`);
   try {
     for (const nf of notas || []) {
-      const ext = String(nf.external_id || '').slice(0, 64);
+      const ext = String(nf.external_id || '').slice(0, 200);
       if (!ext) continue;
       if (notaIdPorExt.has(ext)) {
         stats.notas_existentes += 1;
@@ -498,7 +503,7 @@ async function aplicarNotasETitulos(client, tenantId, notas, titulos) {
     }
 
     for (const tit of titulos || []) {
-      const ext = String(tit.external_id || '').slice(0, 64);
+      const ext = String(tit.external_id || '').slice(0, 200);
       if (!ext) continue;
       const jaT = await client.query(`SELECT id FROM faturamento.titulo WHERE tenant_id = $1 AND external_id = $2 LIMIT 1`, [tenantId, ext]);
       if (jaT.rows[0]) {

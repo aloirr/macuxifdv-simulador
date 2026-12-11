@@ -731,17 +731,41 @@ def test_gerador_separa_referencias_e_oferece_junto():
     assert g.parse_referencias("REFERENCIAS CRUZADAS - CÓD. ORIGINAL: 46450678 / 46540679 / 51787666; INDISA: CX350162") == [("CÓD. ORIGINAL", "46450678"), ("INDISA", "CX350162")]
     assert g.parse_referencias("REFERENCIAS CRUZADAS - NAKATA: NCDH 10002, SEM CODIGO:, : 55, LONGA: " + "9" * 31) == [("NAKATA", "NCDH 10002")]
     assert g.parse_referencias(None) == [] and g.parse_referencias("") == []
-    existentes = {"THA-PRO-A", "THA-PRO-B", "THA-PRO-C", "THA-PRO-D", "THA-PRO-E"}
-    assert g.parse_oferece_junto("A, B / Z; C D E", existentes, "THA-PRO-E") == ["THA-PRO-A", "THA-PRO-B", "THA-PRO-C"]
-    assert g.parse_oferece_junto("E;A;A", existentes, "THA-PRO-E") == ["THA-PRO-A"]
+    existentes = {"A", "B", "C", "D", "E"}
+    assert g.parse_oferece_junto("A, B / Z; C D E", existentes, "E") == ["A", "B", "C"]
+    assert g.parse_oferece_junto("E;A;A", existentes, "E") == ["A"]
     produtos = g.montar_produtos([
         {"CODIGO_BAP": "A", "CATEGORIA": "Freios", "REFERENCIAS_CRUZADAS": "REFERENCIAS CRUZADAS - BOSCH: 1; TRW: 2", "OFERECA_JUNTO": "B,Z", "APLICACAO": "  Gol   1.0 " + "x" * 3000},
         {"CODIGO_BAP": "B", "CATEGORIA": "Freios"}])
     a = produtos[0]
     assert (a["referencia_1"], a["marca_referencia_1"], a["referencia_2"], a["marca_referencia_2"]) == ("1", "BOSCH", "2", "TRW") and "referencia_3" not in a
-    assert a["oferece_junto"] == "THA-PRO-B" and a["aplicacao"].startswith("Gol 1.0 x") and len(a["aplicacao"]) == 2000
+    assert a["oferece_junto"] == "B" and a["aplicacao"].startswith("Gol 1.0 x") and len(a["aplicacao"]) == 2000
     assert a["arvore_catalogo"] == "Freios"
     assert k.para_registro("produto", a)[1] == []
+
+
+def test_mockup_data_usa_chaves_naturais_limpas_sem_prefixo():
+    import csv, re
+    pasta = RAIZ / "mockup-data"
+    prefixo_proibido = re.compile(r"^(THA-|BAP-|FIL-|CLI-|PRO-|VEN-|FOR-|PRZ-|TAB-|PRE-|EST-|PED-|NF-|TIT-|DEP-|BAP-USR-)")
+    for cad in k.ORDEM:
+        arq = pasta / f"{cad}.csv"
+        assert arq.exists(), f"Falta {arq}"
+        with open(arq, encoding="utf-8-sig", newline="") as f:
+            r = csv.DictReader(f, delimiter=";")
+            cols = [c for c in (r.fieldnames or []) if c == "external_id" or c.endswith("_external_id")]
+            assert "external_id" in cols
+            for i, row in enumerate(r, start=2):
+                for c in cols:
+                    v = (row.get(c) or "").strip()
+                    if v:
+                        assert not prefixo_proibido.match(v), f"{cad}.csv:{i} {c}={v}"
+                if cad == "produto":
+                    for ref_col in ("oferece_junto", "similares"):
+                        for item in (row.get(ref_col) or "").split("|"):
+                            item = item.strip()
+                            if item:
+                                assert not prefixo_proibido.match(item), f"produto.csv:{i} {ref_col}={item}"
 
 
 def test_massa_do_catalogo_respeita_o_contrato_e_os_tetos():

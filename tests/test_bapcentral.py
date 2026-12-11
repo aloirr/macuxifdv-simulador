@@ -65,8 +65,8 @@ def _criar_pasta_bap_ficticia(raiz: Path) -> Path:
         json.dumps({
             "pessoas": [
                 {"cod_protheus": "000001", "nome": "Gerente Ficticio", "cargo": "GERENTE", "uf_base": "AM", "responde_a": "", "ativo": True},
-                {"cod_protheus": "000010", "nome": "Supervisor Ficticio", "cargo": "SUPERVISOR", "uf_base": "AM", "responde_a": "Gerente Ficticio", "ativo": True},
-                {"cod_protheus": "000101", "nome": "Vendedor Ficticio 101", "cargo": "VENDEDOR", "uf_base": "AM", "responde_a": "Supervisor Ficticio", "ativo": True},
+                {"cod_protheus": "", "nome": "Supervisor Sem Codigo", "cargo": "SUPERVISOR", "uf_base": "AM", "responde_a": "Gerente Ficticio", "ativo": True},
+                {"cod_protheus": "000101", "nome": "Vendedor Ficticio 101", "cargo": "VENDEDOR", "uf_base": "AM", "responde_a": "Supervisor Sem Codigo", "ativo": True},
             ]
         }),
         encoding="utf-8",
@@ -79,7 +79,7 @@ def test_cliente_aceita_tabela_preco_e_migracao_aditiva(tmp_path: Path):
     # Cria banco antigo sem tabela_preco_external_id
     con = sqlite3.connect(arq)
     con.execute("CREATE TABLE cliente (external_id TEXT PRIMARY KEY, ativo TEXT, alterado_em TEXT, razao_social TEXT, filial_external_id TEXT, limite_credito_cents TEXT)")
-    con.execute("INSERT INTO cliente VALUES ('CLI-1', '1', '2026-11-01T00:00:00.000Z', 'Cliente Antigo', 'FIL-1', '10000')")
+    con.execute("INSERT INTO cliente VALUES ('000001-01', '1', '2026-11-01T00:00:00.000Z', 'Cliente Antigo', '0101001', '10000')")
     con.commit()
     con.close()
 
@@ -88,17 +88,18 @@ def test_cliente_aceita_tabela_preco_e_migracao_aditiva(tmp_path: Path):
     assert {"tabela_preco_external_id", "telefone", "email", "latitude", "longitude", "observacao"} <= cols
 
     reg, erros = k.para_registro("cliente", {
-        "external_id": "CLI-2", "ativo": "1", "razao_social": "Oficina Teste Ltda",
-        "filial_external_id": "THA-FIL-0101001", "tabela_preco_external_id": "THA-TAB-AM1",
+        "external_id": "000002-01", "ativo": "1", "razao_social": "Oficina Teste Ltda",
+        "filial_external_id": "0101001", "tabela_preco_external_id": "AM1",
         "limite_credito_cents": "50000", "telefone": "92999990001", "email": "teste@exemplo.invalid",
         "latitude": "-3.119", "longitude": "-60.021", "observacao": "Cliente com tabela",
     })
     assert erros == []
-    assert reg["tabela_preco_external_id"] == "THA-TAB-AM1"
+    assert reg["tabela_preco_external_id"] == "AM1"
     assert reg["telefone"] == "92999990001"
 
 
 def test_extrair_bap_central_e_pacote_vm_fora_do_repo(tmp_path: Path):
+    import re
     pasta = _criar_pasta_bap_ficticia(tmp_path / "bapcentral_fake")
     ext = extrair_bap_central(pasta)
     assert ext.avisos == []
@@ -107,20 +108,45 @@ def test_extrair_bap_central_e_pacote_vm_fora_do_repo(tmp_path: Path):
     assert len(ext.cadastros["estoque"]) == 1
     assert len(ext.cadastros["cliente"]) == 2
 
-    # 100% dos clientes com tabela_preco_external_id válido (incluindo apelido legado MAN -> AM1)
+    # 100% dos clientes com chave natural limpa e tabela_preco_external_id válido (incluindo apelido legado MAN -> AM1)
     clis = {c["external_id"]: c for c in ext.cadastros["cliente"]}
-    assert clis["BAP-CLI-000001-01"]["tabela_preco_external_id"] == "BAP-TAB-AM1"
-    assert clis["BAP-CLI-000002-01"]["tabela_preco_external_id"] == "BAP-TAB-AM1"
-    assert clis["BAP-CLI-000001-01"]["credito_devolucao_cents"] == "15000"
-    assert clis["BAP-CLI-000001-01"]["endereco_principal_codigo_municipio"] == "1302603"
-    assert clis["BAP-CLI-000001-01"]["latitude"].startswith("-3.119")
+    assert clis["000001-01"]["tabela_preco_external_id"] == "AM1"
+    assert clis["000002-01"]["tabela_preco_external_id"] == "AM1"
+    assert clis["000001-01"]["filial_external_id"] == "0101002"
+    assert clis["000001-01"]["vendedor_external_id"] == "000101"
+    assert clis["000001-01"]["credito_devolucao_cents"] == "15000"
+    assert clis["000001-01"]["endereco_principal_codigo_municipio"] == "1302603"
+    assert clis["000001-01"]["latitude"].startswith("-3.119")
 
-    # Hierarquia + Histórico (pedidos, notas, títulos)
+    # Chaves naturais limpas em preços, estoque, pedidos, notas, títulos e hierarquia
+    assert ext.cadastros["preco"][0]["external_id"] == "0101002-AM1-SKU001-UN"
+    assert ext.cadastros["preco"][0]["tabela_external_id"] == "AM1"
+    assert ext.cadastros["estoque"][0]["deposito_external_id"] == "0101002-01"
+    assert ext.cadastros["estoque"][0]["external_id"] == "0101002-01-SKU001"
+
     assert len(ext.hierarquia) == 3
+    hier_por_nome = {h["nome"]: h for h in ext.hierarquia}
+    assert hier_por_nome["Gerente Ficticio"]["external_id"] == "000001"
+    assert hier_por_nome["Supervisor Sem Codigo"]["external_id"] == "SUP-SUPERVISOR-SEM-CODIGO"
+    assert hier_por_nome["Vendedor Ficticio 101"]["external_id"] == "000101"
+
     assert len(ext.pedidos_historicos) == 1
+    assert ext.pedidos_historicos[0]["external_id"] == "0101002-000501"
     assert len(ext.notas_historicas) == 1
+    assert ext.notas_historicas[0]["external_id"] == "0101002-1-1234"
     assert len(ext.titulos_historicos) == 1
+    assert ext.titulos_historicos[0]["external_id"] == "0101002-1-1234-1"
     assert ext.titulos_historicos[0]["status"] == "aberto"
+
+    # Zero prefixos legados de empresa ou tabela em qualquer external_id extraído
+    prefixo_proibido = re.compile(r"^(THA-|BAP-|FIL-|CLI-|PRO-|VEN-|FOR-|PRZ-|TAB-|PRE-|EST-|PED-|NF-|TIT-|DEP-|BAP-USR-)")
+    for cad, regs in ext.cadastros.items():
+        for r in regs:
+            for col, val in r.items():
+                if col == "external_id" or col.endswith("_external_id"):
+                    assert not prefixo_proibido.match(str(val or "")), f"{cad}.{col}={val}"
+    for h in ext.hierarquia:
+        assert not prefixo_proibido.match(h["external_id"]), f"hierarquia={h['external_id']}"
 
     # Gravar pacote fora do repo funciona
     salvo = gravar_pacote_vm(ext, tmp_path / "saida_privada" / "pacote.json", codigo_empresa="AM2808")
@@ -265,6 +291,6 @@ def test_sincronizador_bap_central_carga_completa(tmp_path: Path):
     # Registro antigo THA-FIL-ANTIGA foi limpo automaticamente do banco local
     ids_filiais = [r["external_id"] for r in banco.linhas("filial", "", 50)]
     assert "THA-FIL-ANTIGA" not in ids_filiais
-    assert "BAP-FIL-0101002" in ids_filiais
+    assert "0101002" in ids_filiais
 
 
