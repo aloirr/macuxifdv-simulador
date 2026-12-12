@@ -1093,6 +1093,38 @@ def test_fluxo1_trava_30pct_aguardando_confirmacao_e_confirmar_inativacao(monkey
     assert banco.historico()[0]["status"] == "inativacao_confirmada"
 
 
+def test_estoque_imediato_recalcula_o_par_e_mantem_o_id_do_saldo_do_lote(monkeypatch):
+    from simulador.api import OperadorUnitario
+
+    filial, produto, saldo = (f"00000000-0000-4000-8000-{n:012d}" for n in (1, 2, 3))
+    fotos = []
+    def handler(metodo, caminho, corpo, idem, _extras):
+        if metodo == "GET":
+            if caminho == "/filiais/ext:F1":
+                return Resposta(200, {"id": filial})
+            if caminho == "/produtos/ext:P1":
+                return Resposta(200, {"id": produto})
+            assert caminho.startswith("/estoque?") and f"filial_id={filial}" in caminho and f"produto_id={produto}" in caminho
+            return Resposta(200, {"itens": [{"id": saldo, "external_id": None, "produto_id": produto, "filial_id": filial}]})
+        assert (metodo, caminho) == ("PATCH", f"/estoque/{saldo}")
+        fotos.append(corpo)
+        return Resposta(200, {"id": saldo, **corpo})
+
+    cli, _ = ClienteRestGravador.criar(monkeypatch, handler)
+    with Banco(":memory:") as banco:
+        op = OperadorUnitario(banco, cli)
+        for dep, fil, prod, valor in [("D1", "F1", "P1", "9"), ("D2", "F1", "P1", "4"),
+                                      ("D3", "F2", "P1", "99"), ("D4", "F1", "P2", "99")]:
+            banco.gravar("estoque", {"external_id": dep, "filial_external_id": fil,
+                                      "produto_external_id": prod, "deposito_external_id": dep, "saldo": valor})
+        linha = next(l for l in banco.linhas("estoque") if l["external_id"] == "D1")
+        assert op.atualizar_parcial("estoque", "D1", linha, {"saldo"})[0]
+        for dep in ("D1", "D2", "D2"):
+            banco.inativar("estoque", dep)
+            assert op.inativar("estoque", dep)[0]
+        assert fotos == [{"ativo": True, "saldo": v} for v in (13, 4, 0, 0)]
+
+
 def test_fluxo2_unitario_post_patch_put_delete_erros_e_bloqueio_fiscal(monkeypatch):
     from simulador.api import OperadorUnitario
 

@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from math import isfinite
 from typing import Callable
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from . import config
 from . import contrato as k
@@ -422,6 +422,17 @@ class ClienteApi:
         chave_idem = idem or f"sim-post-{recurso}-{uuid4().hex}"
         return self._chamar("POST", caminho, payload, idem=chave_idem)
 
+    def consultar_saldo(self, filial_id: str, produto_id: str) -> Resposta:
+        self._exigir_rest("Consulta do saldo de estoque (GET)")
+        parametros = urllib.parse.urlencode({
+            "filial_id": filial_id, "produto_id": produto_id, "incluir_inativos": "true", "limite": 2,
+        })
+        return self._chamar("GET", "/estoque?" + parametros)
+
+    def atualizar_saldo(self, saldo_id: UUID, payload: dict) -> Resposta:
+        self._exigir_rest("Atualização do saldo de estoque (PATCH)")
+        return self._chamar("PATCH", f"/estoque/{saldo_id}", payload)
+
     def atualizar_parcial(
         self,
         cadastro: str,
@@ -791,6 +802,22 @@ class ClienteApi:
 ClienteEntrada = ClienteApi
 
 
+def _foto_estoque(grupo: list[dict]) -> dict:
+    """Um saldo por filial e produto. O último depósito define o cursor, inclusive no saldo zero."""
+    depositos = []
+    for linha in grupo:
+        reg, erros = k.para_registro("estoque", linha)
+        if erros or not isfinite(reg["saldo"]):
+            raise ValueError("Depósito com formato ou saldo inválido.")
+        depositos.append(reg)
+    if not depositos:
+        raise ValueError("Depósito não encontrado no banco local.")
+    saldo = float(sum(Decimal(str(d["saldo"])) for d in depositos if d["ativo"]))
+    if not isfinite(saldo):
+        raise ValueError("Saldo total inválido.")
+    return {**depositos[-1], "saldo": saldo, "ativo": True}
+
+
 @dataclass
 class OperadorUnitario:
     """Executa operações unitárias REST (POST/PATCH/PUT/DELETE) com validação e registro no Histórico."""
@@ -847,11 +874,47 @@ class OperadorUnitario:
         )
         return False, r, erro
 
+    def _enviar_saldo(self, external_id: str) -> tuple[bool, Resposta, ErroAmigavel | None]:
+        """A carga identifica o saldo pelo par, não pelo external_id de um dos depósitos."""
+        grupo = self.banco.grupo_do_deposito(external_id)
+        foto = _foto_estoque(grupo)
+        ids = {}
+        for cad in ("filial", "produto"):
+            chave = foto[f"{cad}_external_id"]
+            r = self.cliente.obter_unitario(cad, chave)
+            if r.status != 200:
+                return self._registrar_resultado("estoque", "unitario_get",
+                    f"GET /v1{k.caminho_unitario(cad, chave)}", r, (), "", acao_escopo="ler")
+            ids[f"{cad}_id"] = str(UUID(str((r.json or {}).get("id"))))
+        r = self.cliente.consultar_saldo(**ids)
+        if r.status != 200:
+            return self._registrar_resultado("estoque", "unitario_get", "GET /v1/estoque", r, (), "", acao_escopo="ler")
+        itens = (r.json or {}).get("itens")
+        if not isinstance(itens, list) or len(itens) > 1 or (r.json or {}).get("tem_mais"):
+            raise ValueError("A consulta de estoque não identificou um saldo único.")
+        payload, erros = k.para_payload_unitario("estoque", next(l for l in grupo if l["external_id"] == external_id))
+        if erros:
+            raise ValueError("Depósito com formato inválido.")
+        payload.update(ativo=True, saldo=foto["saldo"])
+        if not itens:
+            r = self.cliente.criar_unitario("estoque", payload)
+            return self._registrar_resultado("estoque", "unitario_post", "POST /v1/estoque", r, (200, 201), "criado", novas=1)
+        item = itens[0]
+        if not isinstance(item, dict) or any(item.get(k_id) != valor for k_id, valor in ids.items()):
+            raise ValueError("Saldo de estoque não corresponde à filial e ao produto.")
+        saldo_id = UUID(str(item.get("id")))
+        campos = ("saldo", "ativo", "previsao_chegada_em", "oc_numero", "oc_quantidade_escala4")
+        r = self.cliente.atualizar_saldo(saldo_id, {c: payload[c] for c in campos if c in payload})
+        return self._registrar_resultado("estoque", "unitario_patch", f"PATCH /v1/estoque/{saldo_id}",
+                                         r, (200,), "atualizado", atualizadas=1)
+
     def criar(
         self,
         cadastro: str,
         linha: dict[str, str],
     ) -> tuple[bool, Resposta | None, ErroAmigavel | None, list[str]]:
+        if cadastro == "estoque":
+            return (*self._enviar_saldo(linha["external_id"]), [])
         payload, erros = k.para_payload_unitario(cadastro, linha)
         if erros:
             return False, None, None, erros
@@ -867,6 +930,8 @@ class OperadorUnitario:
         linha: dict[str, str],
         campos_alterados: set[str] | list[str] | tuple[str, ...],
     ) -> tuple[bool, Resposta | None, ErroAmigavel | None, list[str]]:
+        if cadastro == "estoque":
+            return (*self._enviar_saldo(external_id), [])
         payload, erros = k.para_payload_unitario(cadastro, linha, campos_alterados=campos_alterados)
         if erros:
             return False, None, None, erros
@@ -880,6 +945,8 @@ class OperadorUnitario:
         cadastro: str,
         linha: dict[str, str],
     ) -> tuple[bool, Resposta | None, ErroAmigavel | None, list[str]]:
+        if cadastro == "estoque":
+            return (*self._enviar_saldo(linha["external_id"]), [])
         payload, erros = k.para_payload_unitario(cadastro, linha)
         if erros:
             return False, None, None, erros
@@ -898,6 +965,8 @@ class OperadorUnitario:
         cadastro: str,
         external_id: str,
     ) -> tuple[bool, Resposta, ErroAmigavel | None]:
+        if cadastro == "estoque":
+            return self._enviar_saldo(external_id)
         endpoint = f"DELETE /v1{k.caminho_unitario(cadastro, external_id)}"
         r = self.cliente.inativar_unitario(cadastro, external_id)
         return self._registrar_resultado(cadastro, "unitario_delete", endpoint, r, (200, 204), "inativado (lógico)", atualizadas=1)
@@ -1024,21 +1093,10 @@ class Sincronizador:
                 regs, invalidas = [], 0
                 if cad == "estoque":
                     for grupo in grupos_estoque[:k.LIMITE_REGISTROS_LOTE]:
-                        depositos = []
-                        for linha in grupo:
-                            reg, erros = k.para_registro(cad, linha)
-                            if erros or not isfinite(reg["saldo"]):
-                                invalidas += 1
-                            else:
-                                depositos.append(reg)
-                        if len(depositos) == len(grupo):
-                            # O ERP grava a foto do saldo agregado, inclusive quando cai a zero.
-                            # A última linha do grupo mantém o cursor já conhecido pelo servidor.
-                            saldo = float(sum(Decimal(str(d["saldo"])) for d in depositos if d["ativo"]))
-                            if isfinite(saldo):
-                                regs.append({**depositos[-1], "saldo": saldo, "ativo": True})
-                            else:
-                                invalidas += 1
+                        try:
+                            regs.append(_foto_estoque(grupo))
+                        except ValueError:
+                            invalidas += 1
                 else:
                     for ln in linhas:
                         reg, erros = k.para_registro(cad, ln)

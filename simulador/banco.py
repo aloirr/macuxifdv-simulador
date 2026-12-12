@@ -408,6 +408,15 @@ class Banco:
                                     (cursor["alterado_em"], cursor["alterado_em"], cursor["external_id"])).fetchone()[0]
         return self.contar(cad)
 
+    def grupo_do_deposito(self, external_id: str) -> list[dict]:
+        """Mesma foto da carga para uma única chave de filial e produto."""
+        return [dict(linha) for linha in self.con.execute(
+            """SELECT e.* FROM estoque e JOIN estoque alvo ON alvo.external_id = ?
+                 AND trim(e.filial_external_id) = trim(alvo.filial_external_id)
+                 AND trim(e.produto_external_id) = trim(alvo.produto_external_id)
+               ORDER BY e.alterado_em, e.external_id""", (external_id,)
+        )]
+
     def grupos_estoque(self, cursor: dict | None) -> list[list[dict]]:
         """Agrupa a foto local por filial e produto, na ordem do último depósito alterado."""
         grupos: dict[tuple[str, str], list[dict]] = {}
