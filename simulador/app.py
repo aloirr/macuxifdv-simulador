@@ -2029,7 +2029,9 @@ class App(tk.Tk):
                 with Banco(caminho_banco, inicializar=False) as banco_bg:
                     op = OperadorUnitario(banco_bg, cli, ao_erro_403=self._enfileirar_403)
                     ok, resp, err, erros_fmt = op.criar(cad, dados)
-                if erros_fmt:
+                if cad == "estoque" and ok and resp:
+                    self._publicar_evento(f"Estoque: saldo atualizado no ERP (HTTP {resp.status}).")
+                elif erros_fmt:
                     self._publicar_evento(("log_erro", f"POST {k.ROTULOS[cad]}: formato inválido ({'; '.join(erros_fmt)})."))
                 elif ok and resp:
                     self._publicar_evento(f"POST {k.ROTULOS[cad]}: {dados['external_id']} criado (HTTP {resp.status}).")
@@ -2133,10 +2135,12 @@ class App(tk.Tk):
                             with Banco(caminho_banco, inicializar=False) as banco_bg:
                                 op = OperadorUnitario(banco_bg, cli, ao_erro_403=self._enfileirar_403)
                                 ok, resp, err = op.inativar(chave, ln["external_id"])
-                            if ok:
+                            if chave == "estoque" and ok:
+                                self._publicar_evento(f"Estoque: saldo atualizado no ERP (HTTP {resp.status}).")
+                            elif ok:
                                 self._publicar_evento(f"DELETE {k.ROTULOS[chave]}: {ln['external_id']} inativado no ERP (HTTP {resp.status}).")
                             elif err:
-                                self._publicar_evento(("log_erro", f"DELETE {k.ROTULOS[chave]}: {err.mensagem}"))
+                                self._publicar_evento(("log_erro", f"{k.ROTULOS[chave]}: {err.mensagem}"))
                         except (ErroRede, ErroModoApi, ValueError) as e:
                             self._publicar_evento(("log_erro", str(e)))
                     self._em_fundo(rodar_del)
