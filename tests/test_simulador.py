@@ -2692,3 +2692,30 @@ def test_v1_0_21_workflow_gera_pacote_unico_exe_e_python():
     assert "pacote/bibliotecas" in yml
     assert "pacote/simulador" in yml
     assert "pacote/mockup-data" in yml
+
+def test_leia_me_citando_versao_bate_com_versao_simulador():
+    """Achado 1A-02: LEIA-ME.md não pode exibir versão defasada frente a VERSAO_SIMULADOR."""
+    import re
+    from pathlib import Path
+    from simulador.api import VERSAO_SIMULADOR
+
+    leia = (Path(__file__).resolve().parent.parent / "LEIA-ME.md").read_text(encoding="utf-8")
+    m = re.search(r"v(\d+\.\d+\.\d+)", leia.splitlines()[0])
+    assert m is not None
+    assert m.group(1) == VERSAO_SIMULADOR
+
+
+def test_mockup_produto_sem_referencia_compacta_vazia():
+    """Achado A-2C-08: toda referencia_1..3 preenchida na massa precisa ter caractere alfanumérico."""
+    import csv, re, unicodedata
+    from pathlib import Path
+
+    arq = Path(__file__).resolve().parent.parent / "mockup-data" / "produto.csv"
+    with arq.open("r", encoding="utf-8-sig", newline="") as f:
+        for idx, row in enumerate(csv.DictReader(f, delimiter=";"), start=2):
+            for col in ("referencia_1", "referencia_2", "referencia_3"):
+                val = (row.get(col) or "").strip()
+                if not val:
+                    continue
+                compacto = re.sub(r"[^A-Z0-9]+", "", unicodedata.normalize("NFKD", val).encode("ascii", "ignore").decode().upper())
+                assert compacto, f"linha {idx} {row.get('external_id')} {col}={val!r} gera codigo_compacto vazio"

@@ -23,6 +23,8 @@ Tudo em **português do Brasil**: respostas, commits, docs e textos de tela. Hor
 ```bash
 pip install -r requirements.txt pytest
 python -m pytest -q tests
+# Em Linux sem servidor X (evita pular tests/test_tela.py):
+xvfb-run -a python -m pytest -q tests
 python iniciar.py
 ```
 

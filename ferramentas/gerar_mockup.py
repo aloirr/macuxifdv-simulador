@@ -125,7 +125,7 @@ def parse_referencias(texto) -> list[tuple[str, str]]:
     for item in re.split(r"[,;]", t):
         marca, sep, codigo = item.partition(":")
         marca, codigo = marca.strip(), codigo.split(" / ")[0].strip()
-        if sep and marca and codigo and len(codigo) <= 30 and len(marca) <= 60 and (marca, codigo) not in pares:
+        if sep and marca and codigo and re.search(r"[A-Za-z0-9]", unicodedata.normalize("NFKD", codigo).encode("ascii", "ignore").decode()) and len(codigo) <= 30 and len(marca) <= 60 and (marca, codigo) not in pares:
             pares.append((marca, codigo))
     return pares[:k.MAX_REFERENCIAS]
 
