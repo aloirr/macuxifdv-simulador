@@ -1,1 +1,1 @@
-"""Macuxi FDV · Simulador do banco do cliente."""
+"""Macuxi ERP · Simulador do banco do cliente."""

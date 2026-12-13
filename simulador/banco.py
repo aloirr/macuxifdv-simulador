@@ -849,7 +849,7 @@ def formatar_historico_txt(
     total = len(itens)
     total_erros = sum(1 for item in itens if _registro_tem_erro(item))
     rot_op = rotulos_operacao or {}
-    rot_cad = rotulos_cadastro or {**k.ROTULOS_RECURSOS_REST, **k.ROTULOS}
+    rot_cad = rotulos_cadastro or {**k.ROTULOS_RECURSOS_REST, **k.ROTULOS_TABELAS_RETORNO, **k.ROTULOS}
     segredos = tuple(chaves_sensiveis)
 
     de_txt = (filtro_data_de or "").strip() or "(sem limite)"
@@ -858,7 +858,7 @@ def formatar_historico_txt(
 
     linhas: list[str] = [
         "================================================================================",
-        "Macuxi FDV · Simulador do banco do cliente — Exportação do Histórico",
+        "Macuxi ERP · Simulador do banco do cliente — Exportação do Histórico",
         "================================================================================",
         f"Versão do simulador : {versao_simulador}",
         f"Gerado em           : {agora_txt}",

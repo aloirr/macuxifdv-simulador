@@ -617,3 +617,195 @@ def test_recebimento_em_andamento_fica_no_perfil_que_iniciou(tmp_path, monkeypat
     finally:
         janela.banco.close()
         janela.destroy()
+
+
+def test_v6_mrk_3c_01_assinatura_macuxi_erp_e_compatibilidade_appdata(app):
+    from simulador import config
+    from simulador.api import VERSAO_SIMULADOR
+    from simulador.app import AZUL_NOITE
+
+    assert VERSAO_SIMULADOR == "1.0.24"
+    assert app.title() == f"Macuxi ERP · Simulador v{VERSAO_SIMULADOR}"
+    assert "Macuxi FDV" not in app.title()
+    assert str(app.faixa_cabecalho_marca.cget("bg")).upper() == AZUL_NOITE
+    assert app._img_logo_macuxi_erp is not None
+    assert app._img_logo_macuxi_erp.width() == 130
+    assert app._img_logo_macuxi_erp.height() == 28
+    assert str(app.lbl_marca_titulo.cget("text")) == "Macuxi ERP · Simulador"
+    assert str(app.lbl_marca_subtitulo.cget("text")) == "Simulador · Banco local do cliente"
+    # Compatibilidade de pasta e cofre existentes mantida intacta
+    assert config.pasta_dados().name == "MacuxiFDV-Simulador"
+    assert config.SERVICO_COFRE == "MacuxiFDV-Simulador"
+
+
+def test_v6_ux_3c_04_campos_obrigatorios_rodape_desabilitado_colunas_e_contraste(app, tmp_path):
+    from pathlib import Path
+    from tkinter import ttk
+    from simulador import app as mod_app
+
+    s = ttk.Style(app)
+
+    # 1) Campos obrigatórios na aba Empresa: fundo #FFF8EB, borda #A47838, asterisco #A8261B
+    assert len(app._campos_obrigatorios_empresa) == 4
+    for ent in app._campos_obrigatorios_empresa:
+        estilo_ent = str(ent.cget("style"))
+        assert estilo_ent in ("Obrigatorio.TEntry", "ObrigatorioMono.TEntry")
+        assert str(s.lookup(estilo_ent, "fieldbackground")).upper() == mod_app.CAMPO_OBRIG_BG
+        assert str(s.lookup(estilo_ent, "bordercolor")).upper() == mod_app.CAMPO_OBRIG_BORDA
+    assert len(app._asteriscos_obrigatorios_empresa) == 4
+    for ast in app._asteriscos_obrigatorios_empresa:
+        assert str(ast.cget("text")) == "*"
+        assert str(ast.cget("fg")).upper() == mod_app.VERMELHO
+
+    # 2) Botões desabilitados legíveis (#EDF0F4 / #CBD5E1 / #475569)
+    for estilo_bt in ("TButton", "Primary.TButton", "Danger.TButton"):
+        mapa_bg = dict(s.map(estilo_bt, "background"))
+        mapa_fg = dict(s.map(estilo_bt, "foreground"))
+        mapa_bd = dict(s.map(estilo_bt, "bordercolor"))
+        assert str(mapa_bg["disabled"]).upper() == mod_app.DESAB_BG
+        assert str(mapa_fg["disabled"]).upper() == mod_app.DESAB_TEXTO
+        assert str(mapa_bd["disabled"]).upper() == mod_app.DESAB_BORDA
+    assert app.bt_parar.instate(("disabled",))
+
+    # 3) Botões agrupados juntos no rodapé (sem divisão para extremidade direita)
+    bts_emp = [w for w in app.rodape_empresa.winfo_children() if isinstance(w, ttk.Button)]
+    assert [str(b.cget("text")) for b in bts_emp] == [
+        "Salvar e conectar",
+        "Carregar pasta CSV…",
+        "Reiniciar sincronização",
+        "Limpar chave",
+    ]
+    assert all(b.pack_info()["side"] == "left" for b in bts_emp)
+
+    bts_ep_vis = [
+        w for w in app.rodape_ep.winfo_children()
+        if isinstance(w, ttk.Button) and w.winfo_manager() == "pack"
+    ]
+    assert all(b.pack_info()["side"] == "left" for b in bts_ep_vis)
+    assert str(bts_ep_vis[0].cget("text")) == "Enviar tudo"
+    assert str(bts_ep_vis[-1].cget("text")) == "Parar"
+
+    # 4) Larguras mínimas das tabelas em Endpoints (sem truncamento em 1366 px)
+    assert int(app.grade_ep.column("metodo", "minwidth")) >= 64
+    assert int(app.grade_ep.column("caminho", "minwidth")) >= 170
+    assert int(app.grade_ep.column("http", "minwidth")) >= 48
+    assert int(app.grade_ep.column("status", "minwidth")) >= 96
+    assert int(app.hist.column("em", "minwidth")) >= 112
+    assert int(app.hist.column("operacao", "minwidth")) >= 88
+    assert int(app.hist.column("recurso_rest", "minwidth")) >= 156
+    assert int(app.hist.column("http_status", "minwidth")) >= 48
+    assert int(app.hist.column("com_erro", "minwidth")) >= 48
+
+    # 5) Seleção em tabelas com contraste >= 7:1 (#7FD1A8 / #FFFFFF sobre #1E3350)
+    assert dict(s.map("Treeview", "background"))["selected"].upper() == mod_app.AZUL_NOITE
+    assert dict(s.map("Treeview", "foreground"))["selected"].upper() == mod_app.BRANCO
+    assert str(app.grade_ep.tag_configure("ok_sel", "foreground")).upper() == mod_app.SELECAO_OK_FG
+    assert str(app.grade_ep.tag_configure("erro_sel", "foreground")).upper() == mod_app.BRANCO
+    app._limpar_filtros_endpoints()
+    app._atualizar_status_permissoes({
+        "permissoes": [{"endpoint": "/v1/produtos", "tipo": "Cadastro", "liberado": True, "situacao": "200 OK · Liberado"}],
+        "erros_403": [],
+    })
+    app.grade_ep.selection_set("GET /v1/produtos")
+    app._atualizar_tags_selecao_treeview(app.grade_ep)
+    assert "ok_sel" in app.grade_ep.item("GET /v1/produtos", "tags")
+    app.grade_ep.selection_set("GET /v1/filiais")
+    app._atualizar_tags_selecao_treeview(app.grade_ep)
+    assert "ok" in app.grade_ep.item("GET /v1/produtos", "tags")
+    app._limpar_resultados_endpoints()
+
+    # 6) Popup Conferência CSV: botões juntos, colunas sem truncamento e sem colunas vazias quando OK
+    pasta_oficial = Path(__file__).resolve().parent.parent / "mockup-data"
+    pasta_ok = tmp_path / "v6-csv-ok"
+    pasta_ok.mkdir()
+    pasta_err = tmp_path / "v6-csv-err"
+    pasta_err.mkdir()
+    for arq in pasta_oficial.glob("*.csv"):
+        trecho = "\n".join(arq.read_text(encoding="utf-8-sig").splitlines()[:10]) + "\n"
+        (pasta_ok / arq.name).write_text(trecho, encoding="utf-8")
+        if arq.name != "cliente.csv":
+            (pasta_err / arq.name).write_text(trecho, encoding="utf-8")
+
+    jan_ok = app._carregar_pasta_csv(pasta_forcada=pasta_ok)
+    try:
+        bts_csv = [w for w in jan_ok._rodape_csv.winfo_children() if isinstance(w, ttk.Button)]
+        assert [str(b.cget("text")) for b in bts_csv] == [
+            "Confirmar e ir para Endpoints",
+            "Escolher outra pasta…",
+            "Fechar",
+        ]
+        assert all(b.pack_info()["side"] == "left" for b in bts_csv)
+        assert tuple(jan_ok._grade_csv["columns"]) == ("arquivo", "rotulo", "status", "linhas")
+        assert int(jan_ok._grade_csv.column("arquivo", "minwidth")) >= 190
+        assert int(jan_ok._grade_csv.column("rotulo", "minwidth")) >= 185
+    finally:
+        if jan_ok and jan_ok.winfo_exists():
+            jan_ok.destroy()
+
+    jan_err = app._carregar_pasta_csv(pasta_forcada=pasta_err)
+    try:
+        assert "detalhe" in tuple(jan_err._grade_csv["columns"])
+        assert int(jan_err._grade_csv.column("arquivo", "minwidth")) >= 180
+        assert jan_err._bt_confirmar.instate(("disabled",))
+    finally:
+        if jan_err and jan_err.winfo_exists():
+            jan_err.destroy()
+
+
+def test_v6_rd_3c_04_zero_nomes_sql_crus_nas_tabelas_e_formulario(app):
+    from tkinter import ttk
+    from simulador import contrato as k
+
+    app.banco.gravar_recebidos("pedidos_erp", [
+        {
+            "id": "ped-v6-1",
+            "external_id": "0101001-900012",
+            "numero_erp": "900012",
+            "cliente_external_id": "000015-01",
+            "filial_external_id": "0101001",
+            "status": "aprovado",
+            "total_cents": 248000,
+            "updated_at": "2026-12-12T17:51:34.000Z",
+        },
+    ])
+    app._alternar_painel_dir("dados")
+
+    # Confere pedidos recebidos: cabeçalhos amigáveis idênticos à V6 e total formatado em R$
+    _selecionar_endpoint_por_recurso(app, "pedidos")
+    cabs_ped = [str(app.grade_dados.heading(c, "text")) for c in app.grade_dados["columns"]]
+    assert "Código externo" in cabs_ped
+    assert "Nº pedido ERP" in cabs_ped
+    assert "Cód. cliente" in cabs_ped
+    assert "Cód. filial" in cabs_ped
+    assert "Situação" in cabs_ped
+    assert "Total" in cabs_ped
+    assert all("_" not in h for h in cabs_ped)
+    vals_ped = app.grade_dados.item("ped-v6-1", "values")
+    idx_total = list(app.grade_dados["columns"]).index("total_cents")
+    assert vals_ped[idx_total] == "R$ 2.480,00"
+
+    # Confere TODOS os 8 cadastros locais + 4 retornos do ERP: zero nome SQL cru com "_" nos cabeçalhos
+    for rec in (*k.RECURSOS_CADASTROS_REST, "pedidos", "pre-cadastros", "notas-fiscais", "titulos"):
+        _selecionar_endpoint_por_recurso(app, rec)
+        cabs = [str(app.grade_dados.heading(c, "text")) for c in app.grade_dados["columns"]]
+        assert cabs, f"sem colunas para {rec}"
+        for h in cabs:
+            assert "_" not in h, f"Cabeçalho SQL cru encontrado em {rec}: {h!r}"
+        titulo_painel = str(app.painel_dir.cget("text"))
+        for tabela_crua in ("pedidos_erp", "pre_cadastros_erp", "notas_fiscais_erp", "titulos_erp", "forma_pagamento", "prazo_pagamento"):
+            assert tabela_crua not in titulo_painel
+
+    # Formulário: campos obrigatórios destacados e zero rótulo SQL cru com "_"
+    app._formulario("filial", {"external_id": "F-V6", "codigo": "9901", "nome": "Filial V6"}, novo=True)
+    jan = _janela_do_formulario(app)
+    try:
+        corpo = jan.winfo_children()[0]
+        entries_obrig = [w for w in corpo.winfo_children() if isinstance(w, ttk.Entry) and str(w.cget("style")) == "Obrigatorio.TEntry"]
+        assert len(entries_obrig) >= 3  # external_id, codigo, nome
+        for w in corpo.winfo_children():
+            if isinstance(w, ttk.Label):
+                assert "_" not in str(w.cget("text"))
+    finally:
+        if jan.winfo_exists():
+            jan.destroy()
+

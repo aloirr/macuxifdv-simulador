@@ -1,4 +1,4 @@
-"""Ativo oficial rasterizado do símbolo negativo Macuxi (macuxi-simbolo-negativo.svg, Manual da Marca v1)."""
+"""Ativos oficiais rasterizados da marca Macuxi ERP (Manual da Marca v1)."""
 from __future__ import annotations
 
 MACUXI_SIMBOLO_NEGATIVO_PNG_B64 = (
@@ -9,4 +9,36 @@ MACUXI_SIMBOLO_NEGATIVO_PNG_B64 = (
     "eYQecizmKehUlaYAfYzKnCoheehjROa0DAjJJ0WINCMtzaq5URs43LD1ZoesR8ahn7GgQyZkCvopBh2/SsNlWWGzi/9hmctz"
     "1HhJGRLhc/h95hdkSEQzq5yZPTIs4kcMEkLkO2tcWFyaHNthmBP1zuOcNN07/krF/9e4MI+bmGb9BAAA///ltkW3AAAABklE"
     "QVQDAP+WtF6dg76SAAAAAElFTkSuQmCC"
+)
+
+# Assinatura horizontal oficial Macuxi ERP negativa sobre Azul noite #1E3350 (130x28 px)
+MACUXI_ERP_LOGO_NEGATIVO_PNG_B64 = (
+    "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"
+    "SURBVAMAk6YuOglp1GgAAAAASUVORK5CYII="
 )

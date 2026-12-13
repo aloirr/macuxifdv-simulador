@@ -2719,3 +2719,66 @@ def test_mockup_produto_sem_referencia_compacta_vazia():
                     continue
                 compacto = re.sub(r"[^A-Z0-9]+", "", unicodedata.normalize("NFKD", val).encode("ascii", "ignore").decode().upper())
                 assert compacto, f"linha {idx} {row.get('external_id')} {col}={val!r} gera codigo_compacto vazio"
+
+
+def test_v6_mrk_3c_01_e_rd_3c_04_assinatura_erp_rotulos_amigaveis_e_moeda():
+    """Onda 2 (V6): assinatura Macuxi ERP, ativo PNG oficial, zero nome SQL cru em rótulos/TXT e moeda formatada."""
+    import base64
+    import struct
+    from pathlib import Path
+    import simulador
+    from simulador import contrato as k
+    from simulador.api import VERSAO_SIMULADOR
+    from simulador.banco import Banco, formatar_historico_txt
+    from simulador.marca import MACUXI_ERP_LOGO_NEGATIVO_PNG_B64
+
+    # Regra 6: VERSAO_SIMULADOR preservada
+    assert VERSAO_SIMULADOR == "1.0.24"
+
+    # MRK-3C-01: assinatura Macuxi ERP no pacote, LEIA-ME e exportação TXT
+    assert "Macuxi ERP · Simulador" in (simulador.__doc__ or "")
+    assert "Macuxi FDV" not in (simulador.__doc__ or "")
+    leia_titulo = (Path(__file__).resolve().parent.parent / "LEIA-ME.md").read_text(encoding="utf-8").splitlines()[0]
+    assert leia_titulo.startswith("# Macuxi ERP · Simulador")
+    assert "Macuxi FDV" not in leia_titulo
+
+    # Ativo rasterizado oficial Macuxi ERP (PNG 130x28 válido)
+    png_bytes = base64.b64decode(MACUXI_ERP_LOGO_NEGATIVO_PNG_B64)
+    assert png_bytes[:8] == b"\x89PNG\r\n\x1a\n"
+    w, h = struct.unpack(">II", png_bytes[16:24])
+    assert (w, h) == (130, 28)
+
+    # RD-3C-04: rótulos amigáveis sem "_" em todas as colunas locais e de retorno
+    for cad in k.ORDEM:
+        for col in k.colunas(cad):
+            rot = k.rotulo_coluna(col)
+            assert rot and "_" not in rot, f"Rótulo SQL cru em {cad}.{col}: {rot!r}"
+    for tab, cols in k.COLUNAS_RETORNO.items():
+        assert tab in k.ROTULOS_TABELAS_RETORNO
+        assert "_" not in k.ROTULOS_TABELAS_RETORNO[tab]
+        for col in cols:
+            rot = k.rotulo_coluna(col)
+            assert rot and "_" not in rot, f"Rótulo SQL cru em {tab}.{col}: {rot!r}"
+
+    assert k.valor_exibido("total_cents", 248000) == "R$ 2.480,00"
+    assert k.valor_exibido("total_cents", 92169) == "R$ 921,69"
+    assert k.valor_exibido("preco_cents", "2899") == "R$ 28,99"
+
+    # Exportação TXT usa assinatura Macuxi ERP e nunca vaza nomes de tabelas SQLite crus
+    banco = Banco(":memory:")
+    banco.registrar_operacao_rest(
+        cadastro="pedidos_erp",
+        operacao="recebimento_get",
+        recurso_rest="GET /v1/pedidos",
+        status="recebido",
+        http_status=200,
+        lote_id="rec-v6-1",
+        recebidas=2,
+    )
+    txt = formatar_historico_txt(banco.historico(limite=5), versao_simulador=VERSAO_SIMULADOR)
+    banco.close()
+    assert "Macuxi ERP · Simulador do banco do cliente — Exportação do Histórico" in txt
+    assert "Macuxi FDV" not in txt
+    assert "Pedidos (ERP)" in txt
+    assert "pedidos_erp" not in txt
+
