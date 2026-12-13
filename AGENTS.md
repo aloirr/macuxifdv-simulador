@@ -37,3 +37,13 @@ python iniciar.py
 6. **Versão e Release:** quando o `VERSAO_SIMULADOR` (em `simulador/api.py`) muda e chega ao `main`, a automação cria a tag `vX.Y.Z` e a Release com o `.zip`. Suba a versão só quando a mudança for para o usuário baixar. O portal `Plataforma › Repositórios de programas` do Macuxi ERP (`aloirr/macuxierp`) sincroniza automaticamente a tag da última Release (`releases/latest`); ao subir `VERSAO_SIMULADOR` com mudança de descrição ou escopo, atualize também o seed/fallback em `plataforma.programa_repositorio` no ERP.
 7. **Testes antes do PR:** `python -m pytest -q tests` verde. Mudança de tela vai antes como simulação (prints) para aprovação do Alexandre.
 8. **Git:** só por branch e PR; nada direto no `main`; sem force push.
+
+## Regra fixa de integração contínua · 13/12/2026
+
+Alexandre definiu este padrão para os projetos atuais e novos do ecossistema Macuxi e BAP.
+
+- Medir o tempo total, a fila e as etapas mais lentas antes e depois da mudança. Comparar execuções verdes de escopo equivalente. Registrar os tempos reais e distinguir estimativas.
+- Executar etapas independentes em paralelo quando houver ganho. Dividir suítes longas por duração, mantendo testes que compartilham estado no mesmo grupo. Isolar bancos, diretórios e artefatos. Respeitar a memória, a capacidade dos executores e o orçamento.
+- Preservar escopo, testes, Guardiões, revisões e aprovações. Comprovar que a divisão cobre cada caso uma única vez, inclusive testes novos. Manter a verificação final obrigatória e bloquear falha, cancelamento ou ausência de qualquer etapa exigida para o escopo.
+- Cancelar somente execuções superadas do mesmo PR. Separar chaves de cache por ferramenta e grupo. Não reutilizar credenciais, dados de clientes ou resultados de outra revisão como evidência.
+- Manter publicação, migrações e deploy sob as autorizações próprias. Ao iniciar um projeto, incluir estas regras nas instruções do repositório e validar o CI no primeiro PR.
