@@ -86,6 +86,10 @@ TABELA_PARA_RECURSO_RETORNO: dict[str, str] = {
     str(info["tabela"]): recurso for recurso, info in RECURSOS_RETORNO_ERP.items()
 }
 
+ROTULOS_TABELAS_RETORNO: dict[str, str] = {
+    str(info["tabela"]): str(info["rotulo"]) for info in RECURSOS_RETORNO_ERP.values()
+}
+
 ROTULOS_RECURSOS_REST: dict[str, str] = {
     "filiais": "Filiais",
     "vendedores": "Vendedores",
@@ -236,6 +240,160 @@ CAMPOS: dict[str, list[Campo]] = {
 }
 COMUNS = ["external_id", "ativo", "alterado_em"]
 COLUNAS_DATA_HORA = {"alterado_em", "atualizado_em", "emitida_em", "deletado_em"}
+COLUNAS_MOEDA = {
+    "total_cents",
+    "valor_total_cents",
+    "valor_cents",
+    "saldo_cents",
+    "preco_cents",
+    "limite_credito_cents",
+    "credito_disponivel_cents",
+    "credito_devolucao_cents",
+    "minimo_cif_cents",
+    "minimo_faturamento_cents",
+    "valor_minimo_cents",
+}
+
+_ROTULOS_TIPO_ENDERECO = {
+    "principal": "End. principal",
+    "cobranca": "End. cobrança",
+    "entrega": "End. entrega",
+}
+_ROTULOS_SUBCAMPO_ENDERECO = {
+    "codigo_uf": "Cód. UF",
+    "uf": "UF",
+    "codigo_municipio": "Cód. município",
+    "municipio": "Município",
+    "bairro": "Bairro",
+    "cep": "CEP",
+    "logradouro": "Logradouro",
+    "numero": "Número",
+    "complemento": "Complemento",
+}
+
+ROTULOS_COLUNAS: dict[str, str] = {
+    "id": "ID",
+    "external_id": "Código externo",
+    "ativo": "Ativo",
+    "alterado_em": "Alterado em",
+    "atualizado_em": "Atualizado em",
+    "deletado_em": "Excluído em",
+    "emitida_em": "Emitida em",
+    "codigo": "Código",
+    "nome": "Nome",
+    "razao_social": "Razão social",
+    "nome_fantasia": "Nome fantasia",
+    "cnpj": "CNPJ",
+    "documento": "CPF/CNPJ",
+    "documento_mascarado": "CPF/CNPJ",
+    "inscricao_estadual": "Inscrição estadual",
+    "inscricao_suframa": "Inscrição SUFRAMA",
+    "crt": "CRT",
+    "logradouro": "Logradouro",
+    "numero": "Número",
+    "complemento": "Complemento",
+    "bairro": "Bairro",
+    "cep": "CEP",
+    "cidade": "Cidade",
+    "uf": "UF",
+    "telefone": "Telefone",
+    "email": "E-mail",
+    "regime_pis_cofins": "Regime PIS/COFINS",
+    "minimo_cif_cents": "Mínimo CIF",
+    "minimo_faturamento_cents": "Mínimo faturamento",
+    "modalidade_frete_padrao": "Frete padrão",
+    "filial_external_id": "Cód. filial",
+    "vendedor_external_id": "Cód. vendedor",
+    "cliente_external_id": "Cód. cliente",
+    "forma_external_id": "Cód. forma",
+    "parcelas_dias": "Parcelas (dias)",
+    "descricao": "Descrição",
+    "valor_minimo_cents": "Valor mínimo",
+    "sku": "SKU",
+    "unidade": "Unidade",
+    "ean": "EAN",
+    "caixa_master_unidade": "Unid. caixa master",
+    "caixa_master_quantidade": "Qtd. caixa master",
+    "caixa_master_ean": "EAN caixa master",
+    "marca": "Marca",
+    "ncm": "NCM",
+    "cest": "CEST",
+    "arvore_catalogo": "Árvore do catálogo",
+    "categoria": "Categoria",
+    "marca_codigo": "Cód. marca",
+    "aplicacao": "Aplicação",
+    "referencia_1": "Referência 1",
+    "referencia_2": "Referência 2",
+    "referencia_3": "Referência 3",
+    "marca_referencia_1": "Marca ref. 1",
+    "marca_referencia_2": "Marca ref. 2",
+    "marca_referencia_3": "Marca ref. 3",
+    "oferece_junto": "Oferece junto",
+    "desconto_maximo_pct": "Desconto máx. (%)",
+    "etiquetas": "Etiquetas",
+    "similares": "Similares",
+    "tabela_external_id": "Cód. tabela",
+    "tabela_nome": "Tabela de preço",
+    "vigencia_inicio": "Início vigência",
+    "vigencia_fim": "Fim vigência",
+    "produto_external_id": "Cód. produto",
+    "preco_cents": "Preço",
+    "deposito_external_id": "Cód. depósito",
+    "deposito_nome": "Depósito",
+    "saldo": "Saldo",
+    "previsao_chegada_em": "Previsão chegada",
+    "oc_numero": "Nº OC",
+    "oc_quantidade_escala4": "Qtd. OC",
+    "tabela_preco_external_id": "Cód. tabela preço",
+    "limite_credito_cents": "Limite de crédito",
+    "credito_disponivel_cents": "Crédito disponível",
+    "credito_devolucao_cents": "Crédito devolução",
+    "latitude": "Latitude",
+    "longitude": "Longitude",
+    "observacao": "Observação",
+    "formas_pagamento": "Formas de pagamento",
+    "prazo_medio_max_dias": "Prazo médio máx. (dias)",
+    "restringir_categorias": "Restringir categorias",
+    "categorias_liberadas": "Categorias liberadas",
+    "numero_erp": "Nº pedido ERP",
+    "status": "Situação",
+    "total_cents": "Total",
+    "ambiente": "Ambiente",
+    "motivo_codigo": "Motivo",
+    "pedido_id": "ID pedido",
+    "serie": "Série",
+    "chave": "Chave NF-e",
+    "conta_como_real": "Conta real",
+    "valor_total_cents": "Valor total",
+    "nota_id": "ID nota",
+    "parcela": "Parcela",
+    "total_parcelas": "Total parcelas",
+    "vencimento": "Vencimento",
+    "valor_cents": "Valor",
+    "saldo_cents": "Saldo",
+}
+for _tipo_e, _rot_e in _ROTULOS_TIPO_ENDERECO.items():
+    for _sub_e, _rot_sub in _ROTULOS_SUBCAMPO_ENDERECO.items():
+        ROTULOS_COLUNAS[f"endereco_{_tipo_e}_{_sub_e}"] = f"{_rot_e} · {_rot_sub}"
+
+
+def rotulo_coluna(coluna: str) -> str:
+    """Devolve o rótulo amigável em pt-BR para exibição na interface (zero nome SQL cru)."""
+    if coluna in ROTULOS_COLUNAS:
+        return ROTULOS_COLUNAS[coluna]
+    return coluna.replace("_", " ").strip().capitalize()
+
+
+def formatar_centavos(valor: object) -> str:
+    """Formata um inteiro em centavos no padrão monetário brasileiro (ex.: 248000 -> R$ 2.480,00)."""
+    try:
+        centavos = int(round(float(str(valor).strip().replace(",", "."))))
+    except ValueError:
+        return str(valor)
+    sinal = "-" if centavos < 0 else ""
+    reais, resto = divmod(abs(centavos), 100)
+    reais_fmt = f"{reais:,}".replace(",", ".")
+    return f"{sinal}R$ {reais_fmt},{resto:02d}"
 
 
 def colunas(cadastro: str) -> list[str]:
@@ -313,10 +471,14 @@ def data_hora_local(carimbo: str) -> str:
 
 
 def valor_exibido(coluna: str, valor: object) -> str:
-    """Valor de uma célula da aba Endpoints: carimbos UTC aparecem na hora do computador; o resto, igual."""
+    """Valor de uma célula da aba Endpoints: carimbos UTC na hora local, centavos em R$ e o resto igual."""
     if valor is None or valor == "":
         return ""
-    return data_hora_local(str(valor)) if coluna in COLUNAS_DATA_HORA else str(valor)
+    if coluna in COLUNAS_DATA_HORA:
+        return data_hora_local(str(valor))
+    if coluna in COLUNAS_MOEDA:
+        return formatar_centavos(valor)
+    return str(valor)
 
 
 def _numero(s: str) -> float:
