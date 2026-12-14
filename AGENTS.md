@@ -38,6 +38,14 @@ python iniciar.py
 7. **Testes antes do PR:** `python -m pytest -q tests` verde. Mudança de tela vai antes como simulação (prints) para aprovação do Alexandre.
 8. **Git:** só por branch e PR; nada direto no `main`; sem force push.
 
+## Tudo Local Antes do GitHub · 13/12/2026
+
+Regra fixa do Alexandre para todos os agentes, inclusive Claude, Codex e Google. As revisões cabem a agentes distintos do autor, mesmo quando o projeto não tiver um perfil com o nome da função.
+
+> Tudo Local Antes do GitHub: desenvolver, rodar banco local (Postgres sem Docker), testes, lint, typecheck, build, coord.mjs verificar, revisões independentes (revisor-codigo, corretor-redundancias e, quando houver tela/PDF/e-mail, designer-ux e design-de-marca) e todas as correções 100% localmente antes de abrir PR. Consolidar tudo do mesmo dono na rodada em 1 único PR limpo e subir ao GitHub somente no final (1 commit/push final por PR já revisado e verde localmente), exclusivamente para o CI final obrigatório (ci-ok/conferir), Guardiões, merge e deploy sob as autorizações vigentes. Não usar o GitHub Actions como ambiente de tentativa e erro.
+
+No Simulador, valide o SQLite local e execute os testes de tela com ambiente gráfico. Aplique a verificação de coordenação nos repositórios que oferecem `scripts/coord.mjs`. O CI final deste projeto é `gerar-exe`.
+
 ## Regra fixa de integração contínua · 13/12/2026
 
 Alexandre definiu este padrão para os projetos atuais e novos do ecossistema Macuxi e BAP.
