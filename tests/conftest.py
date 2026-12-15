@@ -1,6 +1,7 @@
 """Ambiente dos testes de interface do simulador."""
 import os
 import shutil
+import sys
 from pathlib import Path
 
 import pytest
@@ -8,18 +9,23 @@ import pytest
 
 @pytest.fixture(scope="session")
 def biblioteca_tk(tmp_path_factory):
-    """No Windows o PyInstaller empacota os mesmos scripts do Tk em paralelo."""
+    """O empacotamento e as janelas de teste usam cópias separadas de Tcl e Tk."""
     if os.name != "nt":
         yield None
         return
     import tkinter as tk
 
-    tcl = Path(str(tk.Tcl().call("info", "library")))
-    origem = Path(os.environ.get("TK_LIBRARY") or tcl.with_name(f"tk{tk.TkVersion}"))
-    copia = shutil.copytree(origem, tmp_path_factory.mktemp("biblioteca") / origem.name)
+    # No CPython para Windows, até tk.Tcl() já abriria o init.tcl da instalação.
+    base = Path(sys.base_prefix) / "tcl"
+    origem_tcl = Path(os.environ.get("TCL_LIBRARY") or base / f"tcl{tk.TclVersion}")
+    origem_tk = Path(os.environ.get("TK_LIBRARY") or base / f"tk{tk.TkVersion}")
+    pasta = tmp_path_factory.mktemp("bibliotecas")
+    copia_tcl = shutil.copytree(origem_tcl, pasta / f"tcl{tk.TclVersion}")
+    copia_tk = shutil.copytree(origem_tk, pasta / f"tk{tk.TkVersion}")
     with pytest.MonkeyPatch.context() as ambiente:
-        ambiente.setenv("TK_LIBRARY", copia.as_posix())
-        yield copia
+        ambiente.setenv("TCL_LIBRARY", copia_tcl.as_posix())
+        ambiente.setenv("TK_LIBRARY", copia_tk.as_posix())
+        yield copia_tcl, copia_tk
 
 
 @pytest.fixture
@@ -36,7 +42,9 @@ def app(tmp_path, monkeypatch, biblioteca_tk):
     falhas = []
     try:
         if biblioteca_tk:
-            assert biblioteca_tk.samefile(str(janela.tk.getvar("tk_library")))
+            tcl, tk = biblioteca_tk
+            assert tcl.samefile(str(janela.tk.call("info", "library")))
+            assert tk.samefile(str(janela.tk.getvar("tk_library")))
         janela.report_callback_exception = lambda tipo, erro, tb: falhas.append(erro)
         janela.update()
         yield janela
