@@ -1,25 +1,11 @@
-"""Testes da tela enxuta de 2 abas (Empresa, Endpoints com Log e Tempo real) do Macuxi ERP · Simulador v1.0.20."""
+"""Testes da tela enxuta de 2 abas (Empresa, Endpoints com Log e Tempo real) do Macuxi ERP · Simulador."""
 import os
+from time import monotonic
 
 import pytest
 
 tk = pytest.importorskip("tkinter")
-
-
-@pytest.fixture(scope="module")
-def app(tmp_path_factory):
-    if os.name != "nt" and not os.environ.get("DISPLAY"):
-        pytest.skip("sem tela")
-    from simulador.app import App
-
-    with pytest.MonkeyPatch.context() as ambiente:
-        ambiente.setenv("APPDATA", str(tmp_path_factory.mktemp("simulador-tela")))
-        janela_principal = App()
-        try:
-            yield janela_principal
-        finally:
-            janela_principal.destroy()
-            janela_principal.banco.con.close()
+pytestmark = pytest.mark.skipif(os.name != "nt" and not os.environ.get("DISPLAY"), reason="sem tela")
 
 
 def _janela_do_formulario(app):
@@ -54,6 +40,7 @@ def test_tela_monta_com_2_abas_e_percorre_cadastros(app, monkeypatch):
 
     for nome in ("showinfo", "showwarning", "askyesno"):
         monkeypatch.setattr(messagebox, nome, lambda *a, **kw: True)
+    app.empresa.pasta_mockup = ""
     app._importar_pasta()
     for cad in k.ORDEM:
         _selecionar_endpoint_por_recurso(app, k.RECURSO_REST[cad])
@@ -87,16 +74,25 @@ def test_formulario_fiscal_mostra_e_grava_texto(app, monkeypatch, cadastro, rotu
     app._formulario(cadastro, linha, novo=True)
     janela = _janela_do_formulario(app)
     try:
-        app.update_idletasks()
-        corpo = janela.winfo_children()[0]
+        # O Windows entrega o mapeamento da janela fora das tarefas ociosas.
+        gravar = janela.bt_gravar
+        corpo = janela.corpo
+        limite = monotonic() + 2
+        app.update()
+        while not (gravar.winfo_viewable() and corpo.winfo_viewable()) and monotonic() < limite:
+            app.after(10)
+            app.update()
+        assert gravar.winfo_viewable() and corpo.winfo_viewable()
         rotulo = next(w for w in corpo.winfo_children()
                       if isinstance(w, ttk.Label) and str(w.cget("text")) in rotulos)
-        campo_tela = corpo.grid_slaves(row=rotulo.grid_info()["row"], column=int(rotulo.grid_info()["column"]) + 1)[0]
+        campo_tela = janela.entradas[campo]
+        assert int(rotulo.grid_info()["row"]) + 1 == int(campo_tela.grid_info()["row"])
+        assert rotulo.grid_info()["column"] == campo_tela.grid_info()["column"]
         app.setvar(campo_tela.cget("textvariable"), valor)
-        gravar = next(w for w in corpo.winfo_children()
-                      if isinstance(w, ttk.Button) and str(w.cget("text")) == "Gravar")
-        assert gravar.winfo_manager() == "grid"
-        assert int(gravar.grid_info()["row"]) > int(campo_tela.grid_info()["row"])
+        assert gravar.winfo_manager() == "pack"
+        assert gravar.winfo_rooty() > corpo.winfo_rooty()
+        assert janela.tela.winfo_rooty() + janela.tela.winfo_height() <= gravar.winfo_rooty()
+        assert gravar.winfo_rooty() + gravar.winfo_height() <= janela.winfo_rooty() + janela.winfo_height()
         assert not gravar.instate(("disabled",))
         assert janela.winfo_reqheight() <= janela.winfo_screenheight()
         gravar.invoke()
@@ -124,7 +120,8 @@ def test_aba_empresa_opcao_b_empresas_salvas_sem_legado_e_chave_8_chars(app, mon
     assert "subdominio_empresa" not in app.vars
 
     botoes_emp = _textos_botoes(app.aba_empresa)
-    assert "salvar e conectar" in botoes_emp
+    assert "nova empresa" in botoes_emp
+    assert "editar conexão" in botoes_emp
     assert "carregar pasta csv…" in botoes_emp
     assert "reiniciar sincronização" in botoes_emp
     assert "limpar chave" in botoes_emp
@@ -144,7 +141,7 @@ def test_aba_empresa_opcao_b_empresas_salvas_sem_legado_e_chave_8_chars(app, mon
 
     # Um cadastro importado na preparação aparece no primeiro perfil após a confirmação.
     app.banco.gravar("filial", {"external_id": "filial-do-rascunho"})
-    # Aplica resposta puxada do ERP e confirma preenchimento somente leitura + dropdown Empresa salva
+    # Aplica resposta puxada do ERP e confirma preenchimento somente leitura + lista de empresas
     app._aplicar_empresa_erp({
         "ok": True,
         "filiais_erp": 2,
@@ -166,7 +163,7 @@ def test_aba_empresa_opcao_b_empresas_salvas_sem_legado_e_chave_8_chars(app, mon
     assert str(app.lbl_emp_filiais.cget("text")) == "2"
     assert str(app.lbl_dominio_emp.cget("text")) == "@thathyany.macuxifdv.com.br"
     assert len(app.empresa.empresas_salvas) >= 1
-    assert "+ Nova empresa…" in list(app.cb_empresas_salvas["values"])
+    assert app.grade_empresas.selection() == (config.chave_banco_perfil(app.empresa),)
 
     # Nenhum segredo no empresa.json e só 8 chars na tela
     conteudo_json = (config.pasta_dados() / "empresa.json").read_text(encoding="utf-8")
@@ -175,17 +172,22 @@ def test_aba_empresa_opcao_b_empresas_salvas_sem_legado_e_chave_8_chars(app, mon
     assert "mk_live_••••••••" in texto_chave
     assert chave_secreta not in texto_chave
 
-    # Selecionar "+ Nova empresa…" limpa campos somente leitura
-    app.var_empresa_salva.set("+ Nova empresa…")
-    app._ao_selecionar_empresa_salva()
-    assert "Conecte a Chave" in str(app.lbl_emp_razao.cget("text"))
-
-    # Re-selecionar empresa salva restaura os dados
-    primeira = app.cb_empresas_salvas["values"][0]
-    app.var_empresa_salva.set(primeira)
-    app._ao_selecionar_empresa_salva()
-    assert str(app.lbl_emp_razao.cget("text")) == "Thathyany Autopeças Ltda"
-
+    # Nova empresa não troca de perfil nem perde a chave ou o banco antes de confirmar.
+    perfil = config.chave_banco_perfil(app.empresa)
+    app._formulario_empresa(nova=True)
+    ficha = _janela_do_formulario(app)
+    assert ficha.entradas["chave"].get() == ""
+    assert ficha.entradas["chave"].cget("show")
+    assert ficha.bt_gravar.cget("text") == "Abrir rascunho"
+    ficha.variaveis["chave"].set("fictícia")
+    assert ficha.bt_gravar.cget("text") == "Salvar e conectar"
+    ficha.variaveis["chave"].set("")
+    assert ficha.bt_gravar.cget("text") == "Abrir rascunho"
+    assert app.grab_current() is ficha
+    ficha.bt_cancelar.invoke()
+    assert config.chave_banco_perfil(app.empresa) == perfil
+    assert app.grade_empresas.selection() == (perfil,)
+    assert app.banco.obter("filial", "filial-do-rascunho")
     # Restaura estado
     app.var_envio_auto.set(False)
     app.vars["intervalo_min"].set("15")
@@ -211,6 +213,9 @@ def test_popup_check_csv_ok_e_bloqueio_com_erro(app, tmp_path):
     jan_err = app._carregar_pasta_csv(pasta_forcada=pasta_err)
     try:
         assert jan_err is not None
+        assert app.grab_current() is jan_err
+        app._formulario_empresa(nova=False)
+        assert _janela_do_formulario(app) is jan_err
         assert jan_err._relatorio_csv["ok"] is False
         assert jan_err._bt_confirmar.instate(("disabled",))
         assert len(jan_err._grade_csv.get_children()) == 8
@@ -458,7 +463,7 @@ def test_log_unificado_em_endpoints_tempo_real_datas_trava_30_e_exportar_txt(app
 
 
 def test_formulario_cliente_campos_aditivos_e_altura_tela(app, monkeypatch):
-    from tkinter import messagebox, ttk
+    from tkinter import messagebox
 
     def sem_confirmacao(*_args, **_kwargs):
         raise AssertionError("Aviso inesperado ao gravar cliente válido")
@@ -479,10 +484,7 @@ def test_formulario_cliente_campos_aditivos_e_altura_tela(app, monkeypatch):
     try:
         app.update_idletasks()
         assert janela.winfo_reqheight() <= janela.winfo_screenheight()
-        corpo = janela.winfo_children()[0]
-        gravar = next(w for w in corpo.winfo_children()
-                      if isinstance(w, ttk.Button) and str(w.cget("text")) == "Gravar")
-        gravar.invoke()
+        janela.bt_gravar.invoke()
         assert not janela.winfo_exists()
         [gravada] = [r for r in app.banco.linhas("cliente", "CLI-V1020-UI") if r["external_id"] == "CLI-V1020-UI"]
         assert gravada["inscricao_suframa"] == "200123456"
@@ -540,25 +542,24 @@ def test_links_ambiente_saude_aviso_base_legada_e_reiniciar(app, monkeypatch):
     assert "Servidor online · v0.3.82" in str(app.lbl_saude_resumo.cget("text"))
 
     # Reiniciar sincronização limpa cursores/retornos e preserva os 8 cadastros locais
+    app.banco.gravar("produto", {"external_id": "P-REINICIO", "sku": "P-REINICIO", "nome": "Produto local"})
     app.banco.salvar_cursor_recebimento("dest-ui", "pedidos", "2026-12-09T10:00:00.000Z", None, 1)
     assert app.banco.tem_estado_sincronizacao() is True
     qtd_produtos_antes = app.banco.contar("produto")
+    assert qtd_produtos_antes > 0
     app._reiniciar_sincronizacao()
     assert app.banco.tem_estado_sincronizacao() is False
     assert app.banco.contar("produto") == qtd_produtos_antes
     assert app.faixa_saude.winfo_manager() == ""
 
 
-def test_recebimento_em_andamento_fica_no_perfil_que_iniciou(tmp_path, monkeypatch):
+def test_recebimento_em_andamento_fica_no_perfil_que_iniciou(tmp_path, monkeypatch, biblioteca_tk):
     import threading
 
     from simulador import config
     from simulador.api import ClienteApi, Resposta
     from simulador.app import App
     from simulador.banco import EnvioLote
-
-    if os.name != "nt" and not os.environ.get("DISPLAY"):
-        pytest.skip("sem tela")
 
     monkeypatch.setenv("APPDATA", str(tmp_path))
     primeira = config.Empresa(
@@ -578,7 +579,7 @@ def test_recebimento_em_andamento_fica_no_perfil_que_iniciou(tmp_path, monkeypat
         def mudar(conector):
             rotulo = next(rotulo for rotulo, item in janela._mapa_empresas_salvas.items()
                           if item["conector_id"] == conector)
-            janela.var_empresa_salva.set(rotulo)
+            janela.grade_empresas.selection_set(rotulo)
             janela._ao_selecionar_empresa_salva()
 
         def listar(cli, recurso, **_):
@@ -645,17 +646,21 @@ def test_v6_ux_3c_04_campos_obrigatorios_rodape_desabilitado_colunas_e_contraste
 
     s = ttk.Style(app)
 
-    # 1) Campos obrigatórios na aba Empresa: fundo #FFF8EB, borda #A47838, asterisco #A8261B
-    assert len(app._campos_obrigatorios_empresa) == 4
-    for ent in app._campos_obrigatorios_empresa:
-        estilo_ent = str(ent.cget("style"))
-        assert estilo_ent in ("Obrigatorio.TEntry", "ObrigatorioMono.TEntry")
-        assert str(s.lookup(estilo_ent, "fieldbackground")).upper() == mod_app.CAMPO_OBRIG_BG
-        assert str(s.lookup(estilo_ent, "bordercolor")).upper() == mod_app.CAMPO_OBRIG_BORDA
-    assert len(app._asteriscos_obrigatorios_empresa) == 4
-    for ast in app._asteriscos_obrigatorios_empresa:
-        assert str(ast.cget("text")) == "*"
-        assert str(ast.cget("fg")).upper() == mod_app.VERMELHO
+    # 1) Campos obrigatórios nas duas fichas de conexão da aba Empresa
+    for botao in (app.bt_nova_empresa, app.bt_editar_conexao):
+        botao.invoke()
+        janela = _janela_do_formulario(app)
+        try:
+            for nome in ("erp_url", "conector_id", "chave", "pasta_mockup"):
+                estilo_ent = str(janela.entradas[nome].cget("style"))
+                assert estilo_ent == ("ObrigatorioMono.TEntry" if nome == "pasta_mockup" else "Obrigatorio.TEntry")
+                assert str(s.lookup(estilo_ent, "fieldbackground")).upper() == mod_app.CAMPO_OBRIG_BG
+                assert str(s.lookup(estilo_ent, "bordercolor")).upper() == mod_app.CAMPO_OBRIG_BORDA
+                _, ast = janela.rotulos[nome].winfo_children()
+                assert str(ast.cget("text")) == "*"
+                assert str(ast.cget("fg")).upper() == mod_app.VERMELHO
+        finally:
+            janela.bt_cancelar.invoke()
 
     # 2) Botões desabilitados legíveis (#EDF0F4 / #CBD5E1 / #475569)
     for estilo_bt in ("TButton", "Primary.TButton", "Danger.TButton"):
@@ -670,7 +675,8 @@ def test_v6_ux_3c_04_campos_obrigatorios_rodape_desabilitado_colunas_e_contraste
     # 3) Botões agrupados juntos no rodapé (sem divisão para extremidade direita)
     bts_emp = [w for w in app.rodape_empresa.winfo_children() if isinstance(w, ttk.Button)]
     assert [str(b.cget("text")) for b in bts_emp] == [
-        "Salvar e conectar",
+        "Nova empresa",
+        "Editar conexão",
         "Carregar pasta CSV…",
         "Reiniciar sincronização",
         "Limpar chave",
@@ -799,7 +805,7 @@ def test_v6_rd_3c_04_zero_nomes_sql_crus_nas_tabelas_e_formulario(app):
     app._formulario("filial", {"external_id": "F-V6", "codigo": "9901", "nome": "Filial V6"}, novo=True)
     jan = _janela_do_formulario(app)
     try:
-        corpo = jan.winfo_children()[0]
+        corpo = jan.corpo
         entries_obrig = [w for w in corpo.winfo_children() if isinstance(w, ttk.Entry) and str(w.cget("style")) == "Obrigatorio.TEntry"]
         assert len(entries_obrig) >= 3  # external_id, codigo, nome
         for w in corpo.winfo_children():

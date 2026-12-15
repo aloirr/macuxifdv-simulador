@@ -1,7 +1,7 @@
 """Tela do Macuxi ERP · Simulador do banco do cliente (Tkinter, sem dependência além do Python).
 
-2 abas (MENOS É MAIS · v1.0.20):
-- Empresa: conexão só com Chave da API (sem login de admin), dropdown de empresas salvas localmente,
+2 abas:
+- Empresa: conexão só com Chave da API (sem login de admin), lista de empresas com edição em janela,
   dados da empresa puxados automaticamente do ERP (somente leitura), links do ambiente, resumo da base local
   com alerta de base legada e botão Carregar pasta CSV… (com Popup de Conferência dos 8 CSVs).
 - Endpoints: barra única de filtros no topo (Recurso, Método, De, Até, Buscar), catálogo REST v1 à esquerda
@@ -11,15 +11,19 @@
 """
 from __future__ import annotations
 
+import csv
 import json
 import os
 import queue
+import sqlite3
 import threading
 import tkinter as tk
 import webbrowser
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
+from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
 
 from . import config
 from . import contrato as k
@@ -44,6 +48,30 @@ from .marca import MACUXI_ERP_LOGO_NEGATIVO_PNG_B64, MACUXI_SIMBOLO_NEGATIVO_PNG
 
 def _fmt_int(valor: int) -> str:
     return f"{int(valor):,}".replace(",", ".")
+
+
+def _destino_empresa(url: str) -> str:
+    """Omitir credenciais, caminho, consulta e fragmento ao distinguir homônimos."""
+    try:
+        destino = urlsplit(url if "://" in url else f"https://{url}")
+        host = destino.hostname or "ERP"
+        if ":" in host:
+            host = f"[{host}]"
+        return f"{host}:{destino.port}" if destino.port is not None else host
+    except ValueError:
+        return "ERP"
+
+
+def _intervalo_envio(valor: object) -> int | None:
+    """O temporizador do Tcl recebe um inteiro assinado de 64 bits em milissegundos."""
+    texto = str(valor).strip()
+    if not texto.isdecimal():
+        return None
+    try:
+        minutos = int(texto)
+    except ValueError:
+        return None
+    return minutos if 1 <= minutos <= (2**63 - 1) // 60_000 else None
 
 
 # Paleta oficial da marca Macuxi (Manual da Marca v1 §3 + Onda 2 / V6)
@@ -74,7 +102,6 @@ VERMELHO_BG = "#FDE8E6"
 
 REC_PARA_CAD = {v: c for c, v in k.RECURSO_REST.items()}
 REC_PARA_RETORNO = {v: t for t, v in k.TABELA_PARA_RECURSO_RETORNO.items()}
-OPCAO_NOVA_EMPRESA = "+ Nova empresa…"
 
 # Sem repetir o método HTTP que já aparece na coluna Endpoint
 ROTULO_OPERACAO = {
@@ -94,6 +121,235 @@ ROTULO_OPERACAO = {
 }
 
 
+class ReferenciasProduto(ttk.Frame):
+    """Mostra somente os pares adicionais preenchidos ou pedidos pelo usuário."""
+
+    def __init__(self, parent, original: str):
+        super().__init__(parent, style="Card.TFrame")
+        self._original = original
+        self._limite = k.MAX_REFERENCIAS - k.NUM_REFERENCIAS_FIXAS
+        self.linhas: list[tuple[ttk.Label, ttk.Entry, ttk.Entry, ttk.Button]] = []
+        for coluna in (1, 2):
+            self.columnconfigure(coluna, weight=1, uniform="referencias")
+        self.titulo = ttk.Label(self, style="Card.TLabel")
+        self.titulo.grid(row=0, column=0, columnspan=3, sticky="w")
+        self.bt_adicionar = ttk.Button(self, text="Adicionar referência", command=self.adicionar)
+        self.bt_adicionar.grid(row=0, column=3, sticky="e")
+        self._cabecalhos = [ttk.Label(self, text=t, style="CardApoio.TLabel") for t in ("Nº", "Código", "Marca")]
+        try:
+            self._iniciais = k.ler_referencias_adicionais(original, para_edicao=True)
+        except ValueError:
+            self._iniciais = None
+            self.titulo.config(text="Referências adicionais inválidas. A lista original será preservada.")
+            self.bt_adicionar.config(text="Substituir lista", command=self._substituir)
+            return
+        for item in self._iniciais:
+            self.adicionar(item["codigo"], item["marca_nome"], focar=False)
+        self._atualizar()
+
+    def _substituir(self) -> None:
+        if messagebox.askyesno(
+            "Substituir referências adicionais?",
+            "Começar uma nova lista? Ao gravar o produto, a lista anterior será removida.",
+            parent=self.winfo_toplevel(), default="no",
+        ):
+            self._iniciais = []
+            self._original = ""
+            self.bt_adicionar.config(text="Adicionar referência", command=self.adicionar)
+            self.adicionar()
+
+    def adicionar(self, codigo: str = "", marca: str = "", *, focar: bool = True) -> None:
+        if self._iniciais is None or len(self.linhas) >= self._limite:
+            return
+        numero = ttk.Label(self, style="CardApoio.TLabel")
+        cod = ttk.Entry(self)
+        cod.insert(0, codigo)
+        nome = ttk.Entry(self)
+        nome.insert(0, marca)
+        remover = ttk.Button(self, text="Excluir", style="Danger.TButton", command=lambda: self._remover(linha))
+        linha = (numero, cod, nome, remover)
+        self.linhas.append(linha)
+        if focar:
+            self._atualizar()
+            self.update_idletasks()
+            cod.focus_set()
+
+    def _atualizar(self) -> None:
+        self.titulo.config(text=f"Referências adicionais · {len(self.linhas)} de {self._limite}")
+        self.bt_adicionar.state(["disabled"] if len(self.linhas) >= self._limite else ["!disabled"])
+        self.bt_adicionar.grid_configure(row=len(self.linhas) + 2 if self.linhas else 0, pady=(6, 0))
+        self.bt_adicionar.lift()
+        for i, cabecalho in enumerate(self._cabecalhos):
+            if self.linhas:
+                cabecalho.grid(row=1, column=i, sticky="w", pady=(6, 0))
+            else:
+                cabecalho.grid_remove()
+        for i, (numero, codigo, marca, remover) in enumerate(self.linhas, start=1):
+            numero.config(text=str(k.NUM_REFERENCIAS_FIXAS + i))
+            numero.grid(row=i + 1, column=0, sticky="w", padx=(0, 12))
+            codigo.grid(row=i + 1, column=1, sticky="ew", padx=(0, 12), pady=3)
+            marca.grid(row=i + 1, column=2, sticky="ew", padx=(0, 12), pady=3)
+            remover.grid(row=i + 1, column=3, sticky="e", pady=3)
+
+    def _remover(self, linha) -> None:
+        indice = self.linhas.index(linha)
+        self.linhas.remove(linha)
+        for widget in linha:
+            widget.destroy()
+        self._atualizar()
+        if self.linhas:
+            self.linhas[min(indice, len(self.linhas) - 1)][1].focus_set()
+        else:
+            self.bt_adicionar.focus_set()
+
+    def validar(self) -> bool:
+        for numero, codigo, marca, _ in self.linhas:
+            cod, nome = codigo.get().strip(), marca.get().strip()
+            if (cod or nome) and (erro := k.erro_referencia(cod, nome)):
+                campo, orientacao = erro
+                ficha = self.winfo_toplevel()
+                messagebox.showwarning(
+                    "Referências adicionais", f"Referência {numero.cget('text')}, {orientacao}.", parent=ficha,
+                )
+                ficha.focar(codigo if campo == "codigo" else marca)
+                return False
+        return True
+
+    def get(self) -> str:
+        itens = [
+            {"marca_nome": marca.get().strip(), "codigo": codigo.get().strip()}
+            for _, codigo, marca, _ in self.linhas
+        ]
+        if self._iniciais is None or itens == self._iniciais:
+            return self._original
+        itens = [item for item in itens if item["marca_nome"] or item["codigo"]]
+        if itens == self._iniciais:
+            return self._original
+        return json.dumps(itens, ensure_ascii=False, separators=(",", ":")) if itens else ""
+
+
+class JanelaCadastro(tk.Toplevel):
+    """Ficha modal com área rolável e comandos sempre à vista."""
+
+    def __init__(self, app, titulo: str, origem: ttk.Treeview, largura: int):
+        super().__init__(app)
+        self.withdraw()
+        self.title(titulo)
+        self.transient(app)
+        self.configure(bg=BRANCO, highlightthickness=1, highlightbackground=AZUL_NOITE)
+        self.origem = origem
+        self._geracao_perfil = app._geracao_perfil
+        self.largura = min(largura, self.winfo_screenwidth() - 48)
+        self.entradas: dict[str, ttk.Entry] = {}
+        self.rotulos: dict[str, ttk.Widget] = {}
+        self.variaveis: dict[str, tk.Variable] = {}
+        self.referencias: ReferenciasProduto | None = None
+        self._inicial: dict = {}
+
+        tk.Label(self, text=titulo, anchor="w", bg=AZUL_NOITE, fg=BRANCO,
+                 font=("Segoe UI", 12, "bold"), padx=18, pady=12).pack(fill="x")
+
+        self.rodape = ttk.Frame(self, padding=(18, 12))
+        self.rodape.pack(side="bottom", fill="x")
+        ttk.Separator(self).pack(side="bottom", fill="x")
+        self.tela = tk.Canvas(self, width=1, height=1, background=BRANCO, highlightthickness=0)
+        self.barra = ttk.Scrollbar(self, orient="vertical", command=self.tela.yview)
+        self.tela.configure(yscrollcommand=self.barra.set)
+        self.barra.pack(side="right", fill="y")
+        self.tela.pack(fill="both", expand=True)
+        self.corpo = ttk.Frame(self.tela, padding=(12, 10), style="Card.TFrame")
+        interior = self.tela.create_window(0, 0, anchor="nw", window=self.corpo)
+        self.tela.bind("<Configure>", lambda e: self.tela.itemconfigure(interior, width=e.width))
+        self.corpo.bind("<Configure>", lambda e: self.tela.configure(scrollregion=self.tela.bbox("all")))
+        self.bind("<MouseWheel>", lambda e: self.tela.yview_scroll(-1 if e.delta > 0 else 1, "units"))
+        self.bind("<Button-4>", lambda e: self.tela.yview_scroll(-1, "units"))
+        self.bind("<Button-5>", lambda e: self.tela.yview_scroll(1, "units"))
+        self.bind("<FocusIn>", lambda e: self._mostrar_campo(e.widget))
+        self.protocol("WM_DELETE_WINDOW", self.cancelar)
+        self.bind("<Escape>", lambda _e: self.cancelar())
+
+    def campo(
+        self, nome: str, texto: str, valor: str, linha: int, coluna: int = 0,
+        *, obrigatorio: bool = False, **opcoes,
+    ) -> ttk.Entry:
+        self.corpo.columnconfigure(coluna, weight=1, uniform="campos")
+        if obrigatorio:
+            rotulo = ttk.Frame(self.corpo, style="Card.TFrame")
+            ttk.Label(rotulo, text=texto, style="Card.TLabel").pack(side="left")
+            tk.Label(rotulo, text="*", bg=BRANCO, fg=VERMELHO, font=("Segoe UI", 10, "bold"),
+                     bd=0, padx=1).pack(side="left")
+            opcoes.setdefault("style", "Obrigatorio.TEntry")
+        else:
+            rotulo = ttk.Label(self.corpo, text=texto, style="Card.TLabel")
+        rotulo.grid(row=2 * linha, column=coluna, sticky="w", padx=6, pady=(5, 2))
+        self.rotulos[nome] = rotulo
+        self.variaveis[nome] = tk.StringVar(self, value=valor)
+        entrada = ttk.Entry(self.corpo, textvariable=self.variaveis[nome], width=1, **opcoes)
+        entrada.grid(row=2 * linha + 1, column=coluna, sticky="ew", padx=6, pady=(0, 6))
+        self.entradas[nome] = entrada
+        return entrada
+
+    def focar(self, campo: ttk.Entry) -> None:
+        campo.focus_set()
+        self._mostrar_campo(campo)
+
+    def _mostrar_campo(self, campo) -> None:
+        if not str(campo).startswith(f"{self.corpo}."):
+            return
+        altura = self.corpo.winfo_height()
+        inicio, fim = self.tela.yview()
+        posicao = campo.winfo_rooty() - self.corpo.winfo_rooty()
+        acima = posicao - 30
+        abaixo = posicao + campo.winfo_height() + 6
+        if self.referencias and self.referencias.linhas and campo in self.referencias.linhas[-1]:
+            abaixo += self.referencias.bt_adicionar.winfo_height() + 10
+        if acima < inicio * altura:
+            self.tela.yview_moveto(max(0, acima) / altura)
+        elif abaixo > fim * altura:
+            self.tela.yview_moveto((abaixo - self.tela.winfo_height()) / altura)
+
+    def valores(self) -> dict:
+        dados = {nome: var.get() for nome, var in self.variaveis.items()}
+        if self.referencias is not None:
+            dados["referencias_adicionais"] = self.referencias.get()
+        return dados
+
+    def perfil_ativo(self) -> bool:
+        return self.master._mesmo_perfil(self._geracao_perfil, parent=self)
+
+    def abrir(self, texto: str, gravar, foco: str) -> None:
+        self._inicial = self.valores()
+        self.bt_gravar = ttk.Button(self.rodape, text=texto, style="Primary.TButton", command=gravar)
+        self.bt_gravar.pack(side="left")
+        self.bt_cancelar = ttk.Button(self.rodape, text="Cancelar", command=self.cancelar)
+        self.bt_cancelar.pack(side="left", padx=8)
+        self.update_idletasks()
+        self.largura = min(self.winfo_screenwidth() - 48, max(self.largura, self.winfo_reqwidth()))
+        altura_fixa = self.winfo_reqheight() - self.barra.winfo_reqheight()
+        altura = min(self.winfo_screenheight() - 100, altura_fixa + self.corpo.winfo_reqheight())
+        self.minsize(self.largura, min(altura, 260))
+        x = self.master.winfo_rootx() + (self.master.winfo_width() - self.largura) // 2
+        y = self.master.winfo_rooty() + (self.master.winfo_height() - altura) // 2
+        x = max(0, min(x, self.winfo_screenwidth() - self.largura - 16))
+        y = max(32, min(y, self.winfo_screenheight() - altura - 60))
+        self.geometry(f"{self.largura}x{altura}+{x}+{y}")
+        self.deiconify()
+        self.update_idletasks()
+        self.grab_set()
+        self.entradas[foco].focus_force()
+
+    def cancelar(self) -> None:
+        if self.valores() != self._inicial and not messagebox.askyesno(
+            "Descartar alterações?", "Descartar as alterações desta ficha?", parent=self, default="no",
+        ):
+            return
+        self.fechar()
+
+    def fechar(self) -> None:
+        self.destroy()
+        self.origem.focus_set()
+
+
 class App(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
@@ -101,6 +357,7 @@ class App(tk.Tk):
         self.geometry("1280x760")
         self.minsize(1020, 620)
         self.configure(bg=PEROLA)
+        self.protocol("WM_DELETE_WINDOW", self._fechar_app)
 
         self.empresa = config.carregar()
         # Interface opera exclusivamente em API REST (/v1)
@@ -116,14 +373,18 @@ class App(tk.Tk):
         self._after_auto_id: str | None = None
 
         self._historico_atual: list[dict] = []
+        self._geracao_historico: int | None = None
         self._eventos_sessao: list[str] = []
         self._mapa_empresas_salvas: dict[str, dict] = {}
         self._endpoints_filtrados: list[ep.EspecificacaoEndpoint] = []
         self._resultados_endpoints: dict[str, ResultadoSimulacaoEndpoint] = {}
+        self._consultas_pagamento: dict[str, dict] = {}
+        self._exemplo_pagamento: tuple[dict, str, dict | None, str, ep.PlanoPagamento] | None = None
         self._status_recurso: dict[str, tuple[bool, str]] = {}
         self._status_live_endpoint: dict[str, tuple[str, str, str]] = {}
         self._sinal_status: tuple[bool, str] | None = None
         self._endpoint_atual: ep.EspecificacaoEndpoint | None = None
+        self._geracao_endpoint: int | None = None
         self._preferencia_painel_dir: str = "dados"
         self._modo_painel_dir: str = "dados"
         self._erro_403_atual: ErroAmigavel | None = None
@@ -146,8 +407,7 @@ class App(tk.Tk):
         self.abas.select(self.aba_endpoints if self.empresa.empresa_conectada else self.aba_empresa)
 
         self.after(250, self._ler_fila)
-        if all(self.banco.contar(c) == 0 for c in k.ORDEM) and self.empresa.pasta_csv.exists():
-            self.after(500, self._importar_pasta)
+        self.after(500, self._importar_inicial, self._geracao_perfil)
         if self.automatico and not os.environ.get("PYTEST_CURRENT_TEST"):
             self._agendar_proximo_envio_auto()
 
@@ -364,32 +624,6 @@ class App(tk.Tk):
             if novas != tags_atuais:
                 tv.item(iid, tags=novas)
 
-    def _rotulo_obrigatorio(
-        self,
-        parent,
-        texto: str,
-        *,
-        style_frame: str = "Card.TFrame",
-        style_lbl: str = "Card.TLabel",
-        bg: str = BRANCO,
-        registrar_ast: list[tk.Label] | None = None,
-    ) -> ttk.Frame:
-        box = ttk.Frame(parent, style=style_frame)
-        ttk.Label(box, text=texto, style=style_lbl).pack(side="left")
-        ast = tk.Label(
-            box,
-            text="*",
-            bg=bg,
-            fg=VERMELHO,
-            font=("Segoe UI", 10, "bold"),
-            bd=0,
-            padx=1,
-        )
-        ast.pack(side="left")
-        if registrar_ast is not None:
-            registrar_ast.append(ast)
-        return box
-
     def _montar_cabecalho_marca(self) -> None:
         faixa = tk.Frame(self, bg=AZUL_NOITE, height=48)
         faixa.pack(fill="x", side="top")
@@ -451,11 +685,23 @@ class App(tk.Tk):
         if conector_id and conector_id != self.empresa.conector_id:
             return ""
         chave = config.ler_chave(config.chave_banco_perfil(self.empresa))
-        if not chave and self.empresa.empresa_conectada and self.empresa.cnpj:
-            chave = config.ler_chave(config.chave_perfil_empresa(
-                self.empresa.erp_url, self.empresa.conector_id, self.empresa.cnpj,
-            ))
+        if not chave and (legado := self._perfil_legado_unico()):
+            chave = config.ler_chave(legado)
         return chave
+
+    def _perfil_legado_unico(self) -> str | None:
+        """O identificador antigo não distinguia porta e caminho de um mesmo host."""
+        if not self.empresa.empresa_conectada or not self.empresa.cnpj:
+            return None
+        legado = self._perfil_ativo_id()
+        ativo = config.chave_banco_perfil(self.empresa)
+        for item in self.empresa.empresas_salvas:
+            if not isinstance(item, dict) or config.chave_perfil_salvo(item) == ativo:
+                continue
+            outro = config.chave_perfil_empresa(item.get("erp_url"), item.get("conector_id"), item.get("cnpj"))
+            if outro == legado:
+                return None
+        return legado
 
     def _abrir_banco_perfil(self, rascunho: Path | None = None) -> Banco:
         return Banco.abrir_perfil(
@@ -465,6 +711,12 @@ class App(tk.Tk):
 
     def _trocar_banco_perfil(self, rascunho: Path | None = None) -> None:
         self._geracao_perfil += 1
+        # A troca invalida até os painéis ocultos, independentemente dos filtros.
+        self._limpar_endpoint_selecionado()
+        self.var_busca_dados.set("")
+        self._limpar_historico()
+        self.var_carga_completa_bap.set(False)
+        self._ao_alternar_carga_completa()
         if Path(self.banco.caminho).parent.name != config.chave_banco_perfil(self.empresa):
             anterior = self.banco
             self.banco = self._abrir_banco_perfil(rascunho)
@@ -474,7 +726,17 @@ class App(tk.Tk):
         self.lbl_pendencias.config(text="Pendências: —", fg=TEXTO_APOIO)
         self._limpar_resultados_endpoints()
         self._atualizar_resumo_base_local()
-        self._listar_dados()
+
+    def _mesmo_perfil(self, geracao: int, *, parent=None) -> bool:
+        """O Tk pode processar uma troca de empresa mesmo durante um diálogo modal."""
+        if geracao == self._geracao_perfil:
+            return True
+        messagebox.showwarning("Empresa alterada", "Repita a operação na empresa de origem.", parent=parent or self)
+        return False
+
+    def _confirmar_no_perfil(self, titulo: str, texto: str) -> bool:
+        geracao = self._geracao_perfil
+        return messagebox.askyesno(titulo, texto, parent=self, default="no") and self._mesmo_perfil(geracao)
 
     def _campo_ro(self, parent, width: int | None = None, fonte: tuple = ("Segoe UI", 10), fg: str = GRAFITE) -> tk.Label:
         opts: dict[str, object] = {
@@ -499,10 +761,15 @@ class App(tk.Tk):
         # Rodapé único ancorado primeiro — botões juntos (principal à esquerda, secundário ao lado, destrutivos à direita do grupo)
         self.rodape_empresa = ttk.Frame(f)
         self.rodape_empresa.pack(side="bottom", fill="x", pady=(10, 0))
-        self.bt_salvar_emp = ttk.Button(
-            self.rodape_empresa, text="Salvar e conectar", style="Primary.TButton", command=self._salvar_empresa
+        self.bt_nova_empresa = ttk.Button(
+            self.rodape_empresa, text="Nova empresa", style="Primary.TButton",
+            command=lambda: self._formulario_empresa(nova=True),
         )
-        self.bt_salvar_emp.pack(side="left")
+        self.bt_nova_empresa.pack(side="left")
+        self.bt_editar_conexao = ttk.Button(
+            self.rodape_empresa, text="Editar conexão", command=lambda: self._formulario_empresa(nova=False),
+        )
+        self.bt_editar_conexao.pack(side="left", padx=(6, 0))
         self.bt_carregar_csv = ttk.Button(
             self.rodape_empresa, text="Carregar pasta CSV…", command=self._carregar_pasta_csv
         )
@@ -533,87 +800,50 @@ class App(tk.Tk):
         self.colunas_emp.columnconfigure(0, weight=1, uniform="emp")
         self.colunas_emp.columnconfigure(1, weight=1, uniform="emp")
 
-        esq = ttk.LabelFrame(self.colunas_emp, text="Conexão com o ERP e pasta CSV", padding=12)
+        esq = ttk.LabelFrame(self.colunas_emp, text="Empresas", padding=(12, 6))
         esq.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
-        esq.columnconfigure(1, weight=1)
+        esq.columnconfigure(0, weight=1)
 
-        dir_ = ttk.LabelFrame(self.colunas_emp, text="Empresa conectada", padding=12)
+        dir_ = ttk.LabelFrame(self.colunas_emp, text="Empresa conectada", padding=(12, 6))
         dir_.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
         dir_.columnconfigure(1, weight=1)
 
-        # --- Card esquerdo: Conexão (somente API REST /v1, só Chave da API + Pasta CSV) ---
-        self.vars: dict[str, tk.StringVar] = {}
-        self._asteriscos_obrigatorios_empresa: list[tk.Label] = []
-
-        ttk.Label(esq, text="Empresa salva", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=4, padx=(0, 10))
-        self.var_empresa_salva = tk.StringVar()
-        self.cb_empresas_salvas = ttk.Combobox(esq, textvariable=self.var_empresa_salva, state="readonly")
-        self.cb_empresas_salvas.grid(row=0, column=1, sticky="ew", pady=4)
-        self.cb_empresas_salvas.bind("<<ComboboxSelected>>", lambda _e: self._ao_selecionar_empresa_salva())
-
-        self.ent_erp_url = self._campo(esq, 1, "erp_url", "Endereço do ERP", obrigatorio=True)
-        self.vars["erp_url"].trace_add("write", lambda *_a: self._atualizar_cabecalhos_modo())
-
-        self._rotulo_obrigatorio(
-            esq, "Conector", registrar_ast=self._asteriscos_obrigatorios_empresa
-        ).grid(row=2, column=0, sticky="w", pady=4, padx=(0, 10))
-        linha_con = ttk.Frame(esq, style="Card.TFrame")
-        linha_con.grid(row=2, column=1, sticky="ew", pady=4)
-        linha_con.columnconfigure(0, weight=1)
-        self.vars["conector_id"] = tk.StringVar(value=str(self.empresa.conector_id))
-        self.ent_conector = ttk.Entry(linha_con, textvariable=self.vars["conector_id"], width=16, style="Obrigatorio.TEntry")
-        self.ent_conector.grid(row=0, column=0, sticky="ew")
-        self.ent_conector.bind("<KeyRelease>", lambda _e: self._atualizar_cabecalhos_modo())
-        self.var_envio_auto = tk.BooleanVar(value=bool(self.empresa.envio_automatico))
-        ttk.Checkbutton(
-            linha_con, text="Auto a cada", variable=self.var_envio_auto, style="Card.TCheckbutton"
-        ).grid(row=0, column=1, sticky="w", padx=(12, 4))
-        self.vars["intervalo_min"] = tk.StringVar(value=str(self.empresa.intervalo_min))
-        ttk.Entry(linha_con, textvariable=self.vars["intervalo_min"], width=4).grid(row=0, column=2, sticky="w")
-        ttk.Label(linha_con, text="min", style="Card.TLabel").grid(row=0, column=3, sticky="w", padx=(4, 0))
-
-        self._rotulo_obrigatorio(
-            esq, "Chave da API", registrar_ast=self._asteriscos_obrigatorios_empresa
-        ).grid(row=3, column=0, sticky="w", pady=4, padx=(0, 10))
-        linha_chave = ttk.Frame(esq, style="Card.TFrame")
-        linha_chave.grid(row=3, column=1, sticky="ew", pady=4)
-        linha_chave.columnconfigure(0, weight=1)
+        self.vars = {
+            nome: tk.StringVar(value=str(getattr(self.empresa, nome)))
+            for nome in ("erp_url", "conector_id", "intervalo_min", "pasta_mockup")
+        }
+        self.var_envio_auto = tk.BooleanVar(value=self.empresa.envio_automatico)
         self.var_chave = tk.StringVar()
-        self.ent_chave = ttk.Entry(linha_chave, textvariable=self.var_chave, show="•", style="Obrigatorio.TEntry")
-        self.ent_chave.grid(row=0, column=0, sticky="ew")
-        self.lbl_chave = ttk.Label(
-            linha_chave, text="", background=BRANCO, foreground=VERDE, font=("Consolas", 9, "bold")
+        self.grade_empresas = ttk.Treeview(
+            esq, show="headings", columns=("nome", "cnpj", "conector"), selectmode="browse", height=4,
         )
-        self.lbl_chave.grid(row=0, column=1, sticky="e", padx=(10, 0))
-        ttk.Label(
-            esq, text="Em branco mantém a chave salva.", style="CardApoio.TLabel"
-        ).grid(row=4, column=1, sticky="w", pady=(0, 2))
-
-        self._rotulo_obrigatorio(
-            esq, "Pasta dos CSV", registrar_ast=self._asteriscos_obrigatorios_empresa
-        ).grid(row=5, column=0, sticky="w", pady=4, padx=(0, 10))
-        self.vars["pasta_mockup"] = tk.StringVar(value=str(self.empresa.pasta_mockup))
-        self.ent_pasta_csv = ttk.Entry(esq, textvariable=self.vars["pasta_mockup"], style="ObrigatorioMono.TEntry")
-        self.ent_pasta_csv.grid(row=5, column=1, sticky="ew", pady=4)
-        self._campos_obrigatorios_empresa = [
-            self.ent_erp_url,
-            self.ent_conector,
-            self.ent_chave,
-            self.ent_pasta_csv,
-        ]
+        for chave, nome, largura in (("nome", "Empresa", 184), ("cnpj", "CNPJ", 148), ("conector", "Conector", 102)):
+            self.grade_empresas.heading(chave, text=nome, anchor="w")
+            self.grade_empresas.column(chave, minwidth=75, width=largura)
+        self.grade_empresas.grid(row=0, column=0, sticky="nsew")
+        barra = ttk.Scrollbar(esq, orient="vertical", command=self.grade_empresas.yview)
+        barra.grid(row=0, column=1, sticky="ns")
+        self.grade_empresas.configure(yscrollcommand=barra.set)
+        self._configurar_tags_contraste_treeview(self.grade_empresas)
+        self.grade_empresas.bind("<<TreeviewSelect>>", lambda _e: self._ao_selecionar_empresa_salva(), add="+")
+        self.grade_empresas.bind("<Double-1>", lambda _e: self._formulario_empresa(nova=False))
+        self.grade_empresas.bind("<Return>", lambda _e: self._formulario_empresa(nova=False))
+        esq.rowconfigure(0, weight=1)
+        self.lbl_chave = ttk.Label(esq, text="", style="CardApoio.TLabel")
+        self.lbl_chave.grid(row=1, column=0, columnspan=2, sticky="w", pady=(8, 0))
 
         # --- Card direito: Empresa conectada (puxada automaticamente do ERP, somente leitura) ---
-        ttk.Label(dir_, text="Razão social", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=4, padx=(0, 10))
+        ttk.Label(dir_, text="Razão social", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=2, padx=(0, 10))
         self.lbl_emp_razao = self._campo_ro(dir_, fonte=("Segoe UI", 10, "bold"))
-        self.lbl_emp_razao.grid(row=0, column=1, sticky="ew", pady=4)
+        self.lbl_emp_razao.grid(row=0, column=1, sticky="ew", pady=2)
 
-        ttk.Label(dir_, text="Nome fantasia", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4, padx=(0, 10))
+        ttk.Label(dir_, text="Nome fantasia", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=2, padx=(0, 10))
         self.lbl_emp_fantasia = self._campo_ro(dir_)
-        self.lbl_emp_fantasia.grid(row=1, column=1, sticky="ew", pady=4)
+        self.lbl_emp_fantasia.grid(row=1, column=1, sticky="ew", pady=2)
 
-        ttk.Label(dir_, text="CNPJ", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=4, padx=(0, 10))
+        ttk.Label(dir_, text="CNPJ", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=2, padx=(0, 10))
         linha_cnpj = ttk.Frame(dir_, style="Card.TFrame")
-        linha_cnpj.grid(row=2, column=1, sticky="ew", pady=4)
+        linha_cnpj.grid(row=2, column=1, sticky="ew", pady=2)
         linha_cnpj.columnconfigure(0, weight=1)
         self.lbl_emp_cnpj = self._campo_ro(linha_cnpj)
         self.lbl_emp_cnpj.grid(row=0, column=0, sticky="ew")
@@ -621,9 +851,9 @@ class App(tk.Tk):
         self.lbl_emp_uf = self._campo_ro(linha_cnpj, width=4)
         self.lbl_emp_uf.grid(row=0, column=2, sticky="e")
 
-        ttk.Label(dir_, text="Cidade", style="Card.TLabel").grid(row=3, column=0, sticky="w", pady=4, padx=(0, 10))
+        ttk.Label(dir_, text="Cidade", style="Card.TLabel").grid(row=3, column=0, sticky="w", pady=2, padx=(0, 10))
         linha_cid = ttk.Frame(dir_, style="Card.TFrame")
-        linha_cid.grid(row=3, column=1, sticky="ew", pady=4)
+        linha_cid.grid(row=3, column=1, sticky="ew", pady=2)
         linha_cid.columnconfigure(0, weight=1)
         self.lbl_emp_cidade = self._campo_ro(linha_cid)
         self.lbl_emp_cidade.grid(row=0, column=0, sticky="ew")
@@ -631,20 +861,20 @@ class App(tk.Tk):
         self.lbl_emp_filiais = self._campo_ro(linha_cid, width=5)
         self.lbl_emp_filiais.grid(row=0, column=2, sticky="e")
 
-        ttk.Label(dir_, text="Domínio", style="Card.TLabel").grid(row=4, column=0, sticky="w", pady=4, padx=(0, 10))
+        ttk.Label(dir_, text="Domínio", style="Card.TLabel").grid(row=4, column=0, sticky="w", pady=2, padx=(0, 10))
         self.lbl_dominio_emp = self._campo_ro(dir_, fonte=("Consolas", 9, "bold"), fg=AZUL_NOITE)
-        self.lbl_dominio_emp.grid(row=4, column=1, sticky="ew", pady=4)
+        self.lbl_dominio_emp.grid(row=4, column=1, sticky="ew", pady=2)
 
         self.lbl_emp_origem = ttk.Label(dir_, text="", style="CardApoio.TLabel")
         self.lbl_emp_origem.grid(row=5, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
         self._atualizar_rotulo_chave()
-        self._atualizar_combo_empresas_salvas()
+        self._listar_empresas()
         self._atualizar_campos_empresa_erp()
 
         # Bloco full-width 1: Links do ambiente em linha única
-        links_box = ttk.LabelFrame(f, text="Links do ambiente", padding=(12, 8))
-        links_box.pack(fill="x", pady=(10, 0))
+        links_box = ttk.LabelFrame(f, text="Links do ambiente", padding=(12, 4))
+        links_box.pack(fill="x", pady=(6, 0))
         for col_i in range(4):
             links_box.columnconfigure(col_i, weight=1, uniform="links_row")
         self.lbl_links_ambiente: dict[str, ttk.Label] = {}
@@ -666,8 +896,8 @@ class App(tk.Tk):
             self.lbl_links_ambiente[chave_l] = lbl_url
 
         # Bloco full-width 2: Resumo da base local e alerta de base legada
-        resumo_box = ttk.LabelFrame(f, text="Base local e sincronização", padding=(12, 10))
-        resumo_box.pack(fill="both", expand=True, pady=(10, 0))
+        resumo_box = ttk.LabelFrame(f, text="Base local e sincronização", padding=(12, 6))
+        resumo_box.pack(fill="both", expand=True, pady=(6, 0))
         resumo_box.columnconfigure(0, weight=1)
         resumo_box.columnconfigure(1, weight=1)
 
@@ -679,42 +909,134 @@ class App(tk.Tk):
         for idx_c, cad in enumerate(k.ORDEM):
             r_c, c_c = divmod(idx_c, 4)
             bloco = ttk.Frame(grade_cad, style="Card.TFrame")
-            bloco.grid(row=r_c, column=c_c, sticky="w", padx=(0, 16), pady=3)
+            bloco.grid(row=r_c, column=c_c, sticky="w", padx=(0, 16), pady=1)
             ttk.Label(bloco, text=f"{k.ROTULOS[cad]}:", style="CardApoio.TLabel").pack(side="left", padx=(0, 6))
             lbl_v = ttk.Label(bloco, text="0", background=BRANCO, foreground=GRAFITE, font=("Segoe UI", 10, "bold"))
             lbl_v.pack(side="left")
             self._lbl_cont_cad[cad] = lbl_v
 
-        ttk.Separator(resumo_box, orient="horizontal").grid(row=1, column=0, columnspan=2, sticky="ew", pady=(10, 8))
+        ttk.Separator(resumo_box, orient="horizontal").grid(row=1, column=0, columnspan=2, sticky="ew", pady=4)
         self.lbl_resumo_sinc = ttk.Label(resumo_box, text="", style="Card.TLabel")
         self.lbl_resumo_sinc.grid(row=2, column=0, columnspan=2, sticky="w")
         self._atualizar_resumo_base_local()
 
-    def _atualizar_combo_empresas_salvas(self) -> None:
-        if not hasattr(self, "cb_empresas_salvas"):
-            return
+    def _listar_empresas(self) -> None:
+        grade = self.grade_empresas
+        posicao = grade.yview()[0]
+        grade.delete(*grade.get_children())
         self._mapa_empresas_salvas.clear()
-        opcoes: list[str] = []
-        ativo_id = config.chave_banco_perfil(self.empresa)
-        selecionado = ""
-        for item in self.empresa.empresas_salvas or []:
+        ativo = config.chave_banco_perfil(self.empresa)
+        linhas = {}
+        for item in self.empresa.empresas_salvas:
             if not isinstance(item, dict):
                 continue
-            rot = config.rotulo_empresa_salva(item)
-            if rot in self._mapa_empresas_salvas:
-                rot = f"{rot} ({item.get('erp_url', '')})"
-            self._mapa_empresas_salvas[rot] = item
-            opcoes.append(rot)
-            if config.chave_perfil_salvo(item) == ativo_id:
-                selecionado = rot
-        opcoes.append(OPCAO_NOVA_EMPRESA)
-        self.cb_empresas_salvas["values"] = opcoes
-        if selecionado:
-            self.var_empresa_salva.set(selecionado)
-        elif opcoes and self.empresa.empresa_conectada and len(opcoes) > 1:
-            self.var_empresa_salva.set(opcoes[0])
-        else:
-            self.var_empresa_salva.set(OPCAO_NOVA_EMPRESA)
+            perfil = config.chave_perfil_salvo(item)
+            if perfil in self._mapa_empresas_salvas:
+                continue
+            self._mapa_empresas_salvas[perfil] = item
+            linhas[perfil] = (
+                item.get("nome_fantasia") or item.get("razao_social") or "Empresa",
+                config.formatar_cnpj(item.get("cnpj") or ""), item.get("conector_id") or "",
+            )
+        for perfil, valores in linhas.items():
+            nome, cnpj, conector = valores
+            iguais = [p for p, linha in linhas.items() if linha == valores]
+            if len(iguais) > 1:
+                destinos = {p: _destino_empresa(self._mapa_empresas_salvas[p].get("erp_url") or "") for p in iguais}
+                destino = destinos[perfil]
+                repetidos = sorted(p for p in iguais if destinos[p] == destino)
+                if len(repetidos) > 1:
+                    destino = f"{repetidos.index(perfil) + 1} · {destino}"
+                nome = f"{destino} · {nome}"
+            grade.insert("", "end", iid=perfil, values=(nome, cnpj, conector))
+        if not grade.exists(ativo):
+            grade.insert("", 0, iid=ativo, values=(
+                self.empresa.nome_fantasia or self.empresa.razao_social or "Conexão local",
+                config.formatar_cnpj(self.empresa.cnpj), self.empresa.conector_id,
+            ))
+        grade.selection_set(ativo)
+        grade.focus(ativo)
+        grade.yview_moveto(posicao)
+        grade.see(ativo)
+
+    def _formulario_empresa(self, nova: bool) -> None:
+        if self._editor_aberto():
+            return
+        jan = JanelaCadastro(self, "Nova empresa" if nova else "Editar conexão", self.grade_empresas, 610)
+        jan.campo("erp_url", "Endereço do ERP", self.empresa.erp_url, 0, obrigatorio=True)
+        jan.campo("conector_id", "Conector", self.empresa.conector_id, 1, obrigatorio=True)
+        chave_salva = not nova and bool(self._ler_chave_ativa())
+        jan.campo("chave", "Chave da API (obrigatória para conectar ao ERP)", "", 2, obrigatorio=True, show="•")
+        jan.campo("pasta_mockup", "Pasta dos CSV (obrigatória para importar de outra pasta)",
+                  "" if nova else self.empresa.pasta_mockup, 3, obrigatorio=True, style="ObrigatorioMono.TEntry")
+        auto = tk.BooleanVar(jan, value=False if nova else self.empresa.envio_automatico)
+        jan.variaveis["auto"] = auto
+        jan.campo("intervalo_min", "Intervalo em minutos", str(self.empresa.intervalo_min), 4)
+        ttk.Checkbutton(jan.corpo, text="Enviar automaticamente", variable=auto,
+                        style="Card.TCheckbutton").grid(row=10, column=0, sticky="w", padx=6, pady=6)
+        ajuda = ttk.Label(jan.corpo, style="CardApoio.TLabel", wraplength=jan.largura - 72)
+        ajuda.grid(row=11, sticky="w", padx=6, pady=6)
+
+        def mesmo_destino() -> bool:
+            return (
+                not nova and jan.variaveis["erp_url"].get().strip() == self.empresa.erp_url
+                and jan.variaveis["conector_id"].get().strip() == self.empresa.conector_id
+            )
+
+        def tem_chave() -> bool:
+            return bool(jan.variaveis["chave"].get().strip()) or (chave_salva and mesmo_destino())
+
+        def acao() -> str:
+            dica = "Se não indicar uma pasta, o simulador usará a pasta padrão (mockup-data)."
+            if mesmo_destino() and chave_salva:
+                dica = "Deixe a chave vazia para manter a chave salva neste destino. " + dica
+            ajuda.config(text=dica)
+            if tem_chave():
+                return "Salvar e conectar"
+            return "Salvar configurações" if mesmo_destino() else "Abrir rascunho"
+
+        def atualizar_acao(*_) -> None:
+            if not nova and self.empresa.envio_automatico and (not mesmo_destino() or jan.variaveis["chave"].get().strip()):
+                auto.set(False)
+            jan.bt_gravar.config(text=acao())
+
+        def salvar() -> None:
+            if not jan.perfil_ativo():
+                return
+            dados = jan.valores()
+            for nome in ("erp_url", "conector_id"):
+                if not dados[nome].strip():
+                    messagebox.showwarning("Conexão", "Preencha o endereço do ERP e o conector.", parent=jan)
+                    jan.focar(jan.entradas[nome])
+                    return
+            if _intervalo_envio(dados["intervalo_min"]) is None:
+                messagebox.showwarning("Intervalo inválido", "Informe um número inteiro de minutos a partir de 1.", parent=jan)
+                jan.focar(jan.entradas["intervalo_min"])
+                return
+            if dados["auto"] and not tem_chave():
+                messagebox.showwarning("Conexão", "Informe a chave da API para usar o envio automático.", parent=jan)
+                jan.focar(jan.entradas["chave"])
+                return
+            for nome, var in self.vars.items():
+                var.set(dados[nome])
+            self.var_chave.set(dados["chave"])
+            self.var_envio_auto.set(dados["auto"])
+            jan.fechar()
+            self._salvar_empresa(nova=nova)
+
+        jan.abrir(acao(), salvar, "chave" if nova else "erp_url")
+        observadores = [
+            (var, var.trace_add("write", atualizar_acao))
+            for var in (jan.variaveis["chave"], jan.variaveis["erp_url"], jan.variaveis["conector_id"])
+        ]
+
+        def liberar(evento) -> None:
+            if evento.widget is jan:
+                for var, identificador in observadores:
+                    var.trace_remove("write", identificador)
+                jan.variaveis["chave"].set("")
+
+        jan.bind("<Destroy>", liberar)
 
     def _atualizar_campos_empresa_erp(self) -> None:
         if not hasattr(self, "lbl_emp_razao"):
@@ -735,10 +1057,10 @@ class App(tk.Tk):
                 text=f"@{config.dominio_empresa(sub, self.empresa.erp_url)}", fg=AZUL_NOITE
             )
             self.lbl_emp_origem.config(
-                text="Dados puxados automaticamente do Macuxi ERP pela Chave da API (somente leitura)."
+                text="Dados recebidos do Macuxi ERP (somente leitura)."
             )
         else:
-            self.lbl_emp_razao.config(text="Conecte a Chave da API para carregar do ERP", fg=TEXTO_APOIO)
+            self.lbl_emp_razao.config(text="Sem conexão", fg=TEXTO_APOIO)
             self.lbl_emp_fantasia.config(text="—", fg=TEXTO_APOIO)
             self.lbl_emp_cnpj.config(text="—", fg=TEXTO_APOIO)
             self.lbl_emp_uf.config(text="—", fg=TEXTO_APOIO)
@@ -746,29 +1068,14 @@ class App(tk.Tk):
             self.lbl_emp_filiais.config(text="—", fg=TEXTO_APOIO)
             self.lbl_dominio_emp.config(text="—", fg=TEXTO_APOIO)
             self.lbl_emp_origem.config(
-                text="Informe o Endereço do ERP e a Chave da API, depois clique em Salvar e conectar."
+                text="Use Nova empresa para conectar uma chave da API."
             )
 
     def _ao_selecionar_empresa_salva(self) -> None:
-        rot = self.var_empresa_salva.get()
-        if rot == OPCAO_NOVA_EMPRESA:
-            self.empresa.empresa_conectada = False
-            self.empresa.razao_social = ""
-            self.empresa.nome_fantasia = ""
-            self.empresa.cnpj = ""
-            self.empresa.cidade = ""
-            self.empresa.uf = ""
-            self.empresa.subdominio_empresa = ""
-            self.empresa.filiais_erp = 0
-            self.var_chave.set("")
-            config.salvar(self.empresa)
-            self._trocar_banco_perfil()
-            self._atualizar_campos_empresa_erp()
-            self._atualizar_rotulo_chave()
-            self._atualizar_cabecalhos_modo()
-            self.ent_chave.focus_set()
+        selecionada = self.grade_empresas.selection()
+        if not selecionada or selecionada[0] == config.chave_banco_perfil(self.empresa):
             return
-        item = self._mapa_empresas_salvas.get(rot)
+        item = self._mapa_empresas_salvas.get(selecionada[0])
         if not item:
             return
         self.empresa.erp_url = str(item.get("erp_url") or self.empresa.erp_url)
@@ -787,14 +1094,20 @@ class App(tk.Tk):
         self.vars["conector_id"].set(self.empresa.conector_id)
         self.vars["pasta_mockup"].set(self.empresa.pasta_mockup)
         self.var_chave.set("")
+        estava_automatico = self.automatico
+        self.empresa.envio_automatico = False
+        self.var_envio_auto.set(False)
+        self._aplicar_config_auto()
         config.salvar(self.empresa)
         self._trocar_banco_perfil()
+        self._listar_empresas()
         self._atualizar_campos_empresa_erp()
         self._atualizar_rotulo_chave()
         self._atualizar_cabecalhos_modo()
-        self._mostrar_status_empresa(
-            f"Empresa ativa: {self.empresa.nome_fantasia or self.empresa.razao_social}.", nivel="ok"
-        )
+        aviso = f"Empresa ativa: {self.empresa.nome_fantasia or self.empresa.razao_social}."
+        if estava_automatico:
+            aviso += " Envio automático desligado. Para ativá-lo, use Editar conexão."
+        self._mostrar_status_empresa(aviso, nivel="aviso" if estava_automatico else "ok")
 
     def _aplicar_empresa_erp(self, res_emp: dict) -> None:
         info = res_emp.get("empresa") if isinstance(res_emp, dict) else None
@@ -822,7 +1135,7 @@ class App(tk.Tk):
         self._trocar_banco_perfil(rascunho)
         self._sinal_status = (True, "Conectado")
         self._mostrar_status_empresa("Empresa conectada ao Macuxi ERP.", nivel="ok")
-        self._atualizar_combo_empresas_salvas()
+        self._listar_empresas()
         self._atualizar_campos_empresa_erp()
         self._atualizar_rotulo_chave()
         self._atualizar_cabecalhos_modo()
@@ -841,12 +1154,12 @@ class App(tk.Tk):
         self.lbl_empresa_status.config(text=f"{icone} {texto}", bg=bg, fg=fg)
         self.bt_fechar_emp_status.config(bg=bg, fg=fg)
         if self.faixa_empresa_status.winfo_manager() != "pack":
-            self.faixa_empresa_status.pack(fill="x", pady=(0, 8), before=self.colunas_emp)
+            self.faixa_empresa_status.pack(fill="x", pady=(0, 4), before=self.colunas_emp)
 
     def _atualizar_rotulo_chave(self) -> None:
         chave = self._ler_chave_ativa()
         if chave:
-            self.lbl_chave.config(text=f"Salva: {config.prefixo(chave)}", foreground=VERDE)
+            self.lbl_chave.config(text=f"Chave salva: {config.prefixo(chave)}", foreground=VERDE)
         else:
             self.lbl_chave.config(text="Sem chave", foreground=AMBAR)
 
@@ -885,19 +1198,6 @@ class App(tk.Tk):
         if url:
             webbrowser.open(url)
 
-    def _campo(self, f, linha: int, nome: str, rotulo: str, *, obrigatorio: bool = False) -> ttk.Entry:
-        if obrigatorio:
-            self._rotulo_obrigatorio(
-                f, rotulo, registrar_ast=getattr(self, "_asteriscos_obrigatorios_empresa", None)
-            ).grid(row=linha, column=0, sticky="w", pady=4, padx=(0, 10))
-        else:
-            ttk.Label(f, text=rotulo, style="Card.TLabel").grid(row=linha, column=0, sticky="w", pady=4, padx=(0, 10))
-        v = tk.StringVar(value=str(getattr(self.empresa, nome)))
-        self.vars[nome] = v
-        ent = ttk.Entry(f, textvariable=v, style="Obrigatorio.TEntry" if obrigatorio else "TEntry")
-        ent.grid(row=linha, column=1, sticky="ew", pady=4)
-        return ent
-
     def _atualizar_cabecalhos_modo(self) -> None:
         conector = self.vars["conector_id"].get().strip() if hasattr(self, "vars") and "conector_id" in self.vars else self.empresa.conector_id
         erp_url = self.vars["erp_url"].get().strip() if hasattr(self, "vars") and "erp_url" in self.vars else self.empresa.erp_url
@@ -912,27 +1212,30 @@ class App(tk.Tk):
             )
             self.lbl_dominio_emp.config(text=f"@{config.dominio_empresa(sub, erp_url)}", fg=AZUL_NOITE)
 
-    def _salvar_empresa(self, conectar: bool | None = None) -> None:
+    def _salvar_empresa(self, conectar: bool | None = None, *, nova: bool = False) -> None:
         url_anterior = self.empresa.erp_url
         conector_anterior = self.empresa.conector_id
         chave_nova = self.var_chave.get().strip()
         for nome, v in self.vars.items():
             valor = v.get().strip()
-            if nome == "intervalo_min":
-                try:
-                    setattr(self.empresa, nome, max(1, int(valor or 15)))
-                except ValueError:
-                    setattr(self.empresa, nome, 15)
-                    v.set("15")
-            else:
-                setattr(self.empresa, nome, valor)
+            setattr(self.empresa, nome, int(valor) if nome == "intervalo_min" else valor)
         self.empresa.modo_api = config.MODO_REST_V1
         self.empresa.envio_automatico = bool(self.var_envio_auto.get())
         trocou_destino = self.empresa.erp_url != url_anterior or self.empresa.conector_id != conector_anterior
-        if trocou_destino or chave_nova:
+        if nova or trocou_destino or chave_nova:
             self.empresa.empresa_conectada = False
+            self.empresa.razao_social = ""
+            self.empresa.nome_fantasia = ""
             self.empresa.cnpj = ""
+            self.empresa.cidade = ""
+            self.empresa.uf = ""
+            self.empresa.subdominio_empresa = ""
+            self.empresa.filiais_erp = 0
             self._trocar_banco_perfil()
+        elif self.empresa.empresa_conectada:
+            config.registrar_empresa_salva(self.empresa)
+        self._listar_empresas()
+        self._atualizar_campos_empresa_erp()
         config.salvar(self.empresa)
         if chave_nova:
             no_cofre = config.gravar_chave(config.chave_banco_perfil(self.empresa), chave_nova)
@@ -949,6 +1252,9 @@ class App(tk.Tk):
             f"{'ligado ' + str(self.empresa.intervalo_min) + 'm' if self.empresa.envio_automatico else 'desligado'})."
         )
 
+        if (nova or trocou_destino) and not chave_nova:
+            self._mostrar_status_empresa("Rascunho local aberto.", nivel="ok")
+            return
         deve_conectar = (not os.environ.get("PYTEST_CURRENT_TEST")) if conectar is None else bool(conectar)
         chave_atual = self._ler_chave_ativa()
         if deve_conectar and chave_atual:
@@ -996,28 +1302,35 @@ class App(tk.Tk):
         self._em_fundo(rodar)
 
     def _carregar_pasta_csv(self, pasta_forcada: str | Path | None = None) -> tk.Toplevel | None:
+        if self._editor_aberto():
+            return None
         if (self.vars["erp_url"].get().strip(), self.vars["conector_id"].get().strip()) != (
             self.empresa.erp_url, self.empresa.conector_id,
         ):
             messagebox.showwarning("Perfil da importação", "Salve o endereço e o conector antes de importar os CSVs.")
             return None
         if pasta_forcada is None:
+            geracao = self._geracao_perfil
             inicial = str(self.empresa.pasta_csv) if self.empresa.pasta_csv.exists() else str(config.pasta_programa())
             escolhida = filedialog.askdirectory(title="Selecione a pasta com os 8 arquivos CSV", initialdir=inicial)
-            if not escolhida:
+            if not escolhida or not self._mesmo_perfil(geracao):
                 return None
             pasta = Path(escolhida)
         else:
             pasta = Path(pasta_forcada)
         return self._abrir_popup_check_csv(pasta)
 
-    def _abrir_popup_check_csv(self, pasta: Path) -> tk.Toplevel:
+    def _abrir_popup_check_csv(self, pasta: Path) -> tk.Toplevel | None:
         geracao = self._geracao_perfil
-        rel = validar_pasta_csv(pasta)
+        try:
+            rel = validar_pasta_csv(pasta)
+        except (csv.Error, UnicodeError, OSError):
+            messagebox.showwarning("Conferência da pasta CSV", "Verifique os arquivos e a codificação UTF-8.", parent=self)
+            return None
 
         jan = tk.Toplevel(self)
         jan.title("Conferência da pasta CSV")
-        jan.geometry("1020x480")
+        jan.geometry(f"{min(1020, self.winfo_screenwidth() - 48)}x480")
         jan.minsize(820, 400)
         jan.configure(bg=PEROLA)
         jan.transient(self)
@@ -1043,14 +1356,17 @@ class App(tk.Tk):
             if geracao != self._geracao_perfil:
                 jan.destroy()
                 return
+            res = self._importar_csv(pasta, parent=jan, conferencia=rel)
+            if res is None:
+                faixa_r.config(bg=VERMELHO_BG, highlightbackground=VERMELHO)
+                resumo_r.config(text="Importação interrompida. Confira os arquivos e tente novamente.",
+                                bg=VERMELHO_BG, fg=VERMELHO)
+                return
             self.vars["pasta_mockup"].set(str(pasta))
             self.empresa.pasta_mockup = str(pasta)
             config.salvar(self.empresa)
-            res = self.banco.importar_pasta(pasta)
             novas = sum(r.get("novas", 0) for r in res.values())
             alteradas = sum(r.get("alteradas", 0) for r in res.values())
-            self._atualizar_resumo_base_local()
-            self._listar_dados()
             self._mostrar_status_empresa(
                 f"Pasta CSV importada: {_fmt_int(rel['total_validas'])} linhas válidas "
                 f"({_fmt_int(novas)} novas, {_fmt_int(alteradas)} alteradas).",
@@ -1094,9 +1410,10 @@ class App(tk.Tk):
             )
         faixa_r = tk.Frame(corpo, bg=bg_r, highlightbackground=fg_r, highlightthickness=1)
         faixa_r.pack(fill="x", pady=(0, 10))
-        tk.Label(
+        resumo_r = tk.Label(
             faixa_r, text=txt_r, bg=bg_r, fg=fg_r, font=("Segoe UI", 9, "bold"), anchor="w", padx=10, pady=6
-        ).pack(fill="x")
+        )
+        resumo_r.pack(fill="x")
 
         wrap = ttk.Frame(corpo)
         wrap.pack(fill="both", expand=True)
@@ -1162,13 +1479,15 @@ class App(tk.Tk):
         jan._bt_confirmar = bt_confirmar  # type: ignore[attr-defined]
         jan._grade_csv = tv  # type: ignore[attr-defined]
         jan._rodape_csv = rodape  # type: ignore[attr-defined]
+        jan.update_idletasks()
+        jan.grab_set()
         return jan
 
     def _reiniciar_sincronizacao(self) -> None:
         if self.rodando:
             messagebox.showwarning("Em andamento", "Pare a sincronização antes de reiniciar o estado local.")
             return
-        if not messagebox.askyesno(
+        if not self._confirmar_no_perfil(
             "Reiniciar sincronização",
             "Limpar lotes pendentes e retornos recebidos do ERP "
             "(pedidos, pré-cadastros, notas fiscais e títulos) para sincronizar do zero?\n\n"
@@ -1205,7 +1524,14 @@ class App(tk.Tk):
     def _agendar_proximo_envio_auto(self) -> None:
         if not self.automatico:
             return
-        self._after_auto_id = self.after(max(1, int(self.empresa.intervalo_min)) * 60_000, self._tique)
+        intervalo = _intervalo_envio(self.empresa.intervalo_min)
+        if intervalo is None:
+            self.empresa.envio_automatico = False
+            self.var_envio_auto.set(False)
+            self._aplicar_config_auto()
+            self._mostrar_status_empresa("Envio automático desligado. Corrija o intervalo em Editar conexão.", nivel="aviso")
+            return
+        self._after_auto_id = self.after(intervalo * 60_000, self._tique)
 
     def _tique(self) -> None:
         self._after_auto_id = None
@@ -1215,10 +1541,10 @@ class App(tk.Tk):
         self._agendar_proximo_envio_auto()
 
     def _limpar_chave(self) -> None:
-        if messagebox.askyesno("Limpar chave", f"Remover a chave guardada para o conector '{self.empresa.conector_id}'?"):
+        if self._confirmar_no_perfil("Limpar chave", f"Remover a chave guardada para o conector '{self.empresa.conector_id}'?"):
             config.remover_chave(config.chave_banco_perfil(self.empresa))
-            if self.empresa.cnpj:
-                config.remover_chave(self._perfil_ativo_id())
+            if legado := self._perfil_legado_unico():
+                config.remover_chave(legado)
             self.var_chave.set("")
             self._atualizar_rotulo_chave()
             self._mostrar_status_empresa("Chave removida do cofre.", nivel="aviso")
@@ -1571,11 +1897,11 @@ class App(tk.Tk):
         self.hist.bind("<Double-1>", self._ver_erros)
         self.hist.bind("<<TreeviewSelect>>", lambda _e: self._atualizar_detalhe_hist(), add="+")
 
-        # Faixa vermelha condicional para erros da linha selecionada (compacta, sem empurrar rodapé)
+        # Detalhe da seleção, com aviso neutro para operações não aplicáveis.
         self.faixa_erro_log = tk.Frame(self.painel_log, bg=VERMELHO_BG, highlightbackground=VERMELHO, highlightthickness=1)
         self.lbl_erro_log = tk.Label(
             self.faixa_erro_log, text="", bg=VERMELHO_BG, fg=VERMELHO,
-            font=("Segoe UI", 9), anchor="w", padx=8, pady=3,
+            font=("Segoe UI", 9), anchor="w", justify="left", padx=8, pady=3,
         )
         self.lbl_erro_log.pack(fill="x")
 
@@ -1817,7 +2143,7 @@ class App(tk.Tk):
         elif status == "aviso":
             cor_live = AMBAR
             prefixo_live = "⚠"
-            status_ep_txt = "⚠ Trava 30%"
+            status_ep_txt = "⚠ Trava 30%" if dados.get("estado_lote") == "aguardando_confirmacao" else "⚠ Pendências"
             tag_ep = "alerta"
         elif status in ("erro", "parado"):
             cor_live = VERMELHO
@@ -1872,19 +2198,61 @@ class App(tk.Tk):
             alvo = next((e for e in self._endpoints_filtrados if e.recurso in REC_PARA_CAD), self._endpoints_filtrados[0])
             self.grade_ep.selection_set(alvo.id)
             self.grade_ep.see(alvo.id)
-            self._ao_selecionar_endpoint()
+        self._ao_selecionar_endpoint()
         self._atualizar_tags_selecao_treeview(self.grade_ep)
+
+    def _limpar_endpoint_selecionado(self) -> None:
+        self._endpoint_atual = None
+        self._geracao_endpoint = None
+        self._exemplo_pagamento = None
+        self.bt_exec_ep.state(["disabled"])
+        self.lbl_ep_meta.config(text="")
+        self.lbl_ep_url.config(text="")
+        self.var_ep_param1.set("")
+        self.var_ep_param2.set("")
+        self.var_ep_query.set("")
+        self.linha_ep_params.grid_remove()
+        self.txt_ep_corpo.config(state="normal")
+        self.txt_ep_corpo.delete("1.0", "end")
+        self.txt_ep_corpo.config(state="disabled")
+        self.q_ep_req.grid_remove()
+        self.frame_json.rowconfigure(4, weight=0)
+        self._exibir_resultado_endpoint(None)
+        self.grade_dados.delete(*self.grade_dados.get_children())
+        self.lbl_dados_info.config(text="")
+        self._alternar_painel_dir("json", explicito=False)
 
     def _ao_selecionar_endpoint(self) -> None:
         sel = self.grade_ep.selection()
-        if not sel:
-            return
-        spec = ep.ENDPOINTS_POR_ID.get(sel[0])
+        spec = ep.ENDPOINTS_POR_ID.get(sel[0]) if sel else None
         if not spec:
+            self._limpar_endpoint_selecionado()
+            return
+        # A atualização de status também dispara TreeviewSelect. Preserve a edição.
+        if self._endpoint_atual == spec and self._geracao_endpoint == self._geracao_perfil:
             return
         self._endpoint_atual = spec
+        self._geracao_endpoint = None
         self._preencher_painel_json(spec)
+        self._geracao_endpoint = self._geracao_perfil
+        self.bt_exec_ep.state(["!disabled"])
         self._alternar_painel_dir(self._preferencia_painel_dir, explicito=False)
+
+    def _plano_pagamento(self, sufixo: str) -> ep.PlanoPagamento:
+        return ep.planejar_pagamento(
+            self._consultas_pagamento.get("forma_pagamento", {}),
+            self._consultas_pagamento.get("prazo_pagamento", {}),
+            sufixo,
+        )
+
+    def _avisar_exemplo_pagamento(self, motivo: str) -> None:
+        self.lbl_ep_resp_status.config(text="Exemplo não aplicável", foreground=AMBAR)
+        self.txt_ep_resp.config(state="normal")
+        self.txt_ep_resp.delete("1.0", "end")
+        self.txt_ep_resp.insert("1.0", motivo + "\n\nPara atualizar o exemplo, execute GET /v1/formas-pagamento e "
+                                 "GET /v1/prazos-pagamento com os filtros padrão e volte a esta rota. "
+                                 "Você também pode informar seu próprio JSON.")
+        self.txt_ep_resp.config(state="disabled")
 
     def _preencher_painel_json(self, spec: ep.EspecificacaoEndpoint) -> None:
         badge_ro = " · Somente leitura" if spec.somente_leitura else ""
@@ -1896,8 +2264,12 @@ class App(tk.Tk):
             meta = f"Escopo: {esc}{mod_txt}{badge_ro}"
         self.lbl_ep_meta.config(text=f"{spec.resumo} — {meta}")
 
+        self._exemplo_pagamento = None
+        sufixo = uuid4().hex[:12].upper() if spec.exemplo_pagamento else None
+        plano = self._plano_pagamento(sufixo) if sufixo else None
         params, query, corpo = ep.gerar_exemplo_endpoint(
             spec, banco=self.banco, conector_id=self.empresa.conector_id, versao_simulador=VERSAO_SIMULADOR,
+            sufixo_sim=sufixo, plano_pagamento=plano,
         )
         p_nomes = spec.parametros_caminho
         if not p_nomes:
@@ -1933,6 +2305,10 @@ class App(tk.Tk):
             self.frame_json.rowconfigure(4, weight=0)
         self._atualizar_url_endpoint()
         self._exibir_resultado_endpoint(self._resultados_endpoints.get(spec.id))
+        if plano and sufixo:
+            self._exemplo_pagamento = (params, query, corpo, sufixo, plano)
+            if motivo := plano.motivo_avulso(spec):
+                self._avisar_exemplo_pagamento(motivo)
 
     def _coletar_params_endpoint(self, spec: ep.EspecificacaoEndpoint) -> dict[str, str]:
         p_nomes = spec.parametros_caminho
@@ -1999,6 +2375,19 @@ class App(tk.Tk):
 
     def _registrar_resultado_ep_ui(self, res: ResultadoSimulacaoEndpoint) -> None:
         self._resultados_endpoints[res.spec.id] = res
+        cad = res.spec.cadastro_local
+        if cad in ("forma_pagamento", "prazo_pagamento"):
+            if not res.spec.eh_leitura:
+                self._consultas_pagamento.clear()
+            elif not res.spec.parametros_caminho:
+                # Resultados por ID, filtrados ou paginados não comprovam disponibilidade.
+                self._consultas_pagamento.pop(cad, None)
+                query = parse_qs(urlsplit(res.caminho_resolvido).query, keep_blank_values=True)
+                dados = res.resposta.json
+                if (res.ok and isinstance(dados, dict) and dados.get("tem_mais") is False
+                        and not dados.get("proximo_cursor") and query.get("incluir_inativos") == ["true"]
+                        and set(query) <= {"limite", "incluir_inativos"}):
+                    self._consultas_pagamento[cad] = dados
         self._status_live_endpoint.pop(res.spec.id, None)
         if res.spec.id in self.grade_ep.get_children():
             http_txt, status_txt, tag = self._status_coluna_endpoint(res.spec)
@@ -2013,6 +2402,7 @@ class App(tk.Tk):
 
     def _limpar_resultados_endpoints(self) -> None:
         self._resultados_endpoints.clear()
+        self._consultas_pagamento.clear()
         self._status_recurso.clear()
         self._status_live_endpoint.clear()
         self._sinal_status = None
@@ -2021,34 +2411,41 @@ class App(tk.Tk):
             self.pb_live["value"] = 0
         self._mostrar_erro_403(None)
         self._mostrar_saude_servidor(None)
-        self._listar_endpoints()
         self._exibir_resultado_endpoint(None)
+        self._listar_endpoints()
         self._listar_hist()
 
     # ------------------------------------------------------------------------------------------------------- Painel de Dados (dentro de Endpoints)
     def _listar_dados(self) -> None:
         tipo, chave = self._recurso_dados_atual()
-        self.grade_dados.delete(*self.grade_dados.get_children())
+        grade = self.grade_dados
+        busca = self.var_busca_dados.get().strip()
+        contexto = (self._geracao_perfil, tipo, chave, busca)
+        mesma_lista = contexto == getattr(self, "_contexto_lista", None)
+        self._contexto_lista = contexto
+        selecionados = grade.selection()
+        foco = grade.focus()
+        x, y = grade.xview()[0], grade.yview()[0]
+        grade.delete(*grade.get_children())
         if tipo is None or chave is None:
             return
-        busca = self.var_busca_dados.get().strip() if hasattr(self, "var_busca_dados") else ""
         centradas = {"ativo", "uf", "conta_como_real"}
         direita = set(k.COLUNAS_MOEDA) | {"saldo", "desconto_maximo_pct", "parcela", "total_parcelas", "caixa_master_quantidade", "oc_quantidade_escala4"}
 
         def _configurar_colunas(cols_tabela: list[str]) -> None:
-            self.grade_dados["columns"] = cols_tabela
+            grade["columns"] = cols_tabela
             for c in cols_tabela:
                 anc = "center" if c in centradas else ("e" if c in direita else "w")
                 larg = self._largura_coluna_dados(c)
-                self.grade_dados.heading(c, text=k.rotulo_coluna(c), anchor=anc)
-                self.grade_dados.column(c, width=larg, minwidth=max(64, larg - 24), anchor=anc, stretch=False)
+                grade.heading(c, text=k.rotulo_coluna(c), anchor=anc)
+                grade.column(c, width=larg, minwidth=max(64, larg - 24), anchor=anc, stretch=False)
 
         if tipo == "local":
             cols = k.colunas(chave)
             _configurar_colunas(cols)
             linhas = self.banco.linhas(chave, busca, 1000)
             for ln in linhas:
-                self.grade_dados.insert("", "end", iid=ln["external_id"], values=[k.valor_exibido(c, ln.get(c)) for c in cols])
+                grade.insert("", "end", iid=ln["external_id"], values=[k.valor_exibido(c, ln.get(c)) for c in cols])
             total = self.banco.contar(chave)
             self.painel_dir.config(text=f"Dados — {k.ROTULOS[chave]} ({_fmt_int(total)})")
             txt_info = f"Exibindo {_fmt_int(len(linhas))} de {_fmt_int(total)}" if len(linhas) < total else ""
@@ -2057,7 +2454,7 @@ class App(tk.Tk):
             _configurar_colunas(cols)
             linhas = self.banco.listar_recebidos(chave, busca, 1000)
             for ln in linhas:
-                self.grade_dados.insert("", "end", iid=str(ln["id"]), values=[k.valor_exibido(c, ln.get(c)) for c in cols])
+                grade.insert("", "end", iid=str(ln["id"]), values=[k.valor_exibido(c, ln.get(c)) for c in cols])
             total = self.banco.contar_recebidos(chave)
             rec = k.TABELA_PARA_RECURSO_RETORNO[chave]
             rot = str(k.RECURSOS_RETORNO_ERP[rec]["rotulo_curto"])
@@ -2065,7 +2462,13 @@ class App(tk.Tk):
             self.painel_dir.config(text=f"Recebidos do ERP — {rot} ({_fmt_int(total)}){sufixo_ro}")
             txt_info = f"Exibindo {_fmt_int(len(linhas))} de {_fmt_int(total)}" if len(linhas) < total else ""
 
-        self._atualizar_tags_selecao_treeview(self.grade_dados)
+        if mesma_lista:
+            grade.xview_moveto(x)
+            grade.yview_moveto(y)
+            grade.selection_set([item for item in selecionados if grade.exists(item)])
+            if foco and grade.exists(foco):
+                grade.focus(foco)
+        self._atualizar_tags_selecao_treeview(grade)
         if txt_info:
             self.lbl_dados_info.config(text=txt_info)
             if self.lbl_dados_info.winfo_manager() != "pack":
@@ -2080,7 +2483,7 @@ class App(tk.Tk):
             return None
         tipo, chave = self._recurso_dados_atual()
         if tipo == "local" and chave:
-            return next((ln for ln in self.banco.linhas(chave, sel[0], 50) if ln["external_id"] == sel[0]), None)
+            return self.banco.obter(chave, sel[0])
         if tipo == "retorno" and chave:
             return next((ln for ln in self.banco.listar_recebidos(chave, sel[0], 50) if str(ln["id"]) == sel[0]), None)
         return None
@@ -2109,10 +2512,10 @@ class App(tk.Tk):
             messagebox.showinfo(f"Detalhe · {rot}", "\n".join(linhas_txt))
 
     def _dica_formulario(self, cols_form: list[str]) -> str:
-        partes = ["Booleanos: 1/0"]
+        partes = ["Ativo: 1 = sim, 0 = não"]
         if any("cents" in c for c in cols_form):
             partes.append("Valores em centavos (2899 = R$ 28,99)")
-        if any("data" in c or "validade" in c or "vencimento" in c for c in cols_form):
+        if any("data" in c or "validade" in c or "vencimento" in c or "vigencia" in c or c == "previsao_chegada_em" for c in cols_form):
             partes.append("Datas: AAAA-MM-DD")
         if any("codigo_uf" in c or "codigo_municipio" in c for c in cols_form):
             partes.append("IBGE: UF (2d) + município (7d)")
@@ -2120,65 +2523,115 @@ class App(tk.Tk):
             partes.append("Listas separadas por |")
         return " · ".join(partes)
 
+    def _fechar_app(self) -> None:
+        # O X da janela principal também deve respeitar a ficha ativa.
+        if not self._editor_aberto():
+            self.destroy()
+
+    def _editor_aberto(self) -> bool:
+        for janela in self.winfo_children():
+            if isinstance(janela, tk.Toplevel):
+                janela.lift()
+                return True
+        return False
+
     def _formulario(self, cad: str, linha: dict, novo: bool) -> None:
-        geracao = self._geracao_perfil
-        jan = tk.Toplevel(self)
-        jan.title(("Novo · " if novo else "Editar · ") + k.ROTULOS[cad])
-        jan.configure(bg=PEROLA)
-        jan.transient(self)
-        jan.bind("<Escape>", lambda _e: jan.destroy())
-        corpo = ttk.Frame(jan, padding=12)
-        corpo.pack(fill="both", expand=True)
-        vs: dict[str, tk.StringVar] = {}
+        if self._editor_aberto():
+            return
+        campos = [c for c in k.colunas(cad) if c not in ("alterado_em", "referencias_adicionais")]
         obrig = {c.nome for c in k.CAMPOS[cad] if c.obrigatorio} | {"external_id"}
-        cols_form = [col for col in k.colunas(cad) if col != "alterado_em"]
-        num_colunas = 3 if len(cols_form) > 36 else (2 if len(cols_form) > 18 else 1)
-        linhas_por_col = (len(cols_form) + num_colunas - 1) // num_colunas
-        colspan_total = num_colunas * 2
-        largura_entry = 22 if num_colunas == 3 else (32 if num_colunas == 2 else 50)
-        for i, c in enumerate(cols_form):
-            col_bloco = (i // linhas_por_col) if num_colunas > 1 else 0
-            row_i = (i % linhas_por_col) if num_colunas > 1 else i
-            col_base = col_bloco * 2
-            pad_lbl = (14, 6) if col_bloco > 0 else (0, 6)
-            rot_campo = k.rotulo_coluna(c)
-            eh_obrig = c in obrig
-            if eh_obrig:
-                self._rotulo_obrigatorio(
-                    corpo, rot_campo, style_frame="TFrame", style_lbl="TLabel", bg=PEROLA
-                ).grid(row=row_i, column=col_base, sticky="w", pady=2, padx=pad_lbl)
-            else:
-                ttk.Label(corpo, text=rot_campo).grid(row=row_i, column=col_base, sticky="w", pady=2, padx=pad_lbl)
-            vs[c] = tk.StringVar(value=linha.get(c) or ("1" if c == "ativo" and novo else ""))
-            ent = ttk.Entry(
-                corpo, textvariable=vs[c], width=largura_entry,
-                style="Obrigatorio.TEntry" if eh_obrig else "TEntry",
-            )
-            ent.grid(row=row_i, column=col_base + 1, sticky="w", pady=2)
-            if c == "external_id" and not novo:
-                ent.state(["disabled"])
-        linha_base = linhas_por_col + 1
-        ttk.Label(corpo, text=self._dica_formulario(cols_form), style="Apoio.TLabel").grid(
-            row=linha_base, column=0, columnspan=colspan_total, sticky="w", pady=(8, 0)
-        )
-        var_enviar = tk.BooleanVar(value=False)
-        ttk.Checkbutton(corpo, text="Enviar também ao ERP agora", variable=var_enviar).grid(
-            row=linha_base + 1, column=0, columnspan=colspan_total, sticky="w", pady=(4, 0)
-        )
+        colunas = 1 if len(campos) < 6 else 2 if len(campos) <= 12 else 3
+        titulo = ("Novo registro" if novo else "Editar registro") + " · " + k.ROTULOS[cad]
+        origem = self.grade_dados if self._modo_painel_dir == "dados" else self.grade_ep
+        jan = JanelaCadastro(self, titulo, origem, {1: 490, 2: 720, 3: 996}[colunas])
+        posicao = 0
+        for nome in campos:
+            valor = linha.get(nome) or ("1" if nome == "ativo" and novo else "")
+            texto = k.rotulo_coluna(nome)
+            if nome in k.COLUNAS_MOEDA:
+                texto += " (centavos)"
+            linha_inteira = nome in ("aplicacao", "similares")
+            if linha_inteira:
+                posicao += -posicao % colunas
+            campo = jan.campo(nome, texto, valor, *divmod(posicao, colunas), obrigatorio=nome in obrig)
+            if linha_inteira:
+                campo.grid_configure(columnspan=colunas)
+            posicao += colunas if linha_inteira else 1
+            if nome == "external_id" and not novo:
+                campo.state(["disabled"])
+        rodape = 2 * ((posicao + colunas - 1) // colunas)
+        if cad == "produto":
+            ttk.Separator(jan.corpo).grid(row=rodape, column=0, columnspan=colunas, sticky="ew", padx=6, pady=8)
+            jan.referencias = ReferenciasProduto(jan.corpo, linha.get("referencias_adicionais") or "")
+            jan.referencias.grid(row=rodape + 1, column=0, columnspan=colunas, sticky="ew", padx=6, pady=4)
+            rodape += 2
+        ttk.Label(jan.corpo, text=self._dica_formulario(campos), style="CardApoio.TLabel",
+                  wraplength=jan.largura - 72).grid(row=rodape, column=0, columnspan=colunas, sticky="w", pady=6, padx=6)
+        enviar = tk.BooleanVar(jan, value=False)
+        jan.variaveis["enviar"] = enviar
+        ttk.Checkbutton(jan.rodape, text="Enviar também ao ERP agora", variable=enviar).pack(side="right")
 
         def gravar() -> None:
-            if geracao != self._geracao_perfil:
-                jan.destroy()
+            if not jan.perfil_ativo():
                 return
-            dados = {c: v.get().strip() for c, v in vs.items()}
+            valores = jan.valores()
+            enviar_agora = valores.pop("enviar")
+            dados = {c: valor if c == "referencias_adicionais" else valor.strip() for c, valor in valores.items()}
+            if not novo:
+                dados["external_id"] = linha["external_id"]
+            if not dados["external_id"]:
+                messagebox.showwarning("Novo registro", "Informe o código externo.", parent=jan)
+                jan.focar(jan.entradas["external_id"])
+                return
+            if jan.referencias is not None and not jan.referencias.validar():
+                return
             _, erros = k.para_registro(cad, dados)
-            if erros and not messagebox.askyesno("Conferência", "O ERP vai recusar esta linha:\n\n" + "\n".join(erros) + "\n\nGravar mesmo assim?"):
+            if erros:
+                avisos = []
+                for erro in erros:
+                    nome, separador, detalhe = erro.partition(": ")
+                    avisos.append(k.rotulo_coluna(nome) + separador + detalhe.replace("codigo_uf", "código da UF"))
+                if not messagebox.askyesno(
+                    "Conferência", "O ERP vai recusar esta linha:\n\n" + "\n".join(avisos) + "\n\nGravar mesmo assim?",
+                    parent=jan, default="no",
+                ) or not jan.perfil_ativo():
+                    return
+            try:
+                gravado = self.banco.gravar_manual(cad, dados, original=None if novo else linha)
+            except ValueError as exc:
+                messagebox.showwarning("Não foi possível gravar", str(exc), parent=jan)
+                if novo:
+                    jan.focar(jan.entradas["external_id"])
+                elif cad == "estoque":
+                    for nome in ("filial_external_id", "produto_external_id"):
+                        if dados[nome] != (linha.get(nome) or ""):
+                            jan.focar(jan.entradas[nome])
+                            break
                 return
-            self.banco.gravar(cad, dados)
-            enviar_agora = bool(var_enviar.get())
+            except sqlite3.Error:
+                messagebox.showerror("Não foi possível gravar", "Verifique o banco local e tente novamente.", parent=jan)
+                return
+            if not gravado:
+                if novo:
+                    messagebox.showwarning(
+                        "Código externo em uso", "Use outro código externo ou edite o registro existente.", parent=jan,
+                    )
+                    jan.entradas["external_id"].focus_set()
+                elif messagebox.askyesno(
+                    "Registro alterado", "O registro foi alterado ou excluído. Descartar esta edição e recarregar?",
+                    parent=jan, default="no",
+                ) and jan.perfil_ativo():
+                    atual = self.banco.obter(cad, dados["external_id"])
+                    jan.fechar()
+                    self._listar_dados()
+                    if atual:
+                        self._formulario(cad, atual, novo=False)
+                return
+
             campos_alt = {c for c, val in dados.items() if (linha.get(c) or "") != val}
-            jan.destroy()
-            self._listar_dados()
+            jan.fechar()
+            if self._modo_painel_dir == "dados":
+                self._listar_dados()
             self._atualizar_resumo_base_local()
             if enviar_agora:
                 if novo:
@@ -2186,17 +2639,14 @@ class App(tk.Tk):
                 elif campos_alt:
                     self._executar_unitario_patch(cad, dados["external_id"], dados, campos_alt)
 
-        ttk.Button(corpo, text="Gravar", style="Primary.TButton", command=gravar).grid(
-            row=linha_base + 2, column=0, sticky="w", pady=(10, 0)
-        )
-        ttk.Button(corpo, text="Cancelar", command=jan.destroy).grid(
-            row=linha_base + 2, column=1, sticky="w", padx=(6, 0), pady=(10, 0)
-        )
+        jan.abrir("Gravar", gravar, "external_id" if novo else "ativo")
 
     def _executar_unitario_post(self, cad: str, dados: dict) -> None:
         cli = self._cliente(exigir_rest=True)
         if not cli:
             return
+        if cad in ("forma_pagamento", "prazo_pagamento"):
+            self._consultas_pagamento.clear()
 
         caminho_banco = self.banco.caminho
 
@@ -2221,6 +2671,8 @@ class App(tk.Tk):
         cli = self._cliente(exigir_rest=True)
         if not cli:
             return
+        if cad in ("forma_pagamento", "prazo_pagamento"):
+            self._consultas_pagamento.clear()
 
         caminho_banco = self.banco.caminho
 
@@ -2248,8 +2700,9 @@ class App(tk.Tk):
         if not ln:
             return
         if tipo == "retorno" and chave == "pedidos_erp":
+            geracao = self._geracao_perfil
             motivo = simpledialog.askstring("Cancelar pedido", f"Informe o motivo para cancelar o pedido {ln.get('numero_erp') or ln['id']}:")
-            if not motivo:
+            if not motivo or not self._mesmo_perfil(geracao):
                 return
             cli = self._cliente(exigir_rest=True)
             if not cli:
@@ -2273,7 +2726,7 @@ class App(tk.Tk):
 
         if tipo == "retorno" and chave == "titulos_erp":
             ref_tit = ln.get("external_id") or ln["id"]
-            if not messagebox.askyesno("Cancelar título", f"Cancelar logicamente o título {ref_tit} no ERP?"):
+            if not self._confirmar_no_perfil("Cancelar título", f"Cancelar o título {ref_tit} no ERP?"):
                 return
             cli = self._cliente(exigir_rest=True)
             if not cli:
@@ -2298,12 +2751,14 @@ class App(tk.Tk):
 
         if tipo != "local" or not chave:
             return
-        if messagebox.askyesno("Inativar", f"Inativar {ln['external_id']}? O ERP recebe a exclusão lógica (ativo = não)."):
+        if self._confirmar_no_perfil("Inativar", f"Inativar {ln['external_id']}?"):
             self.banco.inativar(chave, ln["external_id"])
             self._listar_dados()
             if self._ler_chave_ativa():
                 cli = self._cliente(exigir_rest=True)
                 if cli:
+                    if chave in ("forma_pagamento", "prazo_pagamento"):
+                        self._consultas_pagamento.clear()
                     caminho_banco = self.banco.caminho
 
                     def rodar_del() -> None:
@@ -2326,7 +2781,7 @@ class App(tk.Tk):
         if tipo != "local" or not cad:
             return
         ln = self._dado_selecionado()
-        if ln and messagebox.askyesno("Excluir", f"Excluir {ln['external_id']} só do banco simulado?\nNo ERP ele continua; para tirar de lá, use Inativar."):
+        if ln and self._confirmar_no_perfil("Excluir", f"Excluir {ln['external_id']} só do banco simulado?\nPara tirar do ERP, use Inativar."):
             self.banco.excluir(cad, ln["external_id"])
             self._listar_dados()
             self._atualizar_resumo_base_local()
@@ -2347,20 +2802,58 @@ class App(tk.Tk):
         else:
             messagebox.showwarning("Conferência", f"{k.ROTULOS[cad]}: problemas em {total} linha(s):\n\n" + "\n".join(f"{n} × {e}" for e, n in sorted(problemas.items())))
 
+    def _importar_inicial(self, geracao: int) -> None:
+        # A lista e o perfil podem ter mudado enquanto a janela principal abria.
+        if (geracao == self._geracao_perfil and self.grab_current() is None and self.empresa.pasta_csv.exists()
+                and not any(self.banco.contar(c) for c in k.ORDEM)):
+            self._importar_pasta()
+
     def _importar_pasta(self) -> None:
         pasta = self.empresa.pasta_csv
         if not pasta.exists():
             messagebox.showwarning("Importar", f"Pasta não encontrada: {pasta}")
             return
-        res = self.banco.importar_pasta(pasta)
+        res = self._importar_csv(pasta, parent=self)
+        if res is None:
+            return
         txt = "; ".join(f"{k.ROTULOS[c]}: {r['novas']} novas, {r['alteradas']} alteradas" for c, r in res.items() if r["novas"] or r["alteradas"])
         self._log("Importação da pasta: " + (txt or "nada mudou"))
-        self._atualizar_resumo_base_local()
-        self._listar_dados()
+
+    def _importar_csv(self, pasta: Path, *, parent, conferencia: dict | None = None) -> dict | None:
+        """A carga inicial e a conferência manual usam a mesma importação da pasta inteira."""
+        try:
+            if conferencia is None:
+                ausentes = [f"{cad}.csv" for cad in k.ORDEM if not (pasta / f"{cad}.csv").is_file()]
+                if ausentes:
+                    raise ValueError(f"Complete a pasta com {', '.join(ausentes)} e tente novamente.")
+            elif validar_pasta_csv(pasta) != conferencia:
+                raise ValueError("Os arquivos mudaram desde a conferência. Selecione a pasta novamente.")
+            resultado = self.banco.importar_pasta(pasta)
+        except (csv.Error, UnicodeError, OSError):
+            motivo = "Verifique os arquivos e a codificação UTF-8."
+        except sqlite3.Error:
+            motivo = "Verifique o banco local e tente novamente."
+        except ValueError as exc:
+            motivo = str(exc)
+        else:
+            ignoradas = sum(r.get("ignoradas", 0) for r in resultado.values())
+            if not ignoradas:
+                self._atualizar_resumo_base_local()
+                self._listar_dados()
+                return resultado
+            contagem = "1 linha ignorada" if ignoradas == 1 else f"{_fmt_int(ignoradas)} linhas ignoradas"
+            arquivos = ", ".join(f"{cad}.csv" for cad, r in resultado.items() if r.get("ignoradas"))
+            motivo = f"{contagem} em {arquivos}. A base anterior foi mantida. Corrija os dados e tente novamente."
+        mensagem = f"Importação interrompida. {motivo}"
+        self._mostrar_status_empresa(mensagem, nivel="erro")
+        self._log(mensagem, erro=True)
+        messagebox.showwarning("Importação interrompida", motivo, parent=parent)
+        return None
 
     def _exportar_csv(self) -> None:
+        geracao = self._geracao_perfil
         pasta = filedialog.askdirectory(title="Exportar os CSV para…")
-        if pasta:
+        if pasta and self._mesmo_perfil(geracao):
             n = sum(self.banco.exportar_csv(c, Path(pasta) / f"{c}.csv") for c in k.ORDEM)
             self._log(f"Exportados {n} registros para {pasta}.")
 
@@ -2374,7 +2867,9 @@ class App(tk.Tk):
     def _cliente(self, exigir_rest: bool = False) -> ClienteApi | None:
         chave = self._ler_chave_ativa()
         if not chave or not self.empresa.empresa_conectada:
-            messagebox.showwarning("Chave", "Informe a Chave da API na aba Empresa e clique em Salvar e conectar.")
+            messagebox.showwarning(
+                "Chave", "Na aba Empresa, clique em Editar conexão, informe a chave da API e clique em Salvar e conectar.",
+            )
             return None
         return ClienteApi(self.empresa.erp_url, self.empresa.conector_id, chave, modo_api=config.MODO_REST_V1)
 
@@ -2412,10 +2907,11 @@ class App(tk.Tk):
                     self._carregar_pasta_csv()
                     return
 
-        carga_completa = bool(self.var_carga_completa_bap.get())
+        # Só o envio manual pode pedir e confirmar uma carga completa.
+        carga_completa = confirmar and bool(self.var_carga_completa_bap.get())
         modo_envio = "completo" if carga_completa else "delta"
 
-        if carga_completa and confirmar:
+        if carga_completa:
             ok = messagebox.askyesno(
                 "Confirmar carga completa",
                 "A carga completa vai:\n"
@@ -2429,6 +2925,7 @@ class App(tk.Tk):
 
         if geracao != self._geracao_perfil:
             return
+        self._consultas_pagamento.clear()
         self.rodando = True
         self._atualizar_estado_execucao()
         self.pb_live["value"] = 2
@@ -2551,16 +3048,10 @@ class App(tk.Tk):
 
     def _executar_endpoint_selecionado(self) -> None:
         spec = self._endpoint_atual
-        if not spec:
+        geracao = self._geracao_endpoint
+        if not spec or geracao != self._geracao_perfil or self.grade_ep.selection() != (spec.id,):
             return
         self._alternar_painel_dir("json", explicito=True)
-        if spec.publico:
-            chave = self._ler_chave_ativa() or ""
-            cli = ClienteApi(self.empresa.erp_url, self.empresa.conector_id, chave, modo_api=config.MODO_REST_V1)
-        else:
-            cli = self._cliente(exigir_rest=True)
-            if not cli:
-                return
         params = self._coletar_params_endpoint(spec)
         query = self.var_ep_query.get().strip()
         corpo: dict | None = None
@@ -2573,6 +3064,39 @@ class App(tk.Tk):
                     messagebox.showwarning("JSON inválido", f"Corrija o corpo JSON antes de executar:\n{e}")
                     return
 
+        if self._exemplo_pagamento:
+            orig_params, orig_query, orig_corpo, sufixo, plano = self._exemplo_pagamento
+            if not corpo or (params, query, corpo) == (orig_params, orig_query, orig_corpo):
+                motivo = plano.motivo_avulso(spec)
+                if not motivo and not corpo:
+                    motivo = "Informe o corpo JSON do pagamento."
+                if not motivo and self._plano_pagamento(sufixo) != plano:
+                    motivo = "As consultas de pagamento mudaram desde a geração do exemplo."
+                if motivo:
+                    self.banco.registrar_operacao_rest(
+                        cadastro=spec.recurso, operacao=f"simulacao_{spec.metodo.lower()}",
+                        recurso_rest=spec.id, status="nao_aplicavel", detalhe=motivo,
+                    )
+                    self._listar_hist()
+                    self._avisar_exemplo_pagamento(motivo)
+                    return
+        if spec.publico:
+            chave = self._ler_chave_ativa() or ""
+            cli = ClienteApi(self.empresa.erp_url, self.empresa.conector_id, chave, modo_api=config.MODO_REST_V1)
+        else:
+            cli = self._cliente(exigir_rest=True)
+            if not cli:
+                return
+        if geracao != self._geracao_perfil or self.grade_ep.selection() != (spec.id,):
+            return
+        consulta = None
+        if spec.cadastro_local in ("forma_pagamento", "prazo_pagamento"):
+            if not spec.eh_leitura:
+                self._consultas_pagamento.clear()
+            elif not spec.parametros_caminho:
+                # Uma escrita ou consulta mais recente invalida até o GET em andamento.
+                consulta = {}
+                self._consultas_pagamento[spec.cadastro_local] = consulta
         self.lbl_live_status.config(text=f"↻ Executando {spec.metodo} {spec.caminho_completo}…", fg=AZUL_NOITE)
 
         caminho_banco = self.banco.caminho
@@ -2582,7 +3106,7 @@ class App(tk.Tk):
                 with Banco(caminho_banco, inicializar=False) as banco_bg:
                     sim = SimuladorEndpoints(banco_bg, cli, ao_erro_403=self._enfileirar_403)
                     res = sim.executar(spec, params=params, query=query, corpo=corpo)
-                self._publicar_evento(("endpoint_res", res))
+                self._publicar_evento(("endpoint_res", (res, consulta)))
                 if res.ok:
                     self._publicar_evento(f"Endpoint {res.spec.metodo} {res.caminho_resolvido} → HTTP {res.resposta.status} ({res.latencia_ms} ms).")
                 elif res.erro:
@@ -2598,12 +3122,13 @@ class App(tk.Tk):
         if not res or not res.ok:
             return
         ext = ".pdf" if res.spec.tipo_resposta == "pdf" else ".xml"
+        geracao = self._geracao_perfil
         arq = filedialog.asksaveasfilename(
             title="Salvar resposta da NF-e",
             defaultextension=ext,
             filetypes=[("PDF DANFE", "*.pdf")] if ext == ".pdf" else [("XML NF-e", "*.xml")],
         )
-        if not arq:
+        if not arq or not self._mesmo_perfil(geracao):
             return
         dados = res.resposta.conteudo_bytes or res.resposta.texto.encode("utf-8")
         Path(arq).write_bytes(dados)
@@ -2638,7 +3163,12 @@ class App(tk.Tk):
                         if r.status != 200:
                             self._publicar_evento(("pendencias_txt", (f"Pendências: HTTP {r.status} em {k.ROTULOS[c]}", VERMELHO)))
                             return
-                        qtd = banco_bg.pendentes(c, (r.json or {}).get("cursor"))
+                        try:
+                            qtd = banco_bg.pendentes(c, (r.json or {}).get("cursor"), destino=cli.destino)
+                        except ValueError:
+                            motivo = "conflito de saldo no estoque" if c == "estoque" else f"dados inválidos em {k.ROTULOS[c]}"
+                            self._publicar_evento(("pendencias_txt", (f"Pendências: {motivo}", VERMELHO)))
+                            return
                         total_pend += qtd
                         if qtd > 0:
                             pendentes_nao_zero.append(f"{k.ROTULOS[c]}: {qtd}")
@@ -2667,9 +3197,16 @@ class App(tk.Tk):
             return False, None, None
         return True, de_dt, ate_dt
 
+    def _limpar_historico(self) -> None:
+        self._geracao_historico = None
+        self._historico_atual = []
+        self.hist.delete(*self.hist.get_children())
+        self._atualizar_detalhe_hist()
+
     def _listar_hist(self, mostrar_aviso_data: bool = False) -> bool:
         ok_datas, de_dt, ate_dt = self._ler_intervalo_datas_hist(mostrar_aviso=mostrar_aviso_data)
         if not ok_datas:
+            self._limpar_historico()
             return False
         busca = self.var_ep_busca.get().strip() if hasattr(self, "var_ep_busca") else ""
         rec_sel = self._recurso_combo_ep()
@@ -2684,15 +3221,19 @@ class App(tk.Tk):
                 or str(h.get("cadastro") or "") in (rec_sel, cad_local)
             ]
         self._historico_atual = itens
+        self._geracao_historico = self._geracao_perfil
         self.hist.delete(*self.hist.get_children())
-        n_ok = n_alerta = n_erro = 0
+        n_ok = n_alerta = n_erro = n_nao_aplicavel = 0
         for i, h in enumerate(self._historico_atual):
             op_cod = h.get("operacao") or "lote"
             op_rot = ROTULO_OPERACAO.get(op_cod, op_cod)
             status = str(h.get("status") or "")
             http_st = h.get("http_status")
             tag = ""
-            if status.startswith("pre_condicao") or status in ("concluido_com_erros", "aguardando_confirmacao"):
+            if status == "nao_aplicavel":
+                status = "Não aplicável"
+                n_nao_aplicavel += 1
+            elif status.startswith("pre_condicao") or status in ("concluido_com_erros", "aguardando_confirmacao"):
                 tag = "alerta"
                 n_alerta += 1
             elif (http_st and int(http_st) >= 400) or status in ("falhou", "consulta_recusada", "escopo_insuficiente", "modulo_inativo", "empresa_inativa"):
@@ -2717,6 +3258,9 @@ class App(tk.Tk):
         total = len(self._historico_atual)
         if not self.rodando and self._atividade_atual is None:
             resumo_txt = f"{total} registro(s)  ·  {n_ok} OK  ·  {n_alerta} alerta(s)  ·  {n_erro} erro(s)"
+            if n_nao_aplicavel:
+                situacao = "não aplicável" if n_nao_aplicavel == 1 else "não aplicáveis"
+                resumo_txt += f"  ·  {n_nao_aplicavel} {situacao}"
             cor_res = VERMELHO if n_erro else (AMBAR if n_alerta else AZUL_NOITE)
             self.lbl_live_status.config(text=resumo_txt, fg=cor_res)
         self._atualizar_tags_selecao_treeview(self.hist)
@@ -2730,13 +3274,14 @@ class App(tk.Tk):
             messagebox.showinfo("Exportar TXT", "Não há registros no log com os filtros atuais para exportar.")
             return
         data_hoje = datetime.now().strftime("%Y-%m-%d")
+        geracao = self._geracao_perfil
         arq = filedialog.asksaveasfilename(
             title="Exportar log para TXT",
             defaultextension=".txt",
             filetypes=[("Arquivo de texto", "*.txt")],
             initialfile=f"log-simulador-{data_hoje}.txt",
         )
-        if not arq:
+        if not arq or not self._mesmo_perfil(geracao):
             return
         segredos: list[str] = []
         chave_atual = self.var_chave.get().strip() if hasattr(self, "var_chave") else ""
@@ -2763,7 +3308,7 @@ class App(tk.Tk):
 
     def _item_hist_selecionado(self) -> dict | None:
         sel = self.hist.selection()
-        if not sel:
+        if not sel or self._geracao_historico != self._geracao_perfil:
             return None
         try:
             idx = int(sel[0])
@@ -2774,6 +3319,7 @@ class App(tk.Tk):
     def _atualizar_detalhe_hist(self) -> None:
         item = self._item_hist_selecionado()
         if not item:
+            self.lbl_erro_log.config(text="")
             if self.faixa_erro_log.winfo_manager() == "grid":
                 self.faixa_erro_log.grid_remove()
             if self.bt_confirmar_inativacao.winfo_manager() == "pack":
@@ -2792,7 +3338,12 @@ class App(tk.Tk):
         detalhe = str(item.get("detalhe") or "").strip()
         http_st = item.get("http_status")
         tem_erro = bool(erros) or bool(item.get("com_erro")) or (http_st is not None and int(http_st) >= 400)
-        if tem_erro:
+        if status == "nao_aplicavel":
+            self.faixa_erro_log.config(bg=NEVOA, highlightbackground=AZUL_SUAVE)
+            self.lbl_erro_log.config(text=detalhe or "Não aplicável", bg=NEVOA, fg=AZUL_NOITE,
+                                     wraplength=max(300, self.painel_log.winfo_width() - 48))
+            self.faixa_erro_log.grid(row=3, column=0, sticky="ew", pady=(4, 0))
+        elif tem_erro:
             if erros:
                 e0 = erros[0]
                 resumo = (
@@ -2802,7 +3353,8 @@ class App(tk.Tk):
                 )
             else:
                 resumo = f"✖ {detalhe[:160] or status} (duplo clique para detalhes)"
-            self.lbl_erro_log.config(text=resumo)
+            self.faixa_erro_log.config(bg=VERMELHO_BG, highlightbackground=VERMELHO)
+            self.lbl_erro_log.config(text=resumo, bg=VERMELHO_BG, fg=VERMELHO, wraplength=0)
             self.faixa_erro_log.grid(row=3, column=0, sticky="ew", pady=(4, 0))
         elif self.faixa_erro_log.winfo_manager() == "grid":
             self.faixa_erro_log.grid_remove()
@@ -2810,6 +3362,9 @@ class App(tk.Tk):
     def _ver_erros(self, _e) -> None:
         item = self._item_hist_selecionado()
         if not item:
+            return
+        if item.get("status") == "nao_aplicavel":
+            messagebox.showinfo("Detalhes · Não aplicável", item.get("detalhe") or "Operação não realizada.")
             return
         lote = item.get("lote_id") or ""
         erros = self.banco.erros(lote) if lote else []
@@ -2825,16 +3380,18 @@ class App(tk.Tk):
             return
         lote_id = str(item.get("lote_id") or "")
         cadastro = str(item.get("cadastro") or "")
+        geracao = self._geracao_perfil
         token = simpledialog.askstring(
             "Confirmar inativação (trava 30%)",
             f"Lote {lote_id[:12]} em aguardando_confirmacao.\nInforme o token X-Macuxi-Confirmar-Inativacao emitido pelo ERP:",
             show="•",
         )
-        if not token or not token.strip():
+        if not token or not token.strip() or not self._mesmo_perfil(geracao):
             return
         cli = self._cliente(exigir_rest=True)
         if not cli:
             return
+        self._consultas_pagamento.clear()
 
         caminho_banco = self.banco.caminho
 
@@ -2904,7 +3461,11 @@ class App(tk.Tk):
                 elif tipo == "recebidos":
                     mudou_hist = True
                     mudou_dados = True
-                elif tipo == "endpoint_res" and isinstance(dado, ResultadoSimulacaoEndpoint):
+                elif tipo == "endpoint_res":
+                    if isinstance(dado, tuple):
+                        dado, consulta = dado
+                        if consulta is not None and self._consultas_pagamento.get(dado.spec.cadastro_local) is not consulta:
+                            continue
                     self._registrar_resultado_ep_ui(dado)
                     mudou_hist = True
                 else:

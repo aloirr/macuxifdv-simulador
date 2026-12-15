@@ -792,8 +792,8 @@ def test_gerador_monta_a_arvore_do_catalogo():
 def test_gerador_separa_referencias_e_oferece_junto():
     g = _carregar_gerador()
     real = "REFERENCIAS CRUZADAS - AMPRI: 24125, TRW: 16900255S, NAKATA: NCDH50002, CÓD. ORIGINAL: 16151141S; INDISA: CX450255"
-    assert g.parse_referencias(real) == [("AMPRI", "24125"), ("TRW", "16900255S"), ("NAKATA", "NCDH50002")]
-    assert g.parse_referencias("REFERENCIAS CRUZADAS - CÓD. ORIGINAL: 46450678 / 46540679 / 51787666; INDISA: CX350162") == [("CÓD. ORIGINAL", "46450678"), ("INDISA", "CX350162")]
+    assert g.parse_referencias(real) == [("AMPRI", "24125"), ("TRW", "16900255S"), ("NAKATA", "NCDH50002"), ("CÓD. ORIGINAL", "16151141S"), ("INDISA", "CX450255")]
+    assert g.parse_referencias("REFERENCIAS CRUZADAS - CÓD. ORIGINAL: 46450678 / 46540679 / 51787666; INDISA: CX350162") == [("CÓD. ORIGINAL", "46450678"), ("CÓD. ORIGINAL", "46540679"), ("CÓD. ORIGINAL", "51787666"), ("INDISA", "CX350162")]
     assert g.parse_referencias("REFERENCIAS CRUZADAS - NAKATA: NCDH 10002, SEM CODIGO:, : 55, LONGA: " + "9" * 31) == [("NAKATA", "NCDH 10002")]
     assert g.parse_referencias(None) == [] and g.parse_referencias("") == []
     existentes = {"A", "B", "C", "D", "E"}
@@ -804,7 +804,7 @@ def test_gerador_separa_referencias_e_oferece_junto():
         {"CODIGO_BAP": "B", "CATEGORIA": "Freios"}])
     a = produtos[0]
     assert (a["referencia_1"], a["marca_referencia_1"], a["referencia_2"], a["marca_referencia_2"]) == ("1", "BOSCH", "2", "TRW") and "referencia_3" not in a
-    assert a["oferece_junto"] == "B" and a["aplicacao"].startswith("Gol 1.0 x") and len(a["aplicacao"]) == 2000
+    assert a["oferece_junto"] == "B" and a["aplicacao"] == "Gol 1.0 " + "x" * 3000
     assert a["arvore_catalogo"] == "Freios"
     assert k.para_registro("produto", a)[1] == []
 
@@ -853,7 +853,7 @@ def test_massa_do_catalogo_respeita_o_contrato_e_os_tetos():
             assert niveis[0][:80] == p["categoria"], p["external_id"]
         juntos = [x for x in p["oferece_junto"].split("|") if x]
         assert len(juntos) <= k.MAX_OFERECE_JUNTO and set(juntos) <= existentes and p["external_id"] not in juntos
-        assert len(reg.get("referencias", [])) <= k.MAX_REFERENCIAS and len(p["aplicacao"]) <= 2000
+        assert len(reg.get("referencias", [])) <= k.MAX_REFERENCIAS and len(p["aplicacao"]) <= k.MAX_APLICACAO
     assert com_arvore == len(produtos)  # todo produto da massa tem árvore do catálogo embutida
 
 
@@ -1496,11 +1496,17 @@ def test_simulador_endpoints_leitura_31_e_ciclo_completo_86(tmp_path, monkeypatc
     assert res_get["total"] == 31 and res_get["esperado"] == 31
     assert res_get["sucesso_2xx"] == 31 and res_get["erros"] == 0
 
-    # Bateria completa (todos os 86 endpoints)
+    # O POST de título foi recusado. O GET pode consultar o título listado,
+    # mas a bateria não pode editá-lo, baixá-lo ou cancelá-lo.
     res_full = sim.simular_todos(somente_leitura=False)
-    assert res_full["total"] == 86 and res_full["esperado"] == 86
-    assert len({r.spec.id for r in res_full["resultados"]}) == 86
-    assert res_full["sucesso_2xx"] == 84
+    assert res_full["total"] == 83 and res_full["esperado"] == 86
+    assert res_full["nao_aplicavel"] == 3
+    assert set(res_full["nao_aplicaveis"]) == {
+        "PATCH /v1/titulos/{id}", "POST /v1/titulos/{id}/baixas", "DELETE /v1/titulos/{id}",
+    }
+    assert len({r.spec.id for r in res_full["resultados"]} | set(res_full["nao_aplicaveis"])) == 86
+    assert not any(c["metodo"] != "GET" and c["caminho"].startswith("/titulos/") for c in calls)
+    assert res_full["sucesso_2xx"] == 81
     assert res_full["bloqueado_403"] == 1
     assert res_full["pre_condicao"] == 1
     assert res_full["erros"] == 0
@@ -2008,12 +2014,14 @@ def test_v1_0_11_prazos_rn_cad_15_pedidos_filial_emissora_e_precondicoes(monkeyp
             return Resposta(200, {"itens": []})
         return Resposta(200, {"id": "11000000-0000-4000-8000-000000000020", "ok": True})
 
-    cli, _ = ClienteRestGravador.criar(monkeypatch, handler)
+    cli, chamadas = ClienteRestGravador.criar(monkeypatch, handler)
     res = SimuladorEndpoints(banco_bat, cli).simular_todos(somente_leitura=False)
-    assert res["total"] == 86
+    assert res["total"] == 82 and res["esperado"] == 86
+    assert res["nao_aplicavel"] == 4
+    assert all(not c["caminho"].startswith("/titulos/") for c in chamadas)
     assert res["erros"] == 0
     assert res["bloqueado_403"] == 5  # 5 GETs de notas-fiscais
-    assert res["pre_condicao"] == 6   # 1 confirmar-inativacao (412) + 5 titulos sem NF-e (404)
+    assert res["pre_condicao"] == 2   # 1 confirmar-inativacao (412) + 1 criação sem NF-e (404)
     assert res["sucesso_2xx"] == 75
 
     # Confere que pré-condições esperadas gravaram com_erro=0 e status explicativo no Histórico

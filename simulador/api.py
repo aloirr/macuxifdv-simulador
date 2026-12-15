@@ -6,6 +6,7 @@ não ecoam corpo nem credencial.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import time
 import urllib.error
@@ -21,6 +22,7 @@ from . import config
 from . import contrato as k
 from . import endpoints as ep
 from .banco import Banco, EnvioLote
+from .saldos import identificador, marco, par_estoque, recusas, resolver_saldos
 
 VERSAO_SIMULADOR = "1.0.25"
 
@@ -57,6 +59,10 @@ class ErroRede(Exception):
 
 class ErroModoApi(Exception):
     pass
+
+
+class ErroLimiteCatalogo(ErroModoApi):
+    """O simulador ainda não transmitiu o produto nesta tentativa."""
 
 
 def _cabecalho(r: Resposta, nome: str) -> str:
@@ -296,6 +302,51 @@ class ClienteApi:
         except ValueError:
             return Resposta(status, None, cab_resp, texto=texto, conteudo_bytes=bruto_bytes, content_type=ct, latencia_ms=latencia_ms)
 
+    def _conferir_limites_produto(self, caminho: str, corpo: dict) -> None:
+        """ERP antigo aceita dados maiores que os que grava. Nunca reutilize a prova após uma atualização."""
+        rota = caminho.partition("?")[0].rstrip("/")
+        if rota in ("/produtos/lotes", "/lotes"):
+            if rota == "/lotes" and corpo.get("entidade") != "produto":
+                return
+            registros = corpo.get("registros")
+            if not isinstance(registros, list):
+                return
+        elif rota == "/produtos" or rota.startswith("/produtos/"):
+            registros = [corpo]
+        else:
+            return
+
+        tamanho = quantidade = 0
+        exige_consulta = False
+        for item in registros:
+            if not isinstance(item, dict):
+                continue
+            refs, texto = item.get("referencias"), item.get("aplicacao")
+            if isinstance(refs, list):
+                quantidade = max(quantidade, len(refs))
+            if isinstance(texto, str):
+                tamanho = max(tamanho, len(texto))
+                # O ERP anterior contava unidades UTF-16 e podia dividir um caractere.
+                if len(texto) > 1000 and len(texto.encode("utf-16-le")) > 4000:
+                    exige_consulta = True
+        if not exige_consulta and quantidade <= 3:
+            return
+
+        try:
+            resposta = self._consultar_publico("/v1/openapi.json")
+            limites = resposta.json["components"]["schemas"]["ProdutoEntrada"]["x-macuxi-limites-catalogo"]
+            if resposta.status == 200 and all(
+                type(limites[campo]) is int and limites[campo] >= minimo
+                for campo, minimo in (("aplicacao", tamanho), ("referencias", quantidade))
+            ):
+                return
+        except (ErroRede, http.client.HTTPException, OSError, KeyError, TypeError):
+            pass
+        raise ErroLimiteCatalogo(
+            "Envio interrompido para evitar perda de dados. Não foi possível confirmar se o ERP "
+            "preserva todas as referências e aplicações. Confira a conexão e a versão do ERP."
+        )
+
     def _chamar(
         self,
         metodo: str,
@@ -318,6 +369,8 @@ class ClienteApi:
         if cabecalhos_extras:
             cab.update(cabecalhos_extras)
         for tentativa in range(1, 5):
+            if metodo in ("POST", "PUT", "PATCH") and isinstance(corpo, dict):
+                self._conferir_limites_produto(caminho, corpo)
             inicio = time.monotonic()
             req = urllib.request.Request(self.base + caminho, data=dados, headers=cab, method=metodo)
             try:
@@ -340,8 +393,12 @@ class ClienteApi:
     # --------------------------------------------------------------------------------------------- Fluxo 1: Lotes
     def consultar_saude(self) -> Resposta:
         """Consulta GET <base_url>/v1/saude sem enviar credenciais para diagnosticar VM, modo, banco e SMTP."""
-        url = self.base_url + "/v1/saude"
-        cab = {"User-Agent": f"macuxifdv-simulador/{VERSAO_SIMULADOR}", "Accept": "application/json"}
+        return self._consultar_publico("/v1/saude")
+
+    def _consultar_publico(self, caminho: str) -> Resposta:
+        url = self.base_url + caminho
+        cab = {"User-Agent": f"macuxifdv-simulador/{VERSAO_SIMULADOR}", "Accept": "application/json",
+               "Cache-Control": "no-cache"}
         inicio = time.monotonic()
         req = urllib.request.Request(url, headers=cab, method="GET")
         try:
@@ -896,13 +953,24 @@ class OperadorUnitario:
         if erros:
             raise ValueError("Depósito com formato inválido.")
         payload.update(ativo=True, saldo=foto["saldo"])
+        par = par_estoque(foto)
+        destino = self.cliente.destino
+        vinculo = self.banco.vinculos_estoque(destino).get(par)
         if not itens:
+            payload["external_id"] = vinculo or min(l["external_id"].strip() for l in grupo)
             r = self.cliente.criar_unitario("estoque", payload)
+            if r.status in (200, 201):
+                self.banco.confirmar_saldos(destino, {par: payload["external_id"]})
             return self._registrar_resultado("estoque", "unitario_post", "POST /v1/estoque", r, (200, 201), "criado", novas=1)
         item = itens[0]
         if not isinstance(item, dict) or any(item.get(k_id) != valor for k_id, valor in ids.items()):
             raise ValueError("Saldo de estoque não corresponde à filial e ao produto.")
         saldo_id = UUID(str(item.get("id")))
+        if item.get("external_id"):
+            codigos = {l["external_id"].strip() for l in grupo}
+            if item["external_id"] != vinculo and item["external_id"] not in codigos:
+                raise ValueError("O código deste saldo no ERP pertence a outra origem. Confira antes de enviar.")
+            self.banco.confirmar_saldos(destino, {par: item["external_id"]})
         campos = ("saldo", "ativo", "previsao_chegada_em", "oc_numero", "oc_quantidade_escala4")
         r = self.cliente.atualizar_saldo(saldo_id, {c: payload[c] for c in campos if c in payload})
         return self._registrar_resultado("estoque", "unitario_patch", f"PATCH /v1/estoque/{saldo_id}",
@@ -1041,6 +1109,14 @@ class Sincronizador:
                 return {"lote_id": lote_id, "status": "consulta_recusada", "detalhe": erro.mensagem, "http_status": r.status}
             if r.status == 200 and isinstance(r.json, dict) and r.json.get("status") in STATUS_FINAIS_LOTE:
                 res = dict(r.json)
+                if res.get("erros_omitidos"):
+                    # O ERP guarda até 5.500 erros. A primeira página de 100 não basta para recuperar as linhas.
+                    todos = self.cliente.lote(lote_id, limite_erros=5500)
+                    if (todos.status != 200 or not isinstance(todos.json, dict)
+                            or todos.json.get("lote_id") != lote_id or todos.json.get("status") != res.get("status")):
+                        return {"lote_id": lote_id, "status": "consulta_recusada", "http_status": todos.status,
+                                "detalhe": "Não foi possível conferir todos os erros do lote."}
+                    res = dict(todos.json)
                 res.setdefault("http_status", 200)
                 return res
             time.sleep(self.espera_lote_s)
@@ -1060,6 +1136,8 @@ class Sincronizador:
         endpoint_lote = self._endpoint_lote(cad)
         parte = 0
         lote_num = 0
+        recusadas: set[str] = set()
+        saldos_conferidos: set[tuple[str, str]] = set()
         ultimo_cursor_enviado: dict | None = None
         sessao_atual = sessao_id or (str(uuid4()) if modo == "completo" else None)
         total_local_cad = self.banco.contar(cad)
@@ -1067,6 +1145,10 @@ class Sincronizador:
 
         while not self.cancelado:
             envio = self.banco.ler_envio(destino, cad)
+            if envio and envio.corpo and envio.corpo.get("modo", "delta") != modo:
+                rotulo_modo = "carga completa" if modo == "delta" else "sincronização de alterações"
+                self.aviso(f"{rotulo}: há uma {rotulo_modo} em andamento. Retome esse envio antes de mudar de modo.")
+                return enviados, True
             if envio is None or envio.corpo is None:
                 if modo == "completo":
                     cursor = None if parte == 0 else ultimo_cursor_enviado
@@ -1083,11 +1165,31 @@ class Sincronizador:
                         })
                         return enviados, True
                     cursor = (r.json or {}).get("cursor")
-                grupos_estoque = self.banco.grupos_estoque(cursor) if cad == "estoque" else []
+                # O cursor do ERP pode parar antes da última recusa da parte.
+                # Use o último item lido só para paginar localmente, sem forjar o cursor do envelope.
+                leitura = cursor
+                if modo == "delta" and recusadas and ultimo_cursor_enviado:
+                    if not leitura or marco(leitura) < marco(ultimo_cursor_enviado):
+                        leitura = ultimo_cursor_enviado
                 if cad == "estoque":
+                    grupos = self.banco.depositos_por_saldo()
+                    vinculos = self.banco.vinculos_estoque(destino)
+                    try:
+                        if self._modo_cliente() == config.MODO_REST_V1:
+                            confirmados = resolver_saldos(self.cliente, grupos, vinculos, saldos_conferidos)
+                            self.banco.confirmar_saldos(destino, confirmados)
+                            vinculos.update(confirmados)
+                        grupos_estoque = self.banco.grupos_estoque(
+                            leitura, destino=destino, grupos=grupos, vinculos=vinculos,
+                            incluir_pendencias=modo == "delta", ja_recusadas=recusadas,
+                        )
+                    except ValueError as exc:
+                        self.aviso(f"{rotulo}: {exc}")
+                        return enviados, True
                     linhas = [grupo[-1] for grupo in grupos_estoque[:k.LIMITE_REGISTROS_LOTE]]
                 else:
-                    linhas = self.banco.delta(cad, cursor)
+                    linhas = self.banco.delta(cad, leitura, k.LIMITE_REGISTROS_LOTE,
+                                               destino=destino if modo == "delta" else "", ja_recusadas=recusadas)
                 if not linhas:
                     break
                 regs, invalidas = [], 0
@@ -1142,6 +1244,11 @@ class Sincronizador:
                 break
             corpo = envio.corpo
             assert corpo is not None
+            # Inclusive na retomada após fechar o programa ou perder a resposta do POST.
+            ultimo_cursor_enviado = {c: corpo["registros"][-1][c] for c in ("alterado_em", "external_id")}
+            if modo == "completo":
+                sessao_atual = corpo["sessao"]["id"]
+                parte = corpo["sessao"]["parte"]
             lote_num += 1
             qtd_lote = len(corpo["registros"])
             self._emitir_progresso({
@@ -1155,7 +1262,18 @@ class Sincronizador:
             operacao = self._operacao_lote(str(corpo.get("modo") or "delta"))
             lote_id = envio.lote_id
             if lote_id is None:
-                p = self.cliente.enviar(corpo, envio.chave)
+                try:
+                    p = self.cliente.enviar(corpo, envio.chave)
+                except ErroLimiteCatalogo as exc:
+                    # Outra instância pode ter enviado o lote enquanto consultávamos o ERP.
+                    # Preserve o corpo e a chave para consultar ou retomar o mesmo envio.
+                    self.aviso(f"{rotulo}: {exc}")
+                    self._emitir_progresso({
+                        "fase": "envio", "cadastro": cad, "rotulo": rotulo, "endpoint": endpoint_lote,
+                        "indice": indice, "total_cadastros": total_cadastros,
+                        "status": "parado", "http_status": 0, "texto": str(exc),
+                    })
+                    return enviados, True
                 if p.status != 202:
                     if p.status in (400, 409, 422):
                         self.banco.encerrar_envio(destino, cad, envio, recusado=p.status == 409)
@@ -1178,6 +1296,15 @@ class Sincronizador:
             res["recurso_rest"] = endpoint_lote
             res.setdefault("http_status", 200)
             estado = res["status"]
+            if estado in ("concluido", "concluido_com_erros", "aguardando_confirmacao"):
+                try:
+                    if res.get("lote_id") != lote_id:
+                        raise ValueError("O resultado pertence a outro lote.")
+                    indices_recusados = recusas(corpo["registros"], res)
+                except ValueError as exc:
+                    # O corpo e a chave ficam em voo. A retomada é por GET do mesmo lote, sem novo POST.
+                    self.aviso(f"{rotulo}: {exc} Aguardando conferência do lote.")
+                    return enviados, True
             c = res.get("contagens") or {}
             quantidade = len(corpo["registros"])
             enviados += quantidade
@@ -1200,6 +1327,7 @@ class Sincronizador:
                 self._emitir_progresso({
                     "fase": "envio", "cadastro": cad, "rotulo": rotulo, "endpoint": endpoint_lote,
                     "indice": indice, "total_cadastros": total_cadastros, "status": "aviso",
+                    "estado_lote": estado,
                     "http_status": 200, "enviados_cad": enviados, "texto": f"{rotulo}: aguardando confirmação (30%)",
                 })
                 return enviados, True
@@ -1224,7 +1352,14 @@ class Sincronizador:
             muitos_erros = (c.get("com_erro") or 0) / quantidade >= self.parar_acima_de
             permanente = any(not erro.get("reprocessavel") for erro in res.get("erros", []))
             recusado = estado != "falhou" and (permanente or estado == "concluido") and (muitos_erros or not avancou)
-            self.banco.encerrar_envio(destino, cad, envio, recusado, res)
+            try:
+                self.banco.encerrar_envio(destino, cad, envio, recusado, res)
+            except ValueError as exc:
+                self.aviso(f"{rotulo}: {exc}")
+                return enviados, True
+            if c.get("obsoletas") or c.get("duplicadas_no_lote"):
+                self.aviso(f"{rotulo}: o lote contém versões antigas ou repetidas. Confira o resultado antes de continuar.")
+                return enviados, True
             if estado == "falhou" or muitos_erros:
                 self.aviso(f"{rotulo}: parado (veja os erros no Log)")
                 self._emitir_progresso({
@@ -1234,11 +1369,24 @@ class Sincronizador:
                     "texto": f"{rotulo}: {c.get('com_erro', 0)} erro(s)",
                 })
                 return enviados, True
+            if c.get("com_erro"):
+                recusadas.update(identificador(cad, corpo["registros"][i]) for i in indices_recusados)
+                self.aviso(f"{rotulo}: as linhas recusadas ficaram pendentes para a próxima sincronização.")
+                # Até 10% permite terminar as partes seguintes, sem reenviar os erros na mesma rodada.
+                if modo != "completo" and quantidade < k.LIMITE_REGISTROS_LOTE:
+                    break
             if not avancou and modo != "completo":
                 self.aviso(f"{rotulo}: o cursor não avançou; parado")
                 return enviados, True
             if modo == "completo" and (corpo.get("sessao") or {}).get("ultimo"):
                 break
+        if recusadas:
+            self._emitir_progresso({
+                "fase": "envio", "cadastro": cad, "rotulo": rotulo, "endpoint": endpoint_lote,
+                "indice": indice, "total_cadastros": total_cadastros, "status": "aviso",
+                "http_status": 200, "enviados_cad": enviados, "texto": f"{rotulo}: há pendências. Confira o Log.",
+            })
+            return enviados, True
         self._emitir_progresso({
             "fase": "envio", "cadastro": cad, "rotulo": rotulo, "endpoint": endpoint_lote,
             "indice": indice, "total_cadastros": total_cadastros, "status": "concluido",
@@ -1674,12 +1822,18 @@ class SimuladorEndpoints:
             ep.buscar_endpoint("GET", "/v1/openapi.json"),
             ep.buscar_endpoint("POST", "/v1/sinal"),
         ]
-        # 8 cadastros: POST -> GET lista -> GET {id} -> PATCH -> PUT -> POST /lotes
+        # A forma pode afetar prazos já vinculados. Consulte ambos antes da primeira escrita.
         deletes_finais: list[ep.EspecificacaoEndpoint] = []
         for rec in k.RECURSOS_CADASTROS_REST:
+            if rec == "formas-pagamento":
+                ordem.extend([
+                    ep.buscar_endpoint("GET", "/v1/formas-pagamento"),
+                    ep.buscar_endpoint("GET", "/v1/prazos-pagamento"),
+                ])
+            ordem.append(ep.buscar_endpoint("POST", f"/v1/{rec}"))
+            if rec not in ("formas-pagamento", "prazos-pagamento"):
+                ordem.append(ep.buscar_endpoint("GET", f"/v1/{rec}"))
             ordem.extend([
-                ep.buscar_endpoint("POST", f"/v1/{rec}"),
-                ep.buscar_endpoint("GET", f"/v1/{rec}"),
                 ep.buscar_endpoint("GET", f"/v1/{rec}/{{id}}"),
                 ep.buscar_endpoint("PATCH", f"/v1/{rec}/{{id}}"),
                 ep.buscar_endpoint("PUT", f"/v1/{rec}/{{id}}"),
@@ -1743,24 +1897,25 @@ class SimuladorEndpoints:
         self,
         ctx: dict[str, str],
         spec: ep.EspecificacaoEndpoint,
-        res: ResultadoSimulacaoEndpoint,
+        corpo: dict,
+        status: int,
     ) -> None:
-        if not res.ok:
+        if not 200 <= status < 300 or not corpo:
             return
-        corpo = res.resposta.json if isinstance(res.resposta.json, dict) else {}
-        if not corpo:
+        if spec.caminho.endswith("/lotes"):
+            if status == 202 and corpo.get("lote_id"):
+                ctx["lote_id"] = str(corpo["lote_id"])
             return
-        if corpo.get("lote_id"):
-            ctx["lote_id"] = str(corpo["lote_id"])
         itens = [i for i in (corpo.get("itens") or []) if isinstance(i, dict)] if isinstance(corpo.get("itens"), list) else []
         primeiro = itens[0] if itens else {}
 
-        eh_post = spec.metodo == "POST"
+        # A baixa e o retorno podem trazer um id próprio, diferente do título ou pedido.
+        criacao = spec.metodo == "POST" and spec.caminho == f"/{spec.recurso}"
 
         def definir(chave: str, valor: object) -> None:
             if not valor:
                 return
-            if eh_post:
+            if criacao:
                 ctx[chave] = str(valor)
             else:
                 ctx.setdefault(chave, str(valor))
@@ -1837,26 +1992,97 @@ class SimuladorEndpoints:
                     if parcelas_usadas:
                         ctx["titulo_parcela_livre"] = str(min(999, max(parcelas_usadas) + 1))
 
+    @staticmethod
+    def _impedimento_exemplo(
+        spec: ep.EspecificacaoEndpoint,
+        ctx: dict[str, str],
+        criados: set[str],
+        impedimentos: dict[str, str],
+    ) -> str:
+        cad = spec.cadastro_local
+        rec = spec.recurso
+        if spec.eh_leitura:
+            chave = f"{cad}_external_id" if cad else {
+                "pedidos": "pedido_id", "pre-cadastros": "pre_cadastro_id", "titulos": "titulo_id",
+            }.get(rec)
+            if chave and spec.parametros_caminho and not ctx.get(chave):
+                return "Nenhum registro confirmado para consultar por ID."
+            return ""
+        if rec == "lotes":
+            return "" if ctx.get("lote_id") else "Nenhum lote da simulação foi aceito pelo ERP."
+        if impedimentos.get(rec):
+            return impedimentos[rec]
+        if spec.parametros_caminho or spec.caminho.endswith("/lotes"):
+            # PUT e lote podem criar ou reativar. Uma consulta nunca autoriza escrita.
+            return "" if rec in criados else "O ERP não confirmou a criação do registro de teste nesta simulação."
+        if cad == "prazo_pagamento":
+            return "" if ctx.get("forma_pagamento_external_id") else "Nenhuma forma ativa confirmada para vincular o prazo de teste."
+        # Estes modelos incluem vínculos opcionais além das dependências do CSV.
+        dependencias = {
+            "/clientes": ("filial", "vendedor", "preco"),
+            "/pedidos": ("cliente", "produto"),
+            "/pre-cadastros": ("filial", "vendedor"),
+        }.get(spec.caminho, k.DEPENDE.get(cad or "", ()))
+        if any(k.RECURSO_REST[dep] not in criados for dep in dependencias):
+            return "O ERP não confirmou um cadastro necessário para criar este exemplo."
+        return ""
+
+    def _paginar_consulta(
+        self, primeira: ResultadoSimulacaoEndpoint, query: str,
+    ) -> tuple[dict, list[ResultadoSimulacaoEndpoint]]:
+        """Só permite planejar escritas depois de ler todas as páginas da consulta."""
+        adicionais: list[ResultadoSimulacaoEndpoint] = []
+        cursores: set[str] = set()
+        itens: list[dict] = []
+        pagina = primeira
+        while pagina.ok and isinstance(pagina.resposta.json, dict):
+            dados = pagina.resposta.json
+            linhas = dados.get("itens")
+            if not isinstance(linhas, list) or not all(isinstance(i, dict) for i in linhas):
+                break
+            itens.extend(linhas)
+            if not dados.get("tem_mais"):
+                if dados.get("proximo_cursor"):
+                    break  # A listagem não comprova o fim das páginas.
+                return {"itens": itens}, adicionais
+            cursor = dados.get("proximo_cursor")
+            if self.cancelado or not linhas or not isinstance(cursor, str) or not cursor or cursor in cursores:
+                break
+            cursores.add(cursor)
+            pagina = self.executar(primeira.spec, query=query + "&" + urllib.parse.urlencode({"cursor": cursor}))
+            adicionais.append(pagina)
+        return {}, adicionais
+
     def simular_todos(
         self,
         somente_leitura: bool = True,
         ao_progresso: Callable[[ResultadoSimulacaoEndpoint, int, int], None] | None = None,
     ) -> dict:
-        """Executa todos os endpoints ativos (somente GETs em modo leitura, ou o catálogo completo)."""
+        """O total conta requisições reais, incluindo páginas adicionais. Esperado e progresso contam rotas."""
         inicio = time.monotonic()
         fila_specs = self._ordem_bateria(somente_leitura)
         total = len(fila_specs)
-        sufixo = uuid4().hex[:6].upper()
+        sufixo = uuid4().hex[:12].upper()
         ctx: dict[str, str] = {}
+        formas: dict = {}
+        criados: set[str] = set()
+        paginas_adicionais = 0
+        impedimentos: dict[str, str] = {}
+        nao_aplicaveis: dict[str, str] = {}
         resultados: list[ResultadoSimulacaoEndpoint] = []
-        erros_403: list[ErroAmigavel] = []
-        sucesso = 0
-        pre_condicao = 0
-        falhas = 0
 
         for idx, spec in enumerate(fila_specs, start=1):
             if self.cancelado:
                 break
+            motivo = "" if somente_leitura else self._impedimento_exemplo(spec, ctx, criados, impedimentos)
+            if motivo:
+                nao_aplicaveis[spec.id] = motivo
+                self.banco.registrar_operacao_rest(
+                    cadastro=spec.recurso, operacao=f"simulacao_{spec.metodo.lower()}",
+                    recurso_rest=spec.id, status="nao_aplicavel", detalhe=motivo,
+                )
+                continue
+
             params, query, corpo = ep.gerar_exemplo_endpoint(
                 spec,
                 banco=self.banco,
@@ -1865,36 +2091,63 @@ class SimuladorEndpoints:
                 sufixo_sim=None if somente_leitura else sufixo,
                 contexto=ctx,
             )
-            if not somente_leitura and spec.cadastro_local and spec.cadastro_local in ep.RECURSO_PARA_CADASTRO_LOCAL.values():
-                if spec.metodo == "POST" and not spec.caminho.endswith("/lotes") and isinstance(corpo, dict) and corpo.get("external_id"):
-                    ctx[f"{spec.cadastro_local}_external_id"] = str(corpo["external_id"])
-
             extras_ep: dict[str, str] | None = None
             if spec.caminho == "/lotes/{id}/confirmar-inativacao":
                 extras_ep = {"X-Macuxi-Confirmar-Inativacao": ctx.get("token_confirmacao") or f"sim-token-{sufixo}"}
 
             res = self.executar(spec, params=params, query=query, corpo=corpo, cabecalhos_extras=extras_ep)
             resultados.append(res)
-            self._atualizar_contexto(ctx, spec, res)
-
-            if res.ok:
-                sucesso += 1
-            elif res.resposta.status == 403:
-                if res.erro:
-                    erros_403.append(res.erro)
-            elif res.resposta.status in (404, 409, 412, 422):
-                pre_condicao += 1
-            else:
-                falhas += 1
+            dados = res.resposta.json if res.ok and isinstance(res.resposta.json, dict) else {}
+            if not somente_leitura and spec.eh_leitura and spec.caminho in ("/formas-pagamento", "/prazos-pagamento", "/titulos"):
+                dados, adicionais = self._paginar_consulta(res, query)
+                resultados.extend(adicionais)
+                paginas_adicionais += len(adicionais)
+                if spec.caminho == "/formas-pagamento":
+                    formas = dados
+                elif spec.caminho == "/prazos-pagamento":
+                    plano = ep.planejar_pagamento(formas, dados, sufixo)
+                    ctx["forma_pagamento_codigo"] = plano.codigo_livre
+                    ctx["forma_pagamento_external_id"] = plano.forma_referencia
+                    ctx["prazo_pagamento_external_id"] = plano.prazo_referencia
+                    impedimentos["formas-pagamento"] = plano.impedimento_forma
+                    impedimentos["prazos-pagamento"] = plano.impedimento_prazo
+                else:
+                    # O próprio POST de título pode alterar o vencimento de um external_id existente.
+                    if not dados:
+                        impedimentos["titulos"] = "Consulta de títulos incompleta. Não é seguro criar exemplos."
+                    elif any(str(i.get("external_id") or "").startswith(f"TST-{sufixo}-") for i in dados["itens"]):
+                        impedimentos["titulos"] = "O identificador de teste já pertence a um título."
+                    self._atualizar_contexto(ctx, spec, dados, res.resposta.status)
+            elif spec.metodo == "POST" and spec.caminho == f"/{spec.recurso}":
+                if (
+                    res.resposta.status == 201
+                    and dados.get("external_id")
+                    and dados["external_id"] == (corpo or {}).get("external_id")
+                    and (spec.cadastro_local or dados.get("id"))
+                    and dados.get("ativo", True) is True
+                    and dados.get("deleted_at") is None
+                ):
+                    criados.add(spec.recurso)
+                    self._atualizar_contexto(ctx, spec, dados, res.resposta.status)
+            elif somente_leitura or spec.recurso != "prazos-pagamento" or spec.recurso in criados:
+                # Consultar um prazo anterior não o transforma na condição do pedido simulado.
+                self._atualizar_contexto(ctx, spec, dados, res.resposta.status)
 
             if ao_progresso:
                 ao_progresso(res, idx, total)
 
+        sucesso = sum(r.ok for r in resultados)
+        erros_403 = [r.erro for r in resultados if r.resposta.status == 403 and r.erro]
+        pre_condicao = sum(r.resposta.status in (404, 409, 412, 422) for r in resultados)
+        falhas = len(resultados) - sucesso - len(erros_403) - pre_condicao
         duracao_ms = max(0, int(round((time.monotonic() - inicio) * 1000)))
         return {
             "modo": "leitura" if somente_leitura else "completo",
             "total": len(resultados),
             "esperado": total,
+            "paginas_adicionais": paginas_adicionais,
+            "nao_aplicavel": len(nao_aplicaveis),
+            "nao_aplicaveis": nao_aplicaveis,
             "sucesso_2xx": sucesso,
             "bloqueado_403": len(erros_403),
             "pre_condicao": pre_condicao,

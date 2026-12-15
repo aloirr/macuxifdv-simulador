@@ -6,7 +6,9 @@ ERP confere depois e devolve na resposta HTTP ou por linha no resultado do lote.
 """
 from __future__ import annotations
 
+import json
 import re
+import unicodedata
 import urllib.parse
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
@@ -126,7 +128,9 @@ COLUNAS_RETORNO: dict[str, list[str]] = {
 }
 
 # Catálogo de produtos: teto de referências cruzadas, "oferece junto", etiquetas, similares e categorias liberadas.
-MAX_REFERENCIAS = 3
+NUM_REFERENCIAS_FIXAS = 3
+MAX_REFERENCIAS = 32
+MAX_APLICACAO = 20_000
 MAX_OFERECE_JUNTO = 3
 MAX_ETIQUETAS = 10
 MAX_ETIQUETA_CHARS = 40
@@ -206,9 +210,10 @@ CAMPOS: dict[str, list[Campo]] = {
                 Campo("caixa_master_quantidade", "numero", False, minimo_num=1e-9),
                 _t("caixa_master_ean", False, 14, EAN_PADRAO),
                 _t("marca", False, 80), _t("ncm", False, None, r"^\d{8}$"), _t("cest", padrao=r"^[0-9]{7}$"),
-                Campo("arvore_catalogo", "lista"), _t("categoria", False, 80), _t("marca_codigo", False, 30), _t("aplicacao"),
-                *[_t(f"referencia_{i}", False, 30) for i in range(1, MAX_REFERENCIAS + 1)],
-                *[_t(f"marca_referencia_{i}", False, 60) for i in range(1, MAX_REFERENCIAS + 1)],
+                Campo("arvore_catalogo", "lista"), _t("categoria", False, 80), _t("marca_codigo", False, 30), _t("aplicacao", False, MAX_APLICACAO),
+                *[_t(f"referencia_{i}", False, 30) for i in range(1, NUM_REFERENCIAS_FIXAS + 1)],
+                *[_t(f"marca_referencia_{i}", False, 120) for i in range(1, NUM_REFERENCIAS_FIXAS + 1)],
+                _t("referencias_adicionais"),
                 Campo("oferece_junto", "lista"),
                 Campo("desconto_maximo_pct", "numero", False, minimo_num=0, maximo_num=100),
                 Campo("etiquetas", "lista"),
@@ -322,6 +327,7 @@ ROTULOS_COLUNAS: dict[str, str] = {
     "categoria": "Categoria",
     "marca_codigo": "Cód. marca",
     "aplicacao": "Aplicação",
+    "referencias_adicionais": "Referências adicionais",
     "referencia_1": "Referência 1",
     "referencia_2": "Referência 2",
     "referencia_3": "Referência 3",
@@ -474,6 +480,12 @@ def valor_exibido(coluna: str, valor: object) -> str:
     """Valor de uma célula da aba Endpoints: carimbos UTC na hora local, centavos em R$ e o resto igual."""
     if valor is None or valor == "":
         return ""
+    if coluna == "referencias_adicionais":
+        try:
+            refs = ler_referencias_adicionais(str(valor))
+        except ValueError:
+            return "Revise as referências adicionais"
+        return " · ".join(f"{r['marca_nome']} {r['codigo']}".strip() for r in refs)
     if coluna in COLUNAS_DATA_HORA:
         return data_hora_local(str(valor))
     if coluna in COLUNAS_MOEDA:
@@ -496,6 +508,47 @@ def _extrair_campo_endereco(nome_campo: str) -> tuple[str, str] | None:
         if nome_campo.startswith(pref):
             return tipo, nome_campo[len(pref):]
     return None
+
+
+def codigo_referencia_valido(codigo: str) -> bool:
+    texto = unicodedata.normalize("NFKD", codigo).encode("ascii", "ignore").decode()
+    return bool(re.search("[a-zA-Z0-9]", texto))
+
+
+def erro_referencia(codigo: str, marca: str, *, para_edicao: bool = False) -> tuple[str, str] | None:
+    """Campo e orientação para corrigir um par, sem repetir o dado do usuário."""
+    for campo, valor in (("codigo", codigo), ("marca_nome", marca)):
+        if not isinstance(valor, str) or re.search(r"[\x00\ud800-\udfff]", valor):
+            return campo, "corrija os caracteres inválidos no código ou na marca"
+    if para_edicao:
+        return None
+    if not codigo_referencia_valido(codigo) or len(codigo.strip()) > 30:
+        return "codigo", "informe um código com letras ou números e até 30 caracteres"
+    if len(marca.strip()) > 120:
+        return "marca_nome", "informe uma marca com até 120 caracteres"
+    return None
+
+
+def ler_referencias_adicionais(texto: str, *, para_edicao: bool = False) -> list[dict[str, str]]:
+    """Somente a ficha pode ler pares fora dos limites para correção individual."""
+    if not texto.strip():
+        return []
+    try:
+        dados = json.loads(texto)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("lista de referências inválida") from exc
+    maximo = MAX_REFERENCIAS - NUM_REFERENCIAS_FIXAS
+    if not isinstance(dados, list) or len(dados) > maximo:
+        raise ValueError(f"informe uma lista de até {maximo} referências adicionais")
+    resultado = []
+    for i, par in enumerate(dados, start=NUM_REFERENCIAS_FIXAS + 1):
+        if not isinstance(par, dict) or set(par) - {"marca_nome", "codigo"}:
+            raise ValueError(f"referência {i} inválida")
+        codigo, marca = par.get("codigo", ""), par.get("marca_nome", "")
+        if erro := erro_referencia(codigo, marca, para_edicao=para_edicao):
+            raise ValueError(f"referência {i}, {erro[1]}")
+        resultado.append({"marca_nome": marca.strip(), "codigo": codigo.strip()})
+    return resultado
 
 
 def para_registro(cadastro: str, linha: dict[str, str]) -> tuple[dict, list[str]]:
@@ -552,7 +605,7 @@ def para_registro(cadastro: str, linha: dict[str, str]) -> tuple[dict, list[str]
         if end_info is not None:
             tipo_end, subcampo = end_info
             enderecos_cli[tipo_end][subcampo] = valor
-        elif c.nome.startswith(("referencia_", "marca_referencia_")):
+        elif c.nome == "referencias_adicionais" or c.nome.startswith(("referencia_", "marca_referencia_")):
             continue  # viram o array `referencias` logo abaixo
         else:
             reg[c.nome] = valor
@@ -581,12 +634,18 @@ def para_registro(cadastro: str, linha: dict[str, str]) -> tuple[dict, list[str]
             reg["endereco"] = ep
     if cadastro == "produto":
         referencias = []
-        for i in range(1, MAX_REFERENCIAS + 1):
+        for i in range(1, NUM_REFERENCIAS_FIXAS + 1):
             codigo = (linha.get(f"referencia_{i}") or "").strip()
             marca = (linha.get(f"marca_referencia_{i}") or "").strip()
             if codigo or marca:
+                if not codigo_referencia_valido(codigo):
+                    erros.append(f"referencia_{i}: informe um código com letras ou números")
                 referencias.append({"marca_nome": marca, "codigo": codigo})
-        if referencias:
+        try:
+            referencias.extend(ler_referencias_adicionais(linha.get("referencias_adicionais") or ""))
+        except ValueError as exc:
+            erros.append(f"referencias_adicionais: {exc}")
+        if referencias or (linha.get("referencias_adicionais") or "").strip() == "[]":
             reg["referencias"] = referencias
         # RN-CAD-24: coerência da Caixa Master embutida no produto.
         cm_un_bruto = (linha.get("caixa_master_unidade") or "").strip()
@@ -673,7 +732,7 @@ def para_payload_unitario(
             or e.split(":", 1)[0] in alterados
         ]
         parcial: dict = {}
-        ref_alterada = any(c.startswith(("referencia_", "marca_referencia_")) for c in alterados)
+        ref_alterada = "referencias_adicionais" in alterados or any(c.startswith(("referencia_", "marca_referencia_")) for c in alterados)
         ends_alterados: dict[str, set[str]] = {}
         if cadastro == "cliente":
             for tipo in TIPOS_ENDERECO_CLIENTE:
@@ -692,6 +751,8 @@ def para_payload_unitario(
             for chave_end in ends_alterados:
                 if chave_end not in parcial and chave_end != "endereco_principal":
                     parcial[chave_end] = None
+        if cadastro == "produto" and ref_alterada and "referencias" not in parcial:
+            parcial["referencias"] = []
         if cadastro == "produto" and "arvore_catalogo" in alterados and "arvore_catalogo" not in parcial:
             parcial["arvore_catalogo"] = []
         return parcial, erros

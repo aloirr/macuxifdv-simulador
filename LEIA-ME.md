@@ -10,7 +10,7 @@ Programa para Windows que faz o papel do **banco de dados do cliente** numa demo
    - **Com `.exe` (sem precisar instalar Python):** dê dois cliques em `MacuxiSimulador.exe`. Na primeira vez o Windows pode avisar "editor desconhecido": clique em **Mais informações → Executar assim mesmo**.
    - **Sem `.exe` (para PC que bloqueia executável):** dê dois cliques em `Iniciar Simulador.bat` (usa o **Python 3.12** instalado; as bibliotecas já estão na pasta `bibliotecas`, sem precisar de `pip`). Ou rode `python iniciar.py` no terminal.
 
-Na primeira abertura, o programa carrega sozinho os CSV da pasta `mockup-data`.
+Na primeira abertura, o programa carrega os oito CSVs da pasta `mockup-data`. Se faltar um arquivo ou houver uma linha inválida, corrija a pasta e repita a importação. Uma pasta incompleta não substitui a base anterior.
 
 ## Usar
 - **Empresa**: informe apenas o **Endereço do ERP** (`https://erp.macuxifdv.com.br`), o **Conector** (`bancocliente`), a **Chave da API** e a **Pasta dos CSV**, e clique em **Salvar e conectar**. O Simulador autentica a chave, puxa automaticamente do ERP os dados da empresa (Razão social, Nome fantasia, CNPJ, Cidade/UF, quantidade de filiais e domínio `@subdominio.macuxifdv.com.br`, todos somente leitura) e grava a empresa no dropdown **Empresa salva** para trocar facilmente entre ambientes. A chave fica só no cofre do sistema (`keyring`), nunca em arquivo, e a tela mostra só os 8 primeiros caracteres.
@@ -28,6 +28,13 @@ Na primeira abertura, o programa carrega sozinho os CSV da pasta `mockup-data`.
 
 **Atenção**: a primeira vez que você clicar em **Enviar tudo**, vão cerca de 56 mil registros. Se a empresa do ERP estiver ligada ao Macuxi FDV, eles aparecem também no app dos vendedores. Para demonstrar sem esse efeito, use uma empresa de teste sem FDV (selecione `+ Nova empresa…` e conecte a chave dela na aba Empresa).
 
+### Edição e conferência de envios
+
+- Use **Novo** para incluir um código livre e **Editar** para alterar uma ficha existente, inclusive quando estiver inativa. Se outra janela tiver alterado a mesma ficha, confira a versão gravada antes de refazer a edição. Ao sair com mudanças, confirme se quer descartá-las.
+- O estoque tem uma linha local por depósito. O ERP recebe um saldo por filial e produto. O simulador preserva o código já aceito pelo ERP, mesmo quando muda o depósito que recebeu a última alteração. Para trocar a filial ou o produto, inative o depósito anterior, envie a alteração e crie outro com código novo. Excluir só a linha local não baixa o estoque no ERP.
+- Se o ERP recusar parte de um lote, confira o **Log**, corrija as linhas indicadas e retome o envio no mesmo perfil e modo. A pendência fica salva mesmo se o programa for fechado. Se faltar a confirmação do ERP, o simulador consulta o lote já enviado. Evite **Reiniciar sincronização** para resolver uma recusa. Essa ação apaga também as pendências e os vínculos do perfil.
+- Para gerar exemplos avulsos de pagamento, consulte `GET /v1/formas-pagamento` e `GET /v1/prazos-pagamento` com os filtros padrão no mesmo perfil. As duas listas precisam estar completas. Se um código como PIX já estiver ocupado, o exemplo usa outra opção livre. Sem opção segura, o Log indica **Não aplicável**.
+
 ## A pasta `mockup-data`
 Um CSV por cadastro, com o nome que a API usa, separado por `;`, em UTF-8 (abre no Excel):
 
@@ -37,12 +44,20 @@ Um CSV por cadastro, com o nome que a API usa, separado por `;`, em UTF-8 (abre 
 | `vendedor.csv` | Vendedores |
 | `forma_pagamento.csv` | Formas de pagamento (`DINHEIRO`, `PIX`, `BOLETO`, `CARTAO_CREDITO`, `CARTAO_DEBITO`) |
 | `prazo_pagamento.csv` | Prazos (parcelas em dias: `30/60/90`; à vista = `0`; opcional: `valor_minimo_cents`) |
-| `produto.csv` | Produtos (`nome` até 200 chars, `marca` até 80 chars; `unidade` base + Caixa Master embutida `caixa_master_unidade`, `caixa_master_quantidade`, `caixa_master_ean`; NCM 8 dígitos); catálogo embutido (ADR 0035): `arvore_catalogo` (até 8 níveis separados por `\|` ou `>`, cada nível de 1 a 120 chars, ex.: `PEÇAS\|FILTRAÇÃO\|FILTROS DE ÓLEO\|LEVE`; vazio omite e `[]` desvincula), `categoria`, `aplicacao`, `referencia_1..3` + `marca_referencia_1..3`, `oferece_junto`; opcionais Fases 1–3: `desconto_maximo_pct`, `etiquetas`, `similares` |
+| `produto.csv` | Produtos (`nome` até 200 chars, `marca` até 80 chars; `unidade` base + Caixa Master embutida `caixa_master_unidade`, `caixa_master_quantidade`, `caixa_master_ean`; NCM 8 dígitos); catálogo embutido (ADR 0035): `arvore_catalogo` (até 8 níveis separados por `\|` ou `>`, cada nível de 1 a 120 chars, ex.: `PEÇAS\|FILTRAÇÃO\|FILTROS DE ÓLEO\|LEVE`; vazio omite e `[]` desvincula), `categoria`, `aplicacao`, `referencia_1..3` + `marca_referencia_1..3`, `referencias_adicionais`, `oferece_junto`; opcionais Fases 1–3: `desconto_maximo_pct`, `etiquetas`, `similares` |
 | `preco.csv` | Preços por unidade obrigatória (`UN`, `CX`, etc.), em centavos (`2899` = R$ 28,99) |
 | `estoque.csv` | Saldos por depósito (opcional: `previsao_chegada_em`, `oc_numero`, `oc_quantidade_escala4`) |
 | `cliente.csv` | Clientes (`razao_social` e `nome_fantasia` até 160 chars) com os 3 endereços IBGE embutidos (`endereco_principal_*`, `endereco_cobranca_*`, `endereco_entrega_*` com `codigo_uf` 2d e `codigo_municipio` 7d); formas em `BOLETO\|PIX`; opcionais Fases 1–3/Mercos: `credito_disponivel_cents`, `credito_devolucao_cents`, `inscricao_suframa`, `restringir_categorias`, `categorias_liberadas` |
 
 As três primeiras colunas são sempre `external_id` (a chave natural limpa do ERP de origem, estável e amigável a URLs REST `ext:<external_id>`, **sem prefixo de empresa** nem **prefixo de tabela/entidade**), `ativo` (1 ou 0) e `alterado_em` (pode ficar vazio: o programa preenche). Todas as colunas aditivas novas são opcionais e retrocompatíveis com CSVs e bancos SQLite antigos.
+
+### Aplicações e referências de produto
+
+Na ficha, use **Adicionar referência** depois dos três campos iniciais. São até 32 referências por produto. A aplicação comporta até 20.000 caracteres. No CSV do simulador, a coluna opcional `referencias_adicionais` recebe uma lista JSON com até 29 itens, por exemplo `[{"codigo":"R-004","marca_nome":"Exemplo"},{"codigo":"R-005"}]`. Para deixar o produto sem referências, esvazie os três pares iniciais e informe `[]` nessa coluna. Importar um arquivo antigo sem a coluna preserva os adicionais já gravados.
+
+Atualize primeiro o FDV e depois o ERP. Para enviar mais de três referências ou aplicações que ultrapassem o limite antigo, o simulador consulta a capacidade de gravação do ERP em `/v1/openapi.json`. Se não puder confirmar que o conteúdo cabe, ele interrompe o envio antes de transmitir o produto. Confira a conexão e a versão do ERP e retome no mesmo modo.
+
+Confira o limite de aplicação configurado pela empresa. No FDV, cadastre as marcas concorrentes antes da primeira carga. Um código pode vir sem marca. Uma marca informada que o FDV não reconhece gera um aviso e a referência fica de fora do catálogo. Se isso ocorrer, confira o cadastro com o responsável pela integração. Reenviar uma linha idêntica não força nova gravação.
 
 ### Padrão oficial de `external_id` (chaves naturais limpas)
 - **Filial:** `<codigo>` (ex.: `0101001`)

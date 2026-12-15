@@ -22,6 +22,7 @@ from tempfile import TemporaryDirectory
 from typing import Callable, Iterable
 
 from . import contrato as k
+from .saldos import depois_do_cursor, identificador, marco, par_estoque, recusas
 
 
 # Colunas que bases e CSV antigos podem não ter: entram por ALTER TABLE, e o CSV sem o cabeçalho delas não apaga o que já está gravado.
@@ -30,8 +31,8 @@ CAMPOS_OPCIONAIS = {
     "prazo_pagamento": ["valor_minimo_cents"],
     "produto": ["caixa_master_unidade", "caixa_master_quantidade", "caixa_master_ean",
                 "cest", "arvore_catalogo", "categoria", "marca_codigo", "aplicacao", "oferece_junto",
-                "desconto_maximo_pct", "etiquetas", "similares",
-                *[f"referencia_{i}" for i in range(1, k.MAX_REFERENCIAS + 1)], *[f"marca_referencia_{i}" for i in range(1, k.MAX_REFERENCIAS + 1)]],
+                "desconto_maximo_pct", "etiquetas", "similares", "referencias_adicionais",
+                *[f"referencia_{i}" for i in range(1, k.NUM_REFERENCIAS_FIXAS + 1)], *[f"marca_referencia_{i}" for i in range(1, k.NUM_REFERENCIAS_FIXAS + 1)]],
     "preco": ["unidade"],
     "estoque": ["previsao_chegada_em", "oc_numero", "oc_quantidade_escala4"],
     "cliente": [
@@ -128,7 +129,7 @@ class Banco:
                     with closing(sqlite3.connect(copia)) as snapshot:
                         origem.backup(snapshot)
                         destinos = set()
-                        for tabela in ("cursores_recebimento", "envios_lotes"):
+                        for tabela in ("cursores_recebimento", "envios_lotes", "saldo_vinculo", "pendencias_envio"):
                             if snapshot.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tabela,)).fetchone():
                                 destinos.update(row[0] for row in snapshot.execute(f"SELECT DISTINCT destino FROM {tabela}"))
                         if arquivo == rascunho and not any(
@@ -207,6 +208,23 @@ class Banco:
                 destino TEXT NOT NULL, cadastro TEXT NOT NULL, chave TEXT NOT NULL, impressao TEXT NOT NULL,
                 corpo TEXT, lote_id TEXT, recusado INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (destino, cadastro)
             )""")
+            if "limite_local" not in {r["name"] for r in self.con.execute("PRAGMA table_info(envios_lotes)")}:
+                self.con.execute("ALTER TABLE envios_lotes ADD COLUMN limite_local TEXT")
+                for v in self.con.execute("SELECT destino, cadastro, corpo FROM envios_lotes WHERE corpo IS NOT NULL"):
+                    self._reservar_instantes(v["destino"], v["cadastro"], json.loads(v["corpo"]))
+            self.con.execute("""CREATE TABLE IF NOT EXISTS saldo_vinculo (
+                destino TEXT NOT NULL, filial TEXT NOT NULL, produto TEXT NOT NULL, external_id TEXT NOT NULL,
+                PRIMARY KEY (destino, filial, produto), UNIQUE (destino, external_id)
+            )""")
+            migrar_pendencias = self.con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pendencias_envio'"
+            ).fetchone() is None
+            self.con.execute("""CREATE TABLE IF NOT EXISTS pendencias_envio (
+                destino TEXT NOT NULL, cadastro TEXT NOT NULL, chave TEXT NOT NULL, alterado_em TEXT NOT NULL,
+                PRIMARY KEY (destino, cadastro, chave)
+            )""")
+            if migrar_pendencias:
+                self._recuperar_ultimo_saldo_recusado()
             # Tabelas aditivas de retorno do ERP (ADR 0027 — mão dupla)
             self.con.execute("""CREATE TABLE IF NOT EXISTS pedidos_erp (
                 id TEXT PRIMARY KEY, external_id TEXT, numero_erp TEXT, cliente_external_id TEXT,
@@ -248,22 +266,126 @@ class Banco:
             rs = self.con.execute(f"SELECT * FROM {cad} ORDER BY external_id LIMIT ?", (limite,))
         return [dict(r) for r in rs]
 
-    def gravar(self, cad: str, linha: dict, tocar: bool = True) -> None:
-        """Insere ou atualiza uma linha; com `tocar`, marca `alterado_em` agora (entra no próximo envio)."""
+    def obter(self, cad: str, external_id: str) -> dict | None:
+        """Recupera a linha selecionada pela chave exata, sem o limite da busca textual."""
+        registro = self.con.execute(f"SELECT * FROM {_q(cad)} WHERE external_id=?", (external_id,)).fetchone()
+        return dict(registro) if registro is not None else None
+
+    def _reservar_instantes(self, destino: str, cad: str, corpo: dict) -> None:
+        # O reenvio pode usar uma versão mais recente do que a salva no próprio cadastro.
+        # Reservá-la dentro da transação evita que uma edição feita em voo fique atrás do cursor.
+        cursor = corpo.get("cursor") or {}
+        data = max((r["alterado_em"] for r in corpo.get("registros", []) if r.get("alterado_em")), default="")
+        data = max(data, cursor.get("alterado_em") or "")
+        if data:
+            self.con.execute("""UPDATE envios_lotes SET limite_local = ?
+                WHERE destino=? AND cadastro=? AND (limite_local IS NULL OR limite_local < ?)""",
+                (data, destino, cad, data))
+
+    def _piso_envio(self, cad: str) -> str:
+        return self.con.execute("SELECT max(limite_local) FROM envios_lotes WHERE cadastro=?", (cad,)).fetchone()[0] or ""
+
+    def _proximo_instante(self, cad: str) -> str:
+        # O cursor também tem precisão de milissegundo. Uma edição do mesmo código
+        # (ou de um código menor) no mesmo instante precisa ficar à frente dele.
+        ultimo = max(self.con.execute(f"SELECT max(alterado_em) FROM {_q(cad)}").fetchone()[0] or "",
+                     self._piso_envio(cad))
+        agora = k.agora_utc()
+        if ultimo and ultimo >= agora:
+            try:
+                return max(agora, depois_do_cursor({"alterado_em": ultimo}))
+            except (ValueError, OverflowError):
+                pass  # Uma data inválida do arquivo pode ser corrigida na ficha.
+        return agora
+
+    def _codigos_reservados(self) -> dict[str, tuple[str, str]]:
+        reservas = {}
+        for r in self.con.execute("SELECT external_id, filial, produto FROM saldo_vinculo"):
+            reservas[r["external_id"]] = (r["filial"], r["produto"])
+        for r in self.con.execute("SELECT corpo FROM envios_lotes WHERE cadastro='estoque' AND corpo IS NOT NULL"):
+            for reg in json.loads(r["corpo"])["registros"]:
+                reservas[reg["external_id"]] = par_estoque(reg)
+        return reservas
+
+    @staticmethod
+    def _validar_deposito(dados: dict, anterior: dict | None, reservas: dict) -> None:
+        par = par_estoque(dados)
+        antigo = par_estoque(anterior or {})
+        if all(antigo) and par != antigo:
+            raise ValueError("Para trocar a filial ou o produto, inative o depósito anterior e crie outro com novo código.")
+        if reservas.get(dados["external_id"].strip(), par) != par:
+            raise ValueError("Este código já identifica outro saldo no ERP. Use um novo código para este depósito.")
+
+    def _dados_gravacao(self, cad: str, linha: dict, tocar: bool) -> dict:
         cols = k.colunas(cad)
         dados = {c: ("" if linha.get(c) is None else str(linha.get(c))) for c in cols}
         if tocar or not dados["alterado_em"]:
-            dados["alterado_em"] = k.agora_utc()
+            dados["alterado_em"] = self._proximo_instante(cad)
         if not dados["ativo"]:
             dados["ativo"] = "1"
+        return dados
+
+    def gravar_manual(self, cad: str, linha: dict, original: dict | None) -> bool:
+        """Novo só insere. Editar só atualiza a linha se ainda for a mesma aberta na ficha."""
+        with self.con:
+            self.con.execute("BEGIN IMMEDIATE")
+            return self._gravar_manual(cad, linha, original)
+
+    def _gravar_manual(self, cad: str, linha: dict, original: dict | None) -> bool:
+        dados = self._dados_gravacao(cad, linha, tocar=True)
+        cols = k.colunas(cad)
+        if not dados["external_id"].strip():
+            raise ValueError("Informe o identificador externo.")
+        if cad == "estoque":
+            self._validar_deposito(dados, original, self._codigos_reservados())
+        if cad == "produto":
+            adicionais = dados["referencias_adicionais"]
+            if adicionais != (original or {}).get("referencias_adicionais"):
+                k.ler_referencias_adicionais(adicionais)
+            # Omissão em arquivo antigo preserva os dados do ERP. Remoção manual é explícita.
+            fixas = [f"referencia_{i}" for i in range(1, k.NUM_REFERENCIAS_FIXAS + 1)]
+            if original and not adicionais.strip() and not any(dados[c].strip() for c in fixas):
+                if original.get("referencias_adicionais") or any(original.get(c) for c in fixas):
+                    dados["referencias_adicionais"] = "[]"
+        if original is None:
+            marcas = ", ".join("?" for _ in cols)
+            sql = (f"INSERT INTO {_q(cad)} ({', '.join(map(_q, cols))}) VALUES ({marcas}) "
+                   "ON CONFLICT(external_id) DO NOTHING")
+            valores = [dados[c] for c in cols]
+        else:
+            if original["external_id"] != dados["external_id"]:
+                raise ValueError("O identificador externo não pode ser alterado.")
+            # Comparação e escrita na mesma instrução. IS inclui NULL em bases antigas.
+            editaveis = [c for c in cols if c != "external_id"]
+            campos = ", ".join(f"{_q(c)}=?" for c in editaveis)
+            condicao = " AND ".join(f"{_q(c)} IS ?" for c in cols)
+            sql = f"UPDATE {_q(cad)} SET {campos} WHERE {condicao}"
+            valores = [dados[c] for c in editaveis] + [original[c] for c in cols]
+        return self.con.execute(sql, valores).rowcount == 1
+
+    def gravar(self, cad: str, linha: dict, tocar: bool = True) -> None:
+        """Insere ou atualiza uma linha para carga de dados."""
+        with self.con:
+            self.con.execute("BEGIN IMMEDIATE")
+            cols = k.colunas(cad)
+            dados = self._dados_gravacao(cad, linha, tocar)
+            if cad == "estoque":
+                self._validar_deposito(dados, self.obter(cad, dados["external_id"]), self._codigos_reservados())
+            self._gravar_lote(cad, cols, [[dados[c] for c in cols]])
+
+    def _gravar_lote(self, cad: str, cols: list[str], lote: list) -> None:
         marcas = ", ".join("?" for _ in cols)
-        upd = ", ".join(f"{_q(c)}=excluded.{_q(c)}" for c in cols if c != "external_id")
-        self.con.execute(f"INSERT INTO {cad} ({', '.join(map(_q, cols))}) VALUES ({marcas}) ON CONFLICT(external_id) DO UPDATE SET {upd}", [dados[c] for c in cols])
-        self.con.commit()
+        upd = ", ".join(f"{_q(x)}=excluded.{_q(x)}" for x in cols if x != "external_id")
+        self.con.executemany(
+            f"INSERT INTO {_q(cad)} ({', '.join(map(_q, cols))}) VALUES ({marcas}) ON CONFLICT(external_id) DO UPDATE SET {upd}",
+            lote,
+        )
 
     def inativar(self, cad: str, external_id: str) -> None:
-        self.con.execute(f"UPDATE {cad} SET ativo='0', alterado_em=? WHERE external_id=?", (k.agora_utc(), external_id))
-        self.con.commit()
+        with self.con:
+            self.con.execute("BEGIN IMMEDIATE")
+            self.con.execute(f"UPDATE {_q(cad)} SET ativo='0', alterado_em=? WHERE external_id=?",
+                             (self._proximo_instante(cad), external_id))
 
     def excluir(self, cad: str, external_id: str) -> None:
         self.con.execute(f"DELETE FROM {cad} WHERE external_id=?", (external_id,))
@@ -272,15 +394,21 @@ class Banco:
     def limpar_cadastros(self) -> None:
         """Zera todos os cadastros locais e os lotes em voo/cursores locais (útil antes de uma recarga completa)."""
         with self.con:
-            for cad in reversed(k.ORDEM):
-                self.con.execute(f"DELETE FROM {cad}")
-            self.con.execute("DELETE FROM envios_lotes")
-            self.con.execute("DELETE FROM cursores_recebimento")
+            self._limpar_cadastros()
 
+    def _limpar_cadastros(self) -> None:
+        for cad in reversed(k.ORDEM):
+            self.con.execute(f"DELETE FROM {cad}")
+        self.con.execute("DELETE FROM envios_lotes")
+        self.con.execute("DELETE FROM saldo_vinculo")
+        self.con.execute("DELETE FROM pendencias_envio")
+        self.con.execute("DELETE FROM cursores_recebimento")
     def tem_estado_sincronizacao(self) -> bool:
         """Retorna True se houver lotes em voo, cursores ou retornos de sincronizações anteriores no SQLite."""
         tabelas = (
             "envios_lotes",
+            "pendencias_envio",
+            "saldo_vinculo",
             "cursores_recebimento",
             "pedidos_erp",
             "pre_cadastros_erp",
@@ -293,6 +421,8 @@ class Banco:
         """Limpa cursores, lotes pendentes e retornos do ERP (nova VM/banco), preservando os 8 cadastros locais."""
         tabelas = [
             "envios_lotes",
+            "pendencias_envio",
+            "saldo_vinculo",
             "cursores_recebimento",
             "pedidos_erp",
             "pre_cadastros_erp",
@@ -311,12 +441,19 @@ class Banco:
     # ------------------------------------------------------------------------------------------------- CSV / Lote em memória
     def importar_linhas(self, cad: str, linhas: Iterable[dict[str, str]], cabecalho: set[str] | None = None) -> dict:
         """Upsert de linhas em memória com controle de delta: devolve contagens (novas, alteradas, iguais, ignoradas)."""
+        with self.con:
+            self.con.execute("BEGIN IMMEDIATE")
+            return self._importar_linhas(cad, linhas, cabecalho)
+
+    def _importar_linhas(self, cad: str, linhas: Iterable[dict[str, str]], cabecalho: set[str] | None) -> dict:
         cols = k.colunas(cad)
         if cabecalho is not None:
             cols = [c for c in cols if c not in CAMPOS_OPCIONAIS.get(cad, []) or c in cabecalho]
         c = {"novas": 0, "alteradas": 0, "iguais": 0, "ignoradas": 0}
         atuais = {r["external_id"]: dict(r) for r in self.con.execute(f"SELECT * FROM {cad}")}
-        agora = k.agora_utc()
+        agora = self._proximo_instante(cad)
+        piso_envio = self._piso_envio(cad)
+        reservas = self._codigos_reservados() if cad == "estoque" else {}
         lote = []
         vistos: dict[str, int] = {}
         for bruta in linhas:
@@ -325,46 +462,68 @@ class Banco:
             if not ext:
                 c["ignoradas"] += 1
                 continue
+            if cad == "produto" and "referencias_adicionais" in cols:
+                try:
+                    k.ler_referencias_adicionais(linha.get("referencias_adicionais", ""))
+                except ValueError:
+                    c["ignoradas"] += 1
+                    continue
             novo = {col: linha.get(col, "") for col in cols}
             if not novo["ativo"]:
                 novo["ativo"] = "1"
             velho = atuais.get(ext)
-            if velho and all((velho.get(col) or "") == novo[col] for col in cols if col != "alterado_em"):
+            if cad == "estoque":
+                self._validar_deposito(novo, velho, reservas)
+                reservas[ext] = par_estoque(novo)
+            if velho and ext not in vistos and all((velho.get(col) or "") == novo[col] for col in cols if col != "alterado_em"):
                 c["iguais"] += 1
                 continue
             if ext in vistos:
+                novo["alterado_em"] = agora
                 lote[vistos[ext]] = [novo[col] for col in cols]
                 continue
             c["alteradas" if velho else "novas"] += 1
-            if velho or not novo["alterado_em"]:
+            if velho or novo["alterado_em"] <= piso_envio:
                 novo["alterado_em"] = agora
             vistos[ext] = len(lote)
             lote.append([novo[col] for col in cols])
         if lote:
-            marcas = ", ".join("?" for _ in cols)
-            upd = ", ".join(f"{_q(x)}=excluded.{_q(x)}" for x in cols if x != "external_id")
-            self.con.executemany(
-                f"INSERT INTO {cad} ({', '.join(map(_q, cols))}) VALUES ({marcas}) ON CONFLICT(external_id) DO UPDATE SET {upd}",
-                lote,
-            )
-            self.con.commit()
+            self._gravar_lote(cad, cols, lote)
         return c
 
-    def importar_csv(self, cad: str, arquivo: Path) -> dict:
-        """Upsert do CSV: devolve contagens (novas, alteradas, iguais, ignoradas)."""
+    @staticmethod
+    def _ler_csv(arquivo: Path) -> tuple[csv.DictReader, set[str]]:
         texto = arquivo.read_text(encoding="utf-8-sig")
         sep = ";" if texto.split("\n", 1)[0].count(";") >= texto.split("\n", 1)[0].count(",") else ","
         leitor = csv.DictReader(io.StringIO(texto), delimiter=sep)
         cabecalho = {c.strip() for c in leitor.fieldnames or ()}
-        return self.importar_linhas(cad, leitor, cabecalho=cabecalho)
+        return leitor, cabecalho
+
+    def importar_csv(self, cad: str, arquivo: Path) -> dict:
+        return self.importar_linhas(cad, *self._ler_csv(arquivo))
+
+    def importar_conjunto(
+        self, fontes: Iterable, *, zerar_local: bool = False,
+        cancelado: Callable[[], bool] | None = None,
+    ) -> dict[str, dict]:
+        """Não deixa uma base parcial disponível para uma carga completa."""
+        res = {}
+        with self.con:
+            self.con.execute("BEGIN IMMEDIATE")
+            if zerar_local:
+                self._limpar_cadastros()
+            for cad, linhas, cabecalho in fontes:
+                res[cad] = self._importar_linhas(cad, linhas, cabecalho)
+                if cancelado and cancelado():
+                    self.con.rollback()
+                    return {}
+            if any(c["ignoradas"] for c in res.values()):
+                self.con.rollback()
+        return res
 
     def importar_pasta(self, pasta: Path) -> dict[str, dict]:
-        res = {}
-        for cad in k.ORDEM:
-            arq = Path(pasta) / f"{cad}.csv"
-            if arq.exists():
-                res[cad] = self.importar_csv(cad, arq)
-        return res
+        arquivos = ((cad, Path(pasta) / f"{cad}.csv") for cad in k.ORDEM)
+        return self.importar_conjunto((cad, *self._ler_csv(arq)) for cad, arq in arquivos if arq.exists())
 
     def detectar_base_legada(self) -> list[str]:
         """Detecta dados no SQLite oriundos de versões antigas (ex.: preços sem unidade ou clientes sem endereço)."""
@@ -394,19 +553,77 @@ class Banco:
         return n
 
     # ------------------------------------------------------------------------------------------------- delta
-    def delta(self, cad: str, cursor: dict | None, limite: int = k.LIMITE_REGISTROS_LOTE) -> list[dict]:
-        if cursor:
-            rs = self.con.execute(f"SELECT * FROM {cad} WHERE (alterado_em > ?) OR (alterado_em = ? AND external_id > ?) ORDER BY alterado_em, external_id LIMIT ?",
-                                  (cursor["alterado_em"], cursor["alterado_em"], cursor["external_id"], limite))
-        else:
-            rs = self.con.execute(f"SELECT * FROM {cad} ORDER BY alterado_em, external_id LIMIT ?", (limite,))
-        return [dict(r) for r in rs]
+    def _recuperar_ultimo_saldo_recusado(self) -> None:
+        """Uma base anterior pode ter deixado o último lote parcial atrás do cursor.
 
-    def pendentes(self, cad: str, cursor: dict | None) -> int:
-        if cursor:
-            return self.con.execute(f"SELECT count(*) FROM {cad} WHERE (alterado_em > ?) OR (alterado_em = ? AND external_id > ?)",
-                                    (cursor["alterado_em"], cursor["alterado_em"], cursor["external_id"])).fetchone()[0]
-        return self.contar(cad)
+        Atribui somente o erro cujo lote ainda está vinculado ao destino original.
+        O histórico avulso não identifica empresa ou conector com segurança.
+        """
+        for r in self.con.execute("""
+            SELECT DISTINCT v.destino, e.filial_external_id, e.produto_external_id, e.alterado_em
+            FROM envios_lotes v JOIN erros_linha erro ON erro.lote_id = v.lote_id AND erro.cadastro = v.cadastro
+            JOIN estoque e ON e.external_id = erro.external_id
+            WHERE v.cadastro = 'estoque' AND v.corpo IS NULL AND erro.campo = 'external_id'
+              AND erro.codigo = 'regra_invalida' AND EXISTS (
+                SELECT 1 FROM historico h WHERE h.cadastro = 'estoque' AND h.lote_id = v.lote_id
+                  AND h.status = 'concluido_com_erros')
+        """):
+            self.con.execute("INSERT OR IGNORE INTO pendencias_envio VALUES (?, 'estoque', ?, ?)",
+                             (r["destino"], identificador("estoque", dict(r)), r["alterado_em"] or k.agora_utc()))
+
+    def vinculos_estoque(self, destino: str) -> dict[tuple[str, str], str]:
+        return {(r["filial"], r["produto"]): r["external_id"] for r in self.con.execute(
+            "SELECT filial, produto, external_id FROM saldo_vinculo WHERE destino=?", (destino,))}
+
+    def confirmar_saldos(self, destino: str, confirmados: dict[tuple[str, str], str]) -> None:
+        if confirmados:
+            with self.con:
+                self._vincular_saldos(destino, confirmados)
+
+    def _vincular_saldos(self, destino: str, confirmados: dict[tuple[str, str], str]) -> None:
+        self.con.executemany("INSERT OR IGNORE INTO saldo_vinculo VALUES (?, ?, ?, ?)",
+                             ((destino, *par, ext) for par, ext in confirmados.items()))
+        vinculados = self.vinculos_estoque(destino)
+        if any(vinculados.get(par) != ext for par, ext in confirmados.items()):
+            raise ValueError("O vínculo do saldo mudou. Confira a filial e o produto antes de enviar.")
+
+    def _pendencias(self, destino: str, cad: str) -> dict[str, str]:
+        return {r["chave"]: r["alterado_em"] for r in self.con.execute(
+            "SELECT chave, alterado_em FROM pendencias_envio WHERE destino=? AND cadastro=?", (destino, cad))}
+
+    @staticmethod
+    def _incluir_pendente(reg: dict, pendente: str, cursor: dict | None) -> None:
+        # Uma edição nova conserva a posição natural na fila. Só o registro que
+        # já ficou atrás do cursor necessita de outra versão para o reenvio.
+        if cursor and marco(reg) <= marco(cursor):
+            reg["alterado_em"] = max(pendente, depois_do_cursor(cursor))
+
+    def delta(self, cad: str, cursor: dict | None, limite: int = k.LIMITE_REGISTROS_LOTE,
+              *, destino: str = "", ja_recusadas: set[str] | None = None) -> list[dict]:
+        if not cursor:
+            return [dict(r) for r in self.con.execute(
+                f"SELECT * FROM {_q(cad)} ORDER BY alterado_em, external_id LIMIT ?", (limite,))]
+        rs = self.con.execute(f"""SELECT * FROM {_q(cad)} WHERE (alterado_em, external_id) > (?, ?)
+                                  ORDER BY alterado_em, external_id LIMIT ?""", (*marco(cursor), limite))
+        linhas = {r["external_id"]: dict(r) for r in rs}
+        if destino:
+            for ext, instante in self._pendencias(destino, cad).items():
+                if ext in linhas or (ja_recusadas and ext in ja_recusadas):
+                    continue
+                linha = self.obter(cad, ext)
+                if linha is not None and marco(linha) <= marco(cursor):
+                    self._incluir_pendente(linha, instante, cursor)
+                    linhas[ext] = linha
+        return sorted(linhas.values(), key=marco)[:limite]
+
+    def pendentes(self, cad: str, cursor: dict | None, *, destino: str = "") -> int:
+        if cad == "estoque" and destino:
+            return len(self.grupos_estoque(cursor, destino=destino))
+        if not cursor:
+            return self.contar(cad)
+        return self.con.execute(f"""SELECT count(*) FROM {_q(cad)} t WHERE (t.alterado_em, t.external_id) > (?, ?)
+            OR EXISTS (SELECT 1 FROM pendencias_envio p WHERE p.destino=? AND p.cadastro=? AND p.chave=t.external_id)""",
+            (*marco(cursor), destino, cad)).fetchone()[0]
 
     def grupo_do_deposito(self, external_id: str) -> list[dict]:
         """Mesma foto da carga para uma única chave de filial e produto."""
@@ -417,17 +634,39 @@ class Banco:
                ORDER BY e.alterado_em, e.external_id""", (external_id,)
         )]
 
-    def grupos_estoque(self, cursor: dict | None) -> list[list[dict]]:
-        """Agrupa a foto local por filial e produto, na ordem do último depósito alterado."""
+    def depositos_por_saldo(self) -> list[list[dict]]:
         grupos: dict[tuple[str, str], list[dict]] = {}
         for linha in self.con.execute("SELECT * FROM estoque ORDER BY alterado_em, external_id"):
-            par = ((linha["filial_external_id"] or "").strip(), (linha["produto_external_id"] or "").strip())
-            grupos.setdefault(par, []).append(dict(linha))
-        ordenados = sorted(grupos.values(), key=lambda grupo: (grupo[-1]["alterado_em"], grupo[-1]["external_id"]))
-        if cursor is None:
-            return ordenados
-        marco = (cursor["alterado_em"], cursor["external_id"])
-        return [grupo for grupo in ordenados if (grupo[-1]["alterado_em"], grupo[-1]["external_id"]) > marco]
+            reg = dict(linha)
+            grupos.setdefault(par_estoque(reg), []).append(reg)
+        return list(grupos.values())
+
+    def grupos_estoque(self, cursor: dict | None, *, destino: str = "",
+                       grupos: list[list[dict]] | None = None,
+                       vinculos: dict[tuple[str, str], str] | None = None,
+                       incluir_pendencias: bool = True,
+                       ja_recusadas: set[str] | None = None) -> list[list[dict]]:
+        """O código é o do saldo. A data e os demais campos são os da última alteração."""
+        vinculos = self.vinculos_estoque(destino) if vinculos is None else vinculos
+        donos = {ext: par for par, ext in vinculos.items()}
+        pendencias = self._pendencias(destino, "estoque") if incluir_pendencias else {}
+        ordenados = []
+        for grupo in self.depositos_por_saldo() if grupos is None else grupos:
+            ultimo = dict(grupo[-1])
+            par = par_estoque(ultimo)
+            codigo = vinculos.get(par) or min(l["external_id"].strip() for l in grupo)
+            if donos.setdefault(codigo, par) != par:
+                raise ValueError("O código de um saldo já identifica outra filial ou outro produto.")
+            ultimo["external_id"] = codigo
+            if cursor:
+                chave = identificador("estoque", ultimo)
+                pendencia = pendencias.get(chave)
+                if pendencia and not (ja_recusadas and chave in ja_recusadas):
+                    self._incluir_pendente(ultimo, pendencia, cursor)
+                if marco(ultimo) <= marco(cursor):
+                    continue
+            ordenados.append([*grupo[:-1], ultimo])
+        return sorted(ordenados, key=lambda grupo: marco(grupo[-1]))
 
     # ------------------------------------------------------------------------------------------------- recebidos do ERP
     def _validar_tabela_recebidos(self, tabela: str) -> None:
@@ -630,18 +869,55 @@ class Banco:
                 WHERE envios_lotes.corpo IS NULL AND envios_lotes.chave=?""",
                 (destino, cad, envio.chave, envio.impressao, json.dumps(envio.corpo, ensure_ascii=False),
                  anterior.chave if anterior else None))
-            return res.rowcount == 1
+            if res.rowcount == 1:
+                self._reservar_instantes(destino, cad, envio.corpo or {})
+                return True
+            return False
 
     def confirmar_envio(self, destino: str, cad: str, chave: str, lote_id: str) -> None:
         with self.con:
             self.con.execute("UPDATE envios_lotes SET lote_id=? WHERE destino=? AND cadastro=? AND chave=? AND corpo IS NOT NULL",
                              (lote_id, destino, cad, chave))
 
+    def _conciliar_linhas(self, destino: str, cad: str, registros: list[dict], resultado: dict) -> None:
+        if resultado.get("status") not in ("concluido", "concluido_com_erros", "aguardando_confirmacao"):
+            return
+        falhas = recusas(registros, resultado)
+        cursor = resultado.get("cursor")
+        self._reservar_instantes(destino, cad, {"cursor": cursor})
+        pendentes = self._pendencias(destino, cad)
+        saldos = {}
+        contagens = resultado.get("contagens") or {}
+        ambiguo = contagens.get("obsoletas") or contagens.get("duplicadas_no_lote")
+        for i, reg in enumerate(registros):
+            chave = identificador(cad, reg)
+            if i in falhas:
+                data = reg["alterado_em"]
+                if cursor and marco(reg) <= marco(cursor):
+                    data = depois_do_cursor(cursor)
+                self.con.execute("""INSERT INTO pendencias_envio VALUES (?, ?, ?, ?)
+                    ON CONFLICT(destino, cadastro, chave) DO UPDATE SET alterado_em=excluded.alterado_em""",
+                    (destino, cad, chave, data))
+                continue
+            # O ERP não devolve os índices de linhas obsoletas ou duplicadas.
+            # Nesse caso não reconhecer uma correção nem reservar um ID por suposição.
+            if ambiguo:
+                continue
+            if chave in pendentes:
+                self.con.execute("DELETE FROM pendencias_envio WHERE destino=? AND cadastro=? AND chave=?",
+                                 (destino, cad, chave))
+            if cad == "estoque":
+                saldos[par_estoque(reg)] = reg["external_id"]
+        if saldos:
+            self._vincular_saldos(destino, saldos)
+
     def encerrar_envio(self, destino: str, cad: str, envio: EnvioLote, recusado: bool, resultado: dict | None = None) -> None:
         with self.con:
             res = self.con.execute("UPDATE envios_lotes SET corpo=NULL, recusado=? WHERE destino=? AND cadastro=? AND chave=? AND corpo IS NOT NULL",
                                    (recusado, destino, cad, envio.chave))
             if res.rowcount and resultado is not None:
+                if envio.corpo:
+                    self._conciliar_linhas(destino, cad, envio.corpo["registros"], resultado)
                 self._inserir_lote(cad, resultado)
 
     # ------------------------------------------------------------------------------------------------- histórico
@@ -848,6 +1124,7 @@ def formatar_historico_txt(
     )
     total = len(itens)
     total_erros = sum(1 for item in itens if _registro_tem_erro(item))
+    nao_aplicaveis = sum(1 for item in itens if item.get("status") == "nao_aplicavel")
     rot_op = rotulos_operacao or {}
     rot_cad = rotulos_cadastro or {**k.ROTULOS_RECURSOS_REST, **k.ROTULOS_TABELAS_RETORNO, **k.ROTULOS}
     segredos = tuple(chaves_sensiveis)
@@ -867,6 +1144,7 @@ def formatar_historico_txt(
         f"Filtro busca        : {busca_txt}",
         f"Total de registros  : {total}",
         f"Total com erro      : {total_erros}",
+        f"Não aplicáveis      : {nao_aplicaveis}",
         "================================================================================",
     ]
 
@@ -884,7 +1162,8 @@ def formatar_historico_txt(
         recurso_rest = _sanitizar_texto_exportacao(item.get("recurso_rest") or "-", segredos)
         lote_id = _sanitizar_texto_exportacao(item.get("lote_id") or "-", segredos)
         http_st = "-" if item.get("http_status") is None else str(item.get("http_status"))
-        status = _sanitizar_texto_exportacao(item.get("status") or "-", segredos)
+        status = "Não aplicável" if item.get("status") == "nao_aplicavel" else item.get("status") or "-"
+        status = _sanitizar_texto_exportacao(status, segredos)
         qtd = "-" if item.get("recebidas") is None else str(item.get("recebidas"))
         novas = "-" if item.get("novas") is None else str(item.get("novas"))
         atualiz = "-" if item.get("atualizadas") is None else str(item.get("atualizadas"))
