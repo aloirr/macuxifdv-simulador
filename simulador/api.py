@@ -24,7 +24,7 @@ from . import endpoints as ep
 from .banco import Banco, EnvioLote
 from .saldos import identificador, marco, par_estoque, recusas, resolver_saldos
 
-VERSAO_SIMULADOR = "1.0.25"
+VERSAO_SIMULADOR = "1.0.26"
 
 STATUS_FINAIS_LOTE = ("concluido", "concluido_com_erros", "falhou", "aguardando_confirmacao")
 
@@ -65,6 +65,10 @@ class ErroLimiteCatalogo(ErroModoApi):
     """O simulador ainda não transmitiu o produto nesta tentativa."""
 
 
+def _objeto_json(valor: object) -> dict:
+    return valor if isinstance(valor, dict) else {}
+
+
 def _cabecalho(r: Resposta, nome: str) -> str:
     alvo = nome.lower()
     for chave, valor in (r.cabecalhos or {}).items():
@@ -87,10 +91,10 @@ def explicar_resposta(
     chave_prefixo: str = "",
 ) -> ErroAmigavel:
     """Converte uma resposta HTTP da API REST em mensagem estruturada em pt-BR (sem ecoar corpo nem chave)."""
-    corpo = r.json if isinstance(r.json, dict) else {}
+    corpo = _objeto_json(r.json)
     cod = str(corpo.get("codigo") or "").strip()
     msg_erp = str(corpo.get("mensagem") or "").strip()
-    detalhes = corpo.get("detalhes") if isinstance(corpo.get("detalhes"), dict) else {}
+    detalhes = _objeto_json(corpo.get("detalhes"))
     request_id = str(corpo.get("request_id") or _cabecalho(r, "X-Request-Id") or "").strip()
 
     if r.status == 403:
@@ -192,10 +196,10 @@ def explicar(r: Resposta, recurso: str = "", acao: str = "", endpoint: str = "")
 
 def resumir_saude(r: Resposta, host: str = "") -> dict[str, object]:
     """Interpreta a saúde do servidor em texto acionável, sem jargão técnico nem eco de segredos."""
-    dado = r.json if isinstance(r.json, dict) else {}
+    dado = _objeto_json(r.json)
     versao = str(dado.get("versao") or "-")
     modo = str(dado.get("modo") or "")
-    deps = dado.get("dependencias") if isinstance(dado.get("dependencias"), dict) else {}
+    deps = _objeto_json(dado.get("dependencias"))
     banco = str(dado.get("banco") or deps.get("banco") or "")
     host_txt = f" ({host})" if host else ""
 
@@ -334,7 +338,7 @@ class ClienteApi:
 
         try:
             resposta = self._consultar_publico("/v1/openapi.json")
-            limites = resposta.json["components"]["schemas"]["ProdutoEntrada"]["x-macuxi-limites-catalogo"]
+            limites = _objeto_json(resposta.json)["components"]["schemas"]["ProdutoEntrada"]["x-macuxi-limites-catalogo"]
             if resposta.status == 200 and all(
                 type(limites[campo]) is int and limites[campo] >= minimo
                 for campo, minimo in (("aplicacao", tamanho), ("referencias", quantidade))
@@ -809,8 +813,8 @@ class ClienteApi:
                 "erro": erro,
             }
 
-        corpo_sinal = r_sinal.json if isinstance(r_sinal.json, dict) else {}
-        emp_sinal = corpo_sinal.get("empresa") if isinstance(corpo_sinal.get("empresa"), dict) else {}
+        corpo_sinal = _objeto_json(r_sinal.json)
+        emp_sinal = _objeto_json(corpo_sinal.get("empresa"))
 
         filiais_itens: list[dict] = []
         if self.modo_api == config.MODO_REST_V1:
@@ -894,7 +898,7 @@ class OperadorUnitario:
         novas: int = 0,
         atualizadas: int = 0,
     ) -> tuple[bool, Resposta, ErroAmigavel | None]:
-        corpo = r.json if isinstance(r.json, dict) else {}
+        corpo = _objeto_json(r.json)
         recurso = k.recurso_rest(cadastro) if cadastro in k.RECURSO_REST or cadastro in k.ROTULOS_RECURSOS_REST else cadastro
         if r.status in sucesso_statuses:
             ref_id = str(corpo.get("id") or corpo.get("external_id") or "")
@@ -1242,8 +1246,8 @@ class Sincronizador:
 
             if self.cancelado:
                 break
+            assert envio.corpo is not None
             corpo = envio.corpo
-            assert corpo is not None
             # Inclusive na retomada após fechar o programa ou perder a resposta do POST.
             ultimo_cursor_enviado = {c: corpo["registros"][-1][c] for c in ("alterado_em", "external_id")}
             if modo == "completo":
@@ -1400,7 +1404,7 @@ class Sincronizador:
         endpoint = f"POST /v1/lotes/{lote_id}/confirmar-inativacao"
         r = self.cliente.confirmar_inativacao(lote_id, token_confirmacao)
         if r.status in (200, 202):
-            corpo = r.json if isinstance(r.json, dict) else {}
+            corpo = _objeto_json(r.json)
             inativadas = corpo.get("inativadas") or (corpo.get("contagens") or {}).get("inativadas") or 0
             self.banco.registrar_operacao_rest(
                 cadastro=cadastro,

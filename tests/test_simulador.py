@@ -867,9 +867,19 @@ def test_aba_dados_mostra_alterado_em_na_hora_local():
 
 
 # ---------------------------------------------------------------------------------------------- API REST /v1 (ADR 0027)
+def test_resposta_vazia_nao_autoriza_envio_ampliado(monkeypatch):
+    from simulador.api import ClienteApi, ErroLimiteCatalogo
+
+    cli = ClienteApi("https://erp.example", "teste", "ficticia")
+    monkeypatch.setattr(cli, "_consultar_publico", lambda caminho: Resposta(200, None))
+    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **kw: pytest.fail("Não deve enviar o produto"))
+    with pytest.raises(ErroLimiteCatalogo, match="evitar perda de dados"):
+        cli.atualizar_parcial("produto", "P", {"aplicacao": "x" * 2001})
+
+
 def test_versao_simulador_nao_sobe_antes_da_release():
     from simulador.api import VERSAO_SIMULADOR
-    assert VERSAO_SIMULADOR == "1.0.25"
+    assert VERSAO_SIMULADOR == "1.0.26"
 
 
 def test_config_modo_api_retrocompativel_e_sem_chave_no_json(tmp_path, monkeypatch):
@@ -1403,7 +1413,7 @@ def test_esperar_usa_prefixo_do_cliente_em_erro_403_legado(monkeypatch):
     from simulador import config
     from simulador.api import ClienteApi, VERSAO_SIMULADOR
 
-    assert VERSAO_SIMULADOR == "1.0.25"
+    assert VERSAO_SIMULADOR == "1.0.26"
     assert not hasattr(ClienteApi, "testar_conexao_e_permissoes")
     assert not hasattr(ClienteApi, "listar_unidades_produto")
 
@@ -1854,7 +1864,7 @@ def test_formatar_historico_txt_e_seguranca_sem_segredos():
     from simulador.api import VERSAO_SIMULADOR
     from simulador.banco import Banco, formatar_historico_txt
 
-    assert VERSAO_SIMULADOR == "1.0.25"
+    assert VERSAO_SIMULADOR == "1.0.26"
     tz_manaus = timezone(timedelta(hours=-4))
     banco = Banco(":memory:")
     segredo_custom = "SEGREDO_EXTERNO_NAO_VAZAR_999"
@@ -2352,7 +2362,7 @@ def test_v1_0_18_subdominio_empresa_links_ambiente_e_retrocompatibilidade(tmp_pa
     from simulador import config
     from simulador.api import VERSAO_SIMULADOR
 
-    assert VERSAO_SIMULADOR == "1.0.25"
+    assert VERSAO_SIMULADOR == "1.0.26"
     assert config.normalizar_subdominio("Thathyany Auto Peças!") == "thathyany-auto-pecas"
     assert config.normalizar_subdominio("   ") == "thathyany"
     assert config.dominio_base_ambiente("https://erp.macuxifdv.com.br") == "macuxifdv.com.br"
@@ -2741,7 +2751,7 @@ def test_v6_mrk_3c_01_e_rd_3c_04_assinatura_erp_rotulos_amigaveis_e_moeda():
     from simulador.marca import MACUXI_ERP_LOGO_NEGATIVO_PNG_B64
 
     # Regra 6: VERSAO_SIMULADOR preservada
-    assert VERSAO_SIMULADOR == "1.0.25"
+    assert VERSAO_SIMULADOR == "1.0.26"
 
     # MRK-3C-01: assinatura Macuxi ERP no pacote, LEIA-ME e exportação TXT
     assert "Macuxi ERP · Simulador" in (simulador.__doc__ or "")
