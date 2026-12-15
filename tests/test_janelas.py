@@ -13,26 +13,11 @@ tk = pytest.importorskip("tkinter")
 pytestmark = pytest.mark.skipif(os.name != "nt" and not os.environ.get("DISPLAY"), reason="sem tela")
 
 
-@pytest.fixture
-def app(tmp_path, monkeypatch):
-    from simulador.app import App
-    monkeypatch.setenv("APPDATA", str(tmp_path))
-    monkeypatch.setattr(config, "keyring", None)
-    monkeypatch.setattr(config, "_chave_memoria", {})
-    config.salvar(config.Empresa(pasta_mockup=str(tmp_path / "sem-carga")))
-    janela = App()
-    falhas = []
-    janela.report_callback_exception = lambda tipo, erro, tb: falhas.append(erro)
-    janela.geometry("1020x620+0+0")
-    janela.update()
-    try:
-        yield janela
-    finally:
-        for tarefa in janela.tk.call("after", "info"):
-            janela.after_cancel(tarefa)
-        janela.destroy()
-        janela.banco.close()
-        assert not falhas, "O Tkinter interceptou uma exceção durante o teste"
+@pytest.fixture(autouse=True)
+def janela_minima(app):
+    """Estes cenários verificam as fichas no menor tamanho da janela principal."""
+    app.geometry("1020x620+0+0")
+    app.update()
 
 
 def _janela(app):

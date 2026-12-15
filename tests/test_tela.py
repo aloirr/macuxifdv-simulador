@@ -1,25 +1,11 @@
 """Testes da tela enxuta de 2 abas (Empresa, Endpoints com Log e Tempo real) do Macuxi ERP · Simulador."""
 import os
+from time import monotonic
 
 import pytest
 
 tk = pytest.importorskip("tkinter")
-
-
-@pytest.fixture(scope="module")
-def app(tmp_path_factory):
-    if os.name != "nt" and not os.environ.get("DISPLAY"):
-        pytest.skip("sem tela")
-    from simulador.app import App
-
-    with pytest.MonkeyPatch.context() as ambiente:
-        ambiente.setenv("APPDATA", str(tmp_path_factory.mktemp("simulador-tela")))
-        janela_principal = App()
-        try:
-            yield janela_principal
-        finally:
-            janela_principal.destroy()
-            janela_principal.banco.con.close()
+pytestmark = pytest.mark.skipif(os.name != "nt" and not os.environ.get("DISPLAY"), reason="sem tela")
 
 
 def _janela_do_formulario(app):
@@ -54,6 +40,7 @@ def test_tela_monta_com_2_abas_e_percorre_cadastros(app, monkeypatch):
 
     for nome in ("showinfo", "showwarning", "askyesno"):
         monkeypatch.setattr(messagebox, nome, lambda *a, **kw: True)
+    app.empresa.pasta_mockup = ""
     app._importar_pasta()
     for cad in k.ORDEM:
         _selecionar_endpoint_por_recurso(app, k.RECURSO_REST[cad])
@@ -87,17 +74,25 @@ def test_formulario_fiscal_mostra_e_grava_texto(app, monkeypatch, cadastro, rotu
     app._formulario(cadastro, linha, novo=True)
     janela = _janela_do_formulario(app)
     try:
-        app.update_idletasks()
+        # O Windows entrega o mapeamento da janela fora das tarefas ociosas.
+        gravar = janela.bt_gravar
         corpo = janela.corpo
+        limite = monotonic() + 2
+        app.update()
+        while not (gravar.winfo_viewable() and corpo.winfo_viewable()) and monotonic() < limite:
+            app.after(10)
+            app.update()
+        assert gravar.winfo_viewable() and corpo.winfo_viewable()
         rotulo = next(w for w in corpo.winfo_children()
                       if isinstance(w, ttk.Label) and str(w.cget("text")) in rotulos)
         campo_tela = janela.entradas[campo]
         assert int(rotulo.grid_info()["row"]) + 1 == int(campo_tela.grid_info()["row"])
         assert rotulo.grid_info()["column"] == campo_tela.grid_info()["column"]
         app.setvar(campo_tela.cget("textvariable"), valor)
-        gravar = janela.bt_gravar
         assert gravar.winfo_manager() == "pack"
         assert gravar.winfo_rooty() > corpo.winfo_rooty()
+        assert janela.tela.winfo_rooty() + janela.tela.winfo_height() <= gravar.winfo_rooty()
+        assert gravar.winfo_rooty() + gravar.winfo_height() <= janela.winfo_rooty() + janela.winfo_height()
         assert not gravar.instate(("disabled",))
         assert janela.winfo_reqheight() <= janela.winfo_screenheight()
         gravar.invoke()
@@ -547,25 +542,24 @@ def test_links_ambiente_saude_aviso_base_legada_e_reiniciar(app, monkeypatch):
     assert "Servidor online · v0.3.82" in str(app.lbl_saude_resumo.cget("text"))
 
     # Reiniciar sincronização limpa cursores/retornos e preserva os 8 cadastros locais
+    app.banco.gravar("produto", {"external_id": "P-REINICIO", "sku": "P-REINICIO", "nome": "Produto local"})
     app.banco.salvar_cursor_recebimento("dest-ui", "pedidos", "2026-12-09T10:00:00.000Z", None, 1)
     assert app.banco.tem_estado_sincronizacao() is True
     qtd_produtos_antes = app.banco.contar("produto")
+    assert qtd_produtos_antes > 0
     app._reiniciar_sincronizacao()
     assert app.banco.tem_estado_sincronizacao() is False
     assert app.banco.contar("produto") == qtd_produtos_antes
     assert app.faixa_saude.winfo_manager() == ""
 
 
-def test_recebimento_em_andamento_fica_no_perfil_que_iniciou(tmp_path, monkeypatch):
+def test_recebimento_em_andamento_fica_no_perfil_que_iniciou(tmp_path, monkeypatch, biblioteca_tk):
     import threading
 
     from simulador import config
     from simulador.api import ClienteApi, Resposta
     from simulador.app import App
     from simulador.banco import EnvioLote
-
-    if os.name != "nt" and not os.environ.get("DISPLAY"):
-        pytest.skip("sem tela")
 
     monkeypatch.setenv("APPDATA", str(tmp_path))
     primeira = config.Empresa(
