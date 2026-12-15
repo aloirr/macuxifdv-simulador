@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 
+from inicio_tk import criador_windows
+
 
 @pytest.fixture(scope="session")
 def biblioteca_tk(tmp_path_factory):
@@ -14,6 +16,7 @@ def biblioteca_tk(tmp_path_factory):
         yield None
         return
     import tkinter as tk
+    import _tkinter
 
     # No CPython para Windows, até tk.Tcl() já abriria o init.tcl da instalação.
     base = Path(sys.base_prefix) / "tcl"
@@ -25,6 +28,8 @@ def biblioteca_tk(tmp_path_factory):
     with pytest.MonkeyPatch.context() as ambiente:
         ambiente.setenv("TCL_LIBRARY", copia_tcl.as_posix())
         ambiente.setenv("TK_LIBRARY", copia_tk.as_posix())
+        # Fica abaixo do construtor de App. Nenhuma operação do simulador é repetida.
+        ambiente.setattr(_tkinter, "create", criador_windows(_tkinter.create, copia_tcl, copia_tk))
         yield copia_tcl, copia_tk
 
 
