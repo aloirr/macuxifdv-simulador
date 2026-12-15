@@ -625,7 +625,7 @@ def test_v6_mrk_3c_01_assinatura_macuxi_erp_e_compatibilidade_appdata(app):
     from simulador.api import VERSAO_SIMULADOR
     from simulador.app import AZUL_NOITE
 
-    assert VERSAO_SIMULADOR == "1.0.25"
+    assert VERSAO_SIMULADOR == "1.0.26"
     assert app.title() == f"Macuxi ERP · Simulador v{VERSAO_SIMULADOR}"
     assert "Macuxi FDV" not in app.title()
     assert str(app.faixa_cabecalho_marca.cget("bg")).upper() == AZUL_NOITE
