@@ -95,9 +95,14 @@ class EspecificacaoEndpoint:
     def eh_leitura(self) -> bool:
         return self.metodo == "GET"
 
+    @property
+    def exemplo_pagamento(self) -> bool:
+        return self.cadastro_local in ("forma_pagamento", "prazo_pagamento") and self.metodo in ("POST", "PUT")
+
 
 def _endpoints_cadastro(recurso: str) -> list[EspecificacaoEndpoint]:
     cad = RECURSO_PARA_CADASTRO_LOCAL[recurso]
+    limite = {"filial": 50, "forma_pagamento": 500, "prazo_pagamento": 500}.get(cad, 10)
     return [
         EspecificacaoEndpoint(
             metodo="GET",
@@ -106,7 +111,7 @@ def _endpoints_cadastro(recurso: str) -> list[EspecificacaoEndpoint]:
             escopo=f"{recurso}:ler",
             modulo="cadastros",
             resumo=f"Listar {recurso} (paginação delta por cursor)",
-            query_padrao="limite=50&incluir_inativos=true" if recurso == "filiais" else "limite=10&incluir_inativos=true",
+            query_padrao=f"limite={limite}&incluir_inativos=true",
             cadastro_local=cad,
         ),
         EspecificacaoEndpoint(
@@ -562,6 +567,115 @@ def _primeiro_recebido(banco: Banco | None, tabela: str) -> dict | None:
     return linhas[0] if linhas else None
 
 
+# RN-CAD-09: CARTAO é um apelido do crédito, não uma sexta forma.
+_TPAG_EXEMPLO = {"PIX": "17", "BOLETO": "15", "DINHEIRO": "01", "CARTAO_DEBITO": "04", "CARTAO_CREDITO": "03"}
+
+
+@dataclass(frozen=True)
+class PlanoPagamento:
+    codigo_livre: str = ""
+    forma_referencia: str = ""
+    prazo_referencia: str = ""
+    impedimento_forma: str = ""
+    impedimento_prazo: str = ""
+
+    def motivo_avulso(self, spec: EspecificacaoEndpoint) -> str:
+        if spec.cadastro_local == "forma_pagamento":
+            return self.impedimento_forma
+        if self.impedimento_prazo:
+            return self.impedimento_prazo
+        return "" if self.forma_referencia else "Nenhuma forma ativa com dados consistentes para vincular o prazo."
+
+
+def _codigo_forma(valor: object) -> str:
+    codigo = str(valor or "").strip().upper()
+    return "CARTAO_CREDITO" if codigo == "CARTAO" else codigo
+
+
+def planejar_pagamento(formas: dict, prazos: dict, sufixo: str) -> PlanoPagamento:
+    """Separa referências para consulta/vínculo dos registros fictícios que a bateria pode criar."""
+    def ativo(item: dict) -> bool:
+        return item.get("ativo", True) is True and item.get("deleted_at") is None
+
+    def externo(item: dict) -> str:
+        valor = item.get("external_id")
+        return valor if isinstance(valor, str) and valor == valor.strip() and 1 <= len(valor) <= 200 else ""
+
+    for consulta in (formas, prazos):
+        itens = consulta.get("itens")
+        if (consulta.get("tem_mais") or consulta.get("proximo_cursor") or not isinstance(itens, list)
+                or not all(isinstance(i, dict) for i in itens)):
+            motivo = "Consulta de formas ou prazos incompleta. Não é seguro criar exemplos."
+            return PlanoPagamento(impedimento_forma=motivo, impedimento_prazo=motivo)
+
+    ocupados = set()
+    referencias = {}
+    dados_formas = {}
+    id_teste = f"TST-{sufixo}"
+    impedimento_forma = ""
+    for forma in formas["itens"]:
+        ext = externo(forma)
+        if ext == id_teste:
+            impedimento_forma = "O identificador de teste já pertence a uma forma."
+        if not ativo(forma):
+            continue
+        codigo = _codigo_forma(forma.get("codigo"))
+        ocupados.add(codigo)
+        ocupados.update(c for c, t in _TPAG_EXEMPLO.items() if t == forma.get("tpag"))
+        tpag = _TPAG_EXEMPLO.get(codigo)
+        if ext and tpag and forma.get("tpag") == tpag:
+            referencias[codigo] = ext
+            dados_formas[ext] = (forma.get("codigo"), tpag, forma.get("nome"))
+
+    # O ERP propaga a alteração da forma aos prazos irmãos, mesmo se a forma
+    # estiver cadastrada apenas no prazo. Pode adotar pelo código até um prazo inativo.
+    prazo_ref = ""
+    impedimento_prazo = ""
+    divergentes = set()
+    for prazo in prazos["itens"]:
+        vinculo = prazo.get("forma_external_id")
+        if vinculo == id_teste:
+            impedimento_forma = "O identificador da forma de teste já está vinculado a um prazo."
+        # O ERP pode obter a forma do primeiro prazo (até inativo) e propagar
+        # seus dados aos demais. Só vincule se todos já forem idênticos à forma.
+        if isinstance(vinculo, str) and vinculo in dados_formas:
+            dados = (prazo.get("forma_codigo"), prazo.get("forma_tpag"), prazo.get("forma_nome"))
+            if dados != dados_formas[vinculo]:
+                divergentes.add(vinculo)
+        if externo(prazo) == id_teste or prazo.get("codigo") == _codigo_prazo_exemplo(sufixo):
+            impedimento_prazo = "O identificador ou código do prazo de teste já está em uso."
+        if ativo(prazo):
+            prazo_ref = prazo_ref or externo(prazo)
+            ocupados.add(_codigo_forma(prazo.get("forma_codigo")))
+            ocupados.update(c for c, t in _TPAG_EXEMPLO.items() if t == prazo.get("forma_tpag"))
+
+    livre = next((c for c in _TPAG_EXEMPLO if c not in ocupados), "")
+    if not livre:
+        impedimento_forma = "Todos os códigos de forma de pagamento estão em uso."
+    referencia = next((referencias[c] for c in _TPAG_EXEMPLO if c in referencias and referencias[c] not in divergentes), "")
+    return PlanoPagamento(livre, referencia, prazo_ref, impedimento_forma, impedimento_prazo)
+
+
+def _codigo_prazo_exemplo(sufixo: str) -> str:
+    return f"P{sufixo[:8]}"
+
+
+def _plano_pagamento_local(banco: Banco, sufixo: str) -> PlanoPagamento:
+    """Prévia offline. A execução na tela usa exclusivamente as consultas do perfil."""
+    formas = banco.linhas("forma_pagamento", limite=-1)
+    prazos = banco.linhas("prazo_pagamento", limite=-1)
+    for forma in formas:
+        forma["ativo"] = (forma["ativo"] or "1").strip().lower() in k.VERDADE
+        forma["tpag"] = _TPAG_EXEMPLO.get(_codigo_forma(forma["codigo"]))
+    por_id = {f["external_id"]: f for f in formas}
+    for prazo in prazos:
+        prazo["ativo"] = (prazo["ativo"] or "1").strip().lower() in k.VERDADE
+        forma = por_id.get(prazo["forma_external_id"])
+        if forma:
+            prazo.update(forma_codigo=forma["codigo"], forma_nome=forma["nome"], forma_tpag=forma["tpag"])
+    return planejar_pagamento({"itens": formas}, {"itens": prazos}, sufixo)
+
+
 def _nota_autorizada_local(banco: Banco | None) -> dict | None:
     if banco is None:
         return None
@@ -610,21 +724,19 @@ def _linha_exemplo_cadastro(
 ) -> dict[str, str]:
     """Monta uma linha de cadastro fictícia válida (priorizando IDs criados no contexto da simulação)."""
     ctx = contexto or {}
-    filial = _primeira_linha(banco, "filial")
-    fil_ext = ctx.get("filial_external_id") or (filial or {}).get("external_id") or "0101001"
-    vendedor = _primeira_linha(banco, "vendedor")
-    ven_ext = ctx.get("vendedor_external_id") or (vendedor or {}).get("external_id") or "000001"
-    forma = _primeira_linha(banco, "forma_pagamento")
-    for_ext = ctx.get("forma_pagamento_external_id") or (forma or {}).get("external_id") or "PIX"
-    prod = _primeira_linha(banco, "produto")
-    pro_ext = ctx.get("produto_external_id") or (prod or {}).get("external_id") or "TST-001"
-
     existente = _primeira_linha(banco, cad) if sufixo_sim is None else None
     if existente:
         return dict(existente)
 
     tag = sufixo_sim or "001"
     id_tst = f"TST-{tag}"
+    # No estoque o próprio par filial/produto identifica o saldo. Nunca use
+    # a primeira linha do SQLite como dependência de uma escrita simulada.
+    fil_ext = ctx.get("filial_external_id") or id_tst
+    ven_ext = ctx.get("vendedor_external_id") or id_tst
+    for_ext = ctx.get("forma_pagamento_external_id") or "PIX"
+    pro_ext = ctx.get("produto_external_id") or id_tst
+    codigo_forma = ctx.get("forma_pagamento_codigo") or "PIX"
     hoje = date.today().isoformat()
     modelos: dict[str, dict[str, str]] = {
         "filial": {
@@ -638,12 +750,12 @@ def _linha_exemplo_cadastro(
             "nome": f"Vendedor Simulado {tag}", "filial_external_id": fil_ext,
         },
         "forma_pagamento": {
-            "external_id": id_tst, "ativo": "1", "codigo": "PIX", "nome": f"PIX Simulado {tag}",
+            "external_id": id_tst, "ativo": "1", "codigo": codigo_forma, "nome": f"{codigo_forma} Simulado {tag}",
         },
         "prazo_pagamento": {
             # RN-CAD-15: forma à vista (PIX/Dinheiro/Débito) exige parcelas [0] (e [0] também é aceito em boleto/cartão).
             "external_id": id_tst, "ativo": "1", "forma_external_id": for_ext,
-            "codigo": f"P{tag[:8]}", "parcelas_dias": "0", "descricao": f"Prazo Simulado {tag}",
+            "codigo": _codigo_prazo_exemplo(tag), "parcelas_dias": "0", "descricao": f"Prazo Simulado {tag}",
         },
         "produto": {
             "external_id": id_tst, "ativo": "1", "sku": id_tst,
@@ -667,7 +779,7 @@ def _linha_exemplo_cadastro(
             "nome_fantasia": f"Oficina Simulada {tag}", "documento": _gerar_cpf_ficticio(tag),
             "vendedor_external_id": ven_ext, "filial_external_id": fil_ext,
             "tabela_preco_external_id": ctx.get("tabela_preco_external_id") or id_tst,
-            "limite_credito_cents": "250000", "formas_pagamento": "PIX|BOLETO",
+            "limite_credito_cents": "250000", "formas_pagamento": "|".join(dict.fromkeys(("PIX", "BOLETO", codigo_forma))),
             "telefone": "92999990001", "email": f"contato.simulado.{tag.lower()}@exemplo.invalid",
             "endereco_principal_codigo_uf": "13", "endereco_principal_uf": "AM",
             "endereco_principal_codigo_municipio": "1302603", "endereco_principal_municipio": "Manaus",
@@ -711,12 +823,20 @@ def gerar_exemplo_endpoint(
     versao_simulador: str = "1.0.17",
     sufixo_sim: str | None = None,
     contexto: dict[str, str] | None = None,
+    plano_pagamento: PlanoPagamento | None = None,
 ) -> tuple[dict[str, str], str, dict | None]:
     """Gera `(params_caminho, query_string, corpo_json)` válidos para qualquer endpoint do catálogo oficial."""
     ctx = contexto or {}
     params: dict[str, str] = {}
     query = spec.query_padrao
     corpo: dict | None = None
+    if not spec.eh_leitura and not sufixo_sim:
+        sufixo_sim = uuid4().hex[:12].upper()
+        if spec.exemplo_pagamento and banco is not None and contexto is None and plano_pagamento is None:
+            plano_pagamento = _plano_pagamento_local(banco, sufixo_sim)
+    if spec.exemplo_pagamento and plano_pagamento is not None:
+        ctx = {"forma_pagamento_codigo": plano_pagamento.codigo_livre,
+               "forma_pagamento_external_id": plano_pagamento.forma_referencia}
     tag = sufixo_sim or "001"
     id_tst = f"TST-{tag}"
 
@@ -755,10 +875,15 @@ def gerar_exemplo_endpoint(
         if spec.metodo == "GET" and not spec.parametros_caminho:
             return {}, query, None
         linha = _linha_exemplo_cadastro(cad, banco, sufixo_sim=sufixo_sim, contexto=ctx)
-        ext = ctx.get(f"{cad}_external_id") or linha["external_id"]
+        # Um ID consultado pode vincular um novo prazo, nunca identificar o alvo de uma escrita.
+        ext = linha["external_id"]
+        if spec.eh_leitura:
+            ext = ctx.get(f"{cad}_external_id") or ext
         linha["external_id"] = ext
         if "id" in spec.parametros_caminho:
             params["id"] = k.url_external_id(ext)
+        if spec.exemplo_pagamento and plano_pagamento is not None and plano_pagamento.motivo_avulso(spec):
+            return params, "", {}
         if spec.metodo == "GET":
             return params, "", None
         if spec.metodo == "DELETE":
@@ -773,7 +898,7 @@ def gerar_exemplo_endpoint(
 
     # Pedidos
     if spec.recurso == "pedidos":
-        ped = _primeiro_recebido(banco, "pedidos_erp")
+        ped = _primeiro_recebido(banco, "pedidos_erp") if spec.eh_leitura else None
         ped_id = ctx.get("pedido_id") or (ped or {}).get("id") or _UUID_PLACEHOLDER_PEDIDO
         if "id" in spec.parametros_caminho:
             params["id"] = ped_id
@@ -826,8 +951,7 @@ def gerar_exemplo_endpoint(
                 corpo_ped["tabela_preco_id"] = ctx["tabela_preco_id"]
             return {}, "", corpo_ped
         if spec.metodo == "POST" and spec.caminho == "/pedidos/{id}/retorno":
-            prod_local = _primeira_linha(banco, "produto")
-            prod_ext = ctx.get("produto_external_id") or (prod_local or {}).get("external_id") or id_tst
+            prod_ext = ctx.get("produto_external_id") or id_tst
             return params, "", {
                 "posicao_operacional": "em_separacao",
                 "criticas": [
@@ -865,15 +989,13 @@ def gerar_exemplo_endpoint(
 
     # Pré-cadastros
     if spec.recurso == "pre-cadastros":
-        pre = _primeiro_recebido(banco, "pre_cadastros_erp")
+        pre = _primeiro_recebido(banco, "pre_cadastros_erp") if spec.eh_leitura else None
         pre_id = ctx.get("pre_cadastro_id") or (pre or {}).get("id") or _UUID_PLACEHOLDER_PRECAD
         if "id" in spec.parametros_caminho:
             params["id"] = pre_id
         if spec.metodo == "GET":
             return params, query if not params else "", None
         if spec.metodo == "POST":
-            fil = _primeira_linha(banco, "filial")
-            ven = _primeira_linha(banco, "vendedor")
             return {}, "", {
                 "external_id": id_tst,
                 "cliente_uuid": str(uuid4()),
@@ -883,8 +1005,8 @@ def gerar_exemplo_endpoint(
                 "cidade": "Manaus",
                 "uf": "AM",
                 "cep": "69000000",
-                "filial_external_id": ctx.get("filial_external_id") or (fil or {}).get("external_id") or "0101001",
-                "vendedor_external_id": ctx.get("vendedor_external_id") or (ven or {}).get("external_id") or "000001",
+                "filial_external_id": ctx.get("filial_external_id") or id_tst,
+                "vendedor_external_id": ctx.get("vendedor_external_id") or id_tst,
             }
         if spec.metodo == "PATCH":
             return params, "", {
@@ -903,7 +1025,7 @@ def gerar_exemplo_endpoint(
 
     # Títulos a receber
     if spec.recurso == "titulos":
-        tit = _primeiro_recebido(banco, "titulos_erp")
+        tit = _primeiro_recebido(banco, "titulos_erp") if spec.eh_leitura else None
         nf = _nota_autorizada_local(banco)
         tit_id = ctx.get("titulo_id") or (tit or {}).get("id") or _UUID_PLACEHOLDER_TITULO
         nf_id = ctx.get("nota_id") or (nf or {}).get("id") or (tit or {}).get("nota_id") or _UUID_PLACEHOLDER_NOTA

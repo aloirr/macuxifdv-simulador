@@ -185,7 +185,7 @@ def test_sincronizador_bap_central_um_clique(tmp_path: Path):
 
         def lote(self, lote_id: str, limite_erros: int = 100) -> Resposta:
             cad = lote_id.replace("lote-", "", 1)
-            return Resposta(200, {"status": "concluido", "cursor": self._cursores.get(cad), "contagens": {"novas": 1}, "erros": []}, "")
+            return Resposta(200, {"lote_id": lote_id, "status": "concluido", "cursor": self._cursores.get(cad), "contagens": {"novas": 1}, "erros": []}, "")
 
     sinc = SincronizadorBapCentral(banco, ClienteFake(), pasta, aviso=lambda _m: None)
     res = sinc.executar(
@@ -281,7 +281,7 @@ def test_sincronizador_bap_central_carga_completa(tmp_path: Path):
 
         def lote(self, lote_id: str, limite_erros: int = 100) -> Resposta:
             cad = lote_id.replace("lote-", "", 1)
-            return Resposta(200, {"status": "concluido", "cursor": self._cursores.get(cad), "contagens": {"novas": 1}, "erros": []}, "")
+            return Resposta(200, {"lote_id": lote_id, "status": "concluido", "cursor": self._cursores.get(cad), "contagens": {"novas": 1}, "erros": []}, "")
 
     sinc = SincronizadorBapCentral(banco, ClienteFakeCompleto(), pasta, aviso=lambda _m: None)
     res = sinc.executar(enviar_erp=True, modo_envio="completo", atualizar_git=False)
@@ -294,3 +294,28 @@ def test_sincronizador_bap_central_carga_completa(tmp_path: Path):
     assert "0101002" in ids_filiais
 
 
+
+
+@pytest.mark.parametrize("apos", (1, len(k.ORDEM)))
+def test_cancelamento_durante_carga_restaura_base(tmp_path, monkeypatch, apos):
+    pasta = _criar_pasta_bap_ficticia(tmp_path / "bapcentral_fake")
+    with Banco(tmp_path / "sim.sqlite3") as banco:
+        banco.gravar("filial", {"external_id": "ANTIGA", "ativo": "1"})
+        antes = {cad: banco.linhas(cad) for cad in k.ORDEM}
+        api = ClienteApi("https://erp.exemplo.invalid", "sim", "simulada-local")
+        sinc = SincronizadorBapCentral(banco, api, pasta, aviso=lambda _m: None)
+        original = banco._importar_linhas
+        importados = []
+
+        def importar(cad, linhas, cabecalho):
+            ret = original(cad, linhas, cabecalho)
+            importados.append(cad)
+            if len(importados) == apos:
+                sinc.cancelar()
+            return ret
+
+        monkeypatch.setattr(banco, "_importar_linhas", importar)
+        res = sinc.executar(modo_envio="completo", enviar_erp=False, atualizar_git=False)
+        assert res["cancelado"] and res["importado"] == {}
+        assert len(importados) == apos
+        assert {cad: banco.linhas(cad) for cad in k.ORDEM} == antes

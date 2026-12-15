@@ -20,6 +20,7 @@ from pathlib import Path
 RAIZ = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(RAIZ))
 from simulador import contrato as k  # noqa: E402
+from simulador.referencias import colunas_referencias, parse_referencias  # noqa: E402
 
 PASTA = RAIZ / "mockup-data"
 SEMENTE = 2808
@@ -88,7 +89,6 @@ def gravar(nome: str, linhas: list[dict], seco: bool) -> None:
 
 
 # ------------------------------------------------------------------------------------------------------------ catálogo
-LIMITE_APLICACAO = 2000  # o ERP corta a aplicação aqui, com aviso; a massa já vai no limite
 NIVEIS_CATALOGO = ["CATEGORIA", "SISTEMA", "FAMILIA", "LINHA"]  # colunas da base, da raiz à folha
 
 
@@ -107,27 +107,6 @@ def caminho_do_produto(d: dict) -> list[str]:
             break
         caminho.append(v[:k.MAX_ARVORE_CATALOGO_CHARS])
     return caminho[:k.NIVEL_MAXIMO_CATALOGO]
-
-
-PREFIXO_REFERENCIAS = "REFERENCIAS CRUZADAS -"
-
-
-def parse_referencias(texto) -> list[tuple[str, str]]:
-    """REFERENCIAS_CRUZADAS ('REFERENCIAS CRUZADAS - AMPRI: 24125, TRW: 16900255S; INDISA: CX450255') → até 3 pares (marca, código).
-
-    Tira o prefixo, separa por ',' e ';' em 'MARCA: CÓDIGO'; no 'CÓD. ORIGINAL' com vários códigos separados por ' / ' fica o 1º.
-    Pula par sem marca ou sem código e código acima de 30 caracteres.
-    """
-    t = " ".join(str(texto or "").split())
-    if t.upper().startswith(PREFIXO_REFERENCIAS):
-        t = t[len(PREFIXO_REFERENCIAS):]
-    pares: list[tuple[str, str]] = []
-    for item in re.split(r"[,;]", t):
-        marca, sep, codigo = item.partition(":")
-        marca, codigo = marca.strip(), codigo.split(" / ")[0].strip()
-        if sep and marca and codigo and re.search(r"[A-Za-z0-9]", unicodedata.normalize("NFKD", codigo).encode("ascii", "ignore").decode()) and len(codigo) <= 30 and len(marca) <= 60 and (marca, codigo) not in pares:
-            pares.append((marca, codigo))
-    return pares[:k.MAX_REFERENCIAS]
 
 
 def parse_oferece_junto(texto, existentes: set[str], proprio: str) -> list[str]:
@@ -168,10 +147,9 @@ def montar_produtos(base: list[dict]) -> list[dict]:
         p = {"external_id": cod, "ativo": "0" if str(d.get("STATUS_CADASTRO")) == "INATIVO" else "1", "sku": cod,
              "nome": str(d.get("DESCRICAO") or cod)[:120], "unidade": "UN", "marca": "BAP", "ncm": ncm, "cest": CEST_POR_NCM.get(ncm, ""),
              "arvore_catalogo": "|".join(caminho), "categoria": (caminho[0] if caminho else "")[:80],
-             "aplicacao": " ".join(str(d.get("APLICACAO") or "").split())[:LIMITE_APLICACAO],
+             "aplicacao": " ".join(str(d.get("APLICACAO") or "").split()),
              "oferece_junto": "|".join(parse_oferece_junto(d.get("OFERECA_JUNTO"), existentes, cod))}
-        for i, (marca, codigo) in enumerate(parse_referencias(d.get("REFERENCIAS_CRUZADAS")), start=1):
-            p[f"referencia_{i}"], p[f"marca_referencia_{i}"] = codigo, marca
+        p.update(colunas_referencias(parse_referencias(d.get("REFERENCIAS_CRUZADAS"))))
         produtos.append(p)
     return produtos
 

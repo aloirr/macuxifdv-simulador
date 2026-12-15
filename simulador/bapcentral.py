@@ -30,6 +30,7 @@ from typing import Callable
 
 from . import config
 from . import contrato as k
+from .referencias import colunas_referencias, parse_referencias
 from .api import ClienteApi, ErroAmigavel, Sincronizador
 from .banco import Banco
 
@@ -113,7 +114,6 @@ PRAZOS_PADRAO_RAW = (
 NCM_CATEGORIA = {"BATERIAS": "85071090", "LUBRIFICANTES": "27101932", "PNEUS": "40111000", "QUÍMICOS": "38190000"}
 CEST_POR_NCM = {"87089990": "0107500", "85071090": "0105300", "27101932": "0600700", "40111000": "1600100"}
 NIVEIS_CATALOGO = ("CATEGORIA", "SISTEMA", "FAMILIA", "LINHA")
-LIMITE_APLICACAO = 2000
 TIPOS_LINHA_CACHE = {"s", "i", "f", "d", "dt", "b", "n", ""}
 
 
@@ -323,19 +323,6 @@ def _ler_catalogo_produtos(raiz_bap: Path, catalogo_fallback: Path | None = None
     return []
 
 
-def _parse_referencias(texto: str) -> list[tuple[str, str]]:
-    t = " ".join(str(texto or "").split())
-    if t.upper().startswith("REFERENCIAS CRUZADAS -"):
-        t = t[len("REFERENCIAS CRUZADAS -"):]
-    pares: list[tuple[str, str]] = []
-    for item in re.split(r"[,;]", t):
-        marca, sep, codigo = item.partition(":")
-        marca, codigo = marca.strip(), codigo.split(" / ")[0].strip()
-        if sep and marca and codigo and len(codigo) <= 30 and len(marca) <= 60 and (marca, codigo) not in pares:
-            pares.append((marca, codigo))
-    return pares[:k.MAX_REFERENCIAS]
-
-
 def _parse_oferece_junto(texto: str, existentes: set[str], proprio: str) -> list[str]:
     ids: list[str] = []
     for cod in re.split(r"[,/;\s]+", str(texto or "")):
@@ -527,12 +514,10 @@ def extrair_bap_central(
             "cest": CEST_POR_NCM.get(ncm, ""),
             "arvore_catalogo": "|".join(caminho),
             "categoria": (caminho[0] if caminho else "")[:80],
-            "aplicacao": " ".join(str(d.get("APLICACAO") or "").split())[:LIMITE_APLICACAO],
+            "aplicacao": " ".join(str(d.get("APLICACAO") or "").split()),
             "oferece_junto": "|".join(_parse_oferece_junto(str(d.get("OFERECA_JUNTO") or ""), existentes_pro, ext_pro)),
         }
-        for i, (marca_ref, cod_ref) in enumerate(_parse_referencias(str(d.get("REFERENCIAS_CRUZADAS") or "")), start=1):
-            prod[f"referencia_{i}"] = cod_ref
-            prod[f"marca_referencia_{i}"] = marca_ref
+        prod.update(colunas_referencias(parse_referencias(d.get("REFERENCIAS_CRUZADAS"))))
         produtos_por_sku[sku] = prod
 
     def _garantir_produto(sku_bruto: str, desc_bruta: str = "") -> str:
@@ -1152,16 +1137,16 @@ class SincronizadorBapCentral:
         if self.cancelado:
             return {"cancelado": True, "git": git_res, "resumo": extracao.resumo_contagens()}
 
-        if zerar_local:
-            self.aviso("Zerando cadastros antigos no banco local do Simulador...")
-            self.banco.limpar_cadastros()
-
-        importado: dict[str, dict] = {}
-        for cad in k.ORDEM:
-            if self.cancelado:
-                return {"cancelado": True, "git": git_res, "importado": importado}
-            res = self.banco.importar_linhas(cad, extracao.cadastros[cad])
-            importado[cad] = res
+        importado = self.banco.importar_conjunto(
+            ((cad, extracao.cadastros[cad], None) for cad in k.ORDEM),
+            zerar_local=zerar_local, cancelado=lambda: self.cancelado,
+        )
+        rejeitadas = sum(res["ignoradas"] for res in importado.values())
+        if rejeitadas:
+            raise ValueError(f"Há {rejeitadas} registro(s) inválido(s). A base anterior foi mantida. Corrija antes de enviar.")
+        if self.cancelado:
+            return {"cancelado": True, "git": git_res, "importado": importado}
+        for cad, res in importado.items():
             self.aviso(
                 f"BAP Central → SQLite ({k.ROTULOS[cad]}): "
                 f"{res['novas']} novas, {res['alteradas']} alteradas, {res['iguais']} iguais."
