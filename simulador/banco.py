@@ -25,6 +25,9 @@ from . import contrato as k
 from .saldos import depois_do_cursor, identificador, marco, par_estoque, recusas
 
 
+_ID_ANTIGO = re.compile(r"^(THA|BAP)-(FIL|VEN|FOR|PRZ|PRO|PRE|TAB|EST|DEP|CLI|USR)-")
+
+
 # Colunas que bases e CSV antigos podem não ter: entram por ALTER TABLE, e o CSV sem o cabeçalho delas não apaga o que já está gravado.
 CAMPOS_OPCIONAIS = {
     "filial": ["regime_pis_cofins", "minimo_cif_cents", "minimo_faturamento_cents", "modalidade_frete_padrao"],
@@ -107,12 +110,17 @@ class EnvioLote:
 
 
 class Banco:
+    _BASE_ATUAL = "simulacao.sqlite3"
+
     @classmethod
     def abrir_perfil(
         cls, pasta: Path, perfil: str, destino_legado: str | None = None, rascunho: Path | None = None,
     ) -> Banco:
         pasta_perfil = pasta / "perfis" / perfil
         pasta_perfil.mkdir(parents=True, exist_ok=True)
+        atual = pasta_perfil / cls._BASE_ATUAL
+        if atual.is_file():
+            return cls(atual)
         legado = pasta / "banco_cliente.sqlite3"
         caminho = pasta_perfil / legado.name
         origens = []
@@ -128,6 +136,9 @@ class Banco:
                 with closing(sqlite3.connect(arquivo.resolve().as_uri() + "?mode=ro", uri=True)) as origem:
                     with closing(sqlite3.connect(copia)) as snapshot:
                         origem.backup(snapshot)
+                        # Não adotar códigos do pacote antigo em um perfil novo.
+                        if cls._pacote_anterior(snapshot):
+                            continue
                         destinos = set()
                         for tabela in ("cursores_recebimento", "envios_lotes", "saldo_vinculo", "pendencias_envio"):
                             if snapshot.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tabela,)).fetchone():
@@ -256,6 +267,91 @@ class Banco:
     # ------------------------------------------------------------------------------------------------ leitura e edição
     def contar(self, cad: str) -> int:
         return self.con.execute(f"SELECT count(*) FROM {cad}").fetchone()[0]
+
+    @staticmethod
+    def _pacote_anterior(con: sqlite3.Connection) -> bool:
+        # Só as assinaturas dos pacotes descontinuados. Preserva SKU natural com hífen.
+        produtos = {r[1] for r in con.execute("PRAGMA table_info(produto)")}
+        tem_sku = {"sku", "external_id"} <= produtos
+        sku_valido = "SELECT external_id FROM produto WHERE external_id = sku"
+        for cad in k.ORDEM:
+            colunas = {r[1] for r in con.execute(f"PRAGMA table_info({cad})")}
+            for campo in colunas.intersection(k.colunas(cad)):
+                if campo not in ("external_id", "oferece_junto", "similares") and not campo.endswith("_external_id"):
+                    continue
+                coluna = _q(campo)
+                if campo in ("similares", "oferece_junto"):
+                    for linha, in con.execute(
+                        f"SELECT {coluna} FROM produto WHERE {coluna} GLOB '*THA-*' OR {coluna} GLOB '*BAP-*'"
+                    ):
+                        for codigo in linha.split("|"):
+                            if (_ID_ANTIGO.match(codigo.strip())
+                                    and not (tem_sku and con.execute(sku_valido + " AND sku=?", (codigo.strip(),)).fetchone())):
+                                return True
+                    continue
+                cond = f"({coluna} GLOB 'THA-*' OR {coluna} GLOB 'BAP-*')"
+                if tem_sku and (campo == "produto_external_id" or (campo == "external_id" and cad == "produto")):
+                    cond += f" AND {coluna} NOT IN ({sku_valido})"
+                if any(_ID_ANTIGO.match(c) for c, in con.execute(f"SELECT {coluna} FROM {cad} WHERE {cond}")):
+                    return True
+        return False
+
+    def simulacao_anterior(self) -> bool:
+        return self._pacote_anterior(self.con)
+
+    def exigir_formato_atual(self) -> None:
+        if self.simulacao_anterior():
+            raise ValueError("Em Empresa, carregue a pasta mockup-data do pacote atual.")
+
+    def primeira_carga(self, destino: str) -> bool:
+        """O primeiro envio das oito tabelas também pode ser um delta manual ou automático."""
+        return all(self.contar(c) for c in k.ORDEM) and not self.con.execute(
+            """SELECT 1 FROM envios_lotes e
+               JOIN historico h ON h.lote_id=e.lote_id AND h.cadastro=e.cadastro
+               WHERE e.destino=? AND e.cadastro='produto' AND e.corpo IS NULL AND e.recusado=0
+                 AND h.status='concluido' AND COALESCE(h.com_erro, 0)=0 LIMIT 1""", (destino,)
+        ).fetchone()
+
+    def iniciar_simulacao(self, pasta: Path, conferencia: dict) -> tuple[Banco, dict]:
+        """Importação explícita em arquivo novo, sem aproveitar linhas, cursores ou pendências."""
+        anterior = Path(self.caminho)
+        if not self.simulacao_anterior() or anterior.name != "banco_cliente.sqlite3":
+            raise ValueError("Reabra a empresa antes de iniciar a simulação.")
+        atual = anterior.with_name(self._BASE_ATUAL)
+        with TemporaryDirectory(dir=anterior.parent) as tmp:
+            copia = Path(tmp) / atual.name
+            with Banco(copia) as nova:
+                res = nova.importar_pasta(pasta)
+                if (not conferencia.get("ok") or set(res) != set(k.ORDEM)
+                        or any(nova.contar(a["cadastro"]) != a["validas"] for a in conferencia["arquivos"])):
+                    raise ValueError("Confira os oito arquivos da simulação e os códigos repetidos.")
+                for cad, campo in (("filial", "codigo"), ("forma_pagamento", "codigo"), ("produto", "sku")):
+                    if nova.con.execute(f"SELECT 1 FROM {cad} WHERE external_id IS NOT {campo} LIMIT 1").fetchone():
+                        raise ValueError("Use a pasta mockup-data do pacote atual do simulador.")
+                nova.con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            with self.con:
+                self.con.execute("BEGIN IMMEDIATE")
+                if self.con.execute("SELECT 1 FROM envios_lotes WHERE corpo IS NOT NULL LIMIT 1").fetchone():
+                    raise ValueError("Há um envio pendente. Confira o lote antes de abrir outra simulação.")
+                try:
+                    os.link(copia, atual)
+                except FileExistsError:
+                    raise ValueError("Outra janela já iniciou a simulação. Reabra a empresa.") from None
+        return Banco(atual), res
+
+    def chaves_da_carga(self, cad: str, campo: str) -> dict[str, str]:
+        """Só a chave de negócio e o identificador, sem carregar cada ficha em memória."""
+        if cad not in k.ORDEM or campo not in k.colunas(cad):
+            raise ValueError("Campo de conferência desconhecido.")
+        sql = f"SELECT {_q(campo)}, external_id FROM {_q(cad)}"
+        chaves: dict[str, str] = {}
+        for valor, ext in self.con.execute(sql):
+            chave = str(valor or "").strip()
+            if cad == "filial":
+                chave = re.sub(r"[./\- ]", "", chave)
+            if chave and chaves.setdefault(chave, ext) != ext:
+                raise ValueError(f"{k.ROTULOS[cad]} com código repetido na base local. Confira os CSV da simulação.")
+        return chaves
 
     def linhas(self, cad: str, filtro: str = "", limite: int = 500) -> list[dict]:
         cols = k.colunas(cad)
@@ -504,7 +600,7 @@ class Banco:
 
     def importar_conjunto(
         self, fontes: Iterable, *, zerar_local: bool = False,
-        cancelado: Callable[[], bool] | None = None,
+        cancelado: Callable[[], bool] | None = None, conferir_formato: bool = False,
     ) -> dict[str, dict]:
         """Não deixa uma base parcial disponível para uma carga completa."""
         res = {}
@@ -517,13 +613,17 @@ class Banco:
                 if cancelado and cancelado():
                     self.con.rollback()
                     return {}
+            if conferir_formato:
+                self.exigir_formato_atual()
             if any(c["ignoradas"] for c in res.values()):
                 self.con.rollback()
         return res
 
     def importar_pasta(self, pasta: Path) -> dict[str, dict]:
         arquivos = ((cad, Path(pasta) / f"{cad}.csv") for cad in k.ORDEM)
-        return self.importar_conjunto((cad, *self._ler_csv(arq)) for cad, arq in arquivos if arq.exists())
+        return self.importar_conjunto(
+            ((cad, *self._ler_csv(arq)) for cad, arq in arquivos if arq.exists()), conferir_formato=True,
+        )
 
     def detectar_base_legada(self) -> list[str]:
         """Detecta dados no SQLite oriundos de versões antigas (ex.: preços sem unidade ou clientes sem endereço)."""
@@ -1035,6 +1135,14 @@ class Banco:
         params.append(limite)
         return [dict(r) for r in self.con.execute(f"SELECT * FROM historico{where} ORDER BY em DESC, rowid DESC LIMIT ?", params)]
 
+    def lote_com_recusas(self, lote_id: str) -> bool:
+        return bool(self.con.execute(
+            """SELECT 1 FROM historico WHERE lote_id=?
+               AND (status IN ('concluido_com_erros','falhou')
+                    OR (status IN ('aguardando_confirmacao','concluido') AND com_erro > 0))
+               UNION ALL SELECT 1 FROM erros_linha WHERE lote_id=? LIMIT 1""", (lote_id, lote_id)
+        ).fetchone())
+
     def erros(self, lote_id: str) -> list[dict]:
         return [dict(r) for r in self.con.execute("SELECT * FROM erros_linha WHERE lote_id=?", (lote_id,))]
 
@@ -1094,10 +1202,13 @@ def _sanitizar_texto_exportacao(texto: object, chaves_sensiveis: Iterable[str] =
     return s
 
 
-def _registro_tem_erro(item: dict) -> bool:
+def registro_tem_erro(item: dict) -> bool:
     status = str(item.get("status") or "")
-    if status.startswith("pre_condicao"):
+    if status.startswith("pre_condicao") or status == "nao_aplicavel":
         return False
+    if status in ("falhou", "concluido_com_erros", "consulta_recusada", "escopo_insuficiente",
+                  "modulo_inativo", "empresa_inativa"):
+        return True
     com_erro = item.get("com_erro") or 0
     http_st = item.get("http_status")
     return bool(com_erro) or (http_st is not None and int(http_st) >= 400)
@@ -1123,7 +1234,7 @@ def formatar_historico_txt(
         datetime.now(tz).strftime("%d/%m/%Y %H:%M:%S") if tz is not None else datetime.now().strftime("%d/%m/%Y %H:%M:%S")
     )
     total = len(itens)
-    total_erros = sum(1 for item in itens if _registro_tem_erro(item))
+    total_erros = sum(1 for item in itens if registro_tem_erro(item))
     nao_aplicaveis = sum(1 for item in itens if item.get("status") == "nao_aplicavel")
     rot_op = rotulos_operacao or {}
     rot_cad = rotulos_cadastro or {**k.ROTULOS_RECURSOS_REST, **k.ROTULOS_TABELAS_RETORNO, **k.ROTULOS}

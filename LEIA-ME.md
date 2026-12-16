@@ -1,4 +1,4 @@
-# Macuxi ERP · Simulador do banco do cliente (`v1.0.26`)
+# Macuxi ERP · Simulador do banco do cliente (`v1.0.27`)
 
 Programa para Windows que faz o papel do **banco de dados do cliente** numa demonstração do **Macuxi ERP** (alinhado ao contrato REST v1 — ADR 0027 + ADR 0035). Ele guarda os cadastros num banco de verdade (SQLite, um arquivo só), mostra e edita tudo numa tela enxuta de **2 abas** (`Empresa` e `Endpoints`, já com Log e atividade em tempo real integrados), envia cadastros em lote ou de forma unitária pela **API REST central (`/v1/...`)** (86 endpoints em 44 caminhos) e recebe de volta pedidos, pré-cadastros, notas fiscais e títulos do ERP. Roda no notebook, sem nuvem.
 
@@ -17,7 +17,7 @@ Na primeira abertura, o programa carrega os oito CSVs da pasta `mockup-data`. Se
   - **Carregar pasta CSV… (Conferência automática)**: ao escolher uma pasta CSV, abre uma popup que confere os **8 arquivos obrigatórios** (`filial.csv`, `vendedor.csv`, `forma_pagamento.csv`, `prazo_pagamento.csv`, `produto.csv`, `preco.csv`, `estoque.csv`, `cliente.csv`), cabeçalhos e formato das linhas antes de importar. Se algum arquivo estiver ausente ou com erro, o botão **Confirmar e ir para Endpoints** fica bloqueado até corrigir.
   - **Base local e sincronização**: cada perfil usa um SQLite próprio. Trocar de empresa ou conexão carrega o banco do perfil escolhido. **Reiniciar sincronização** limpa lotes pendentes e retornos do perfil ativo, mantendo seus 8 cadastros locais.
 - **Endpoints**: tela unificada com barra única de filtros no topo (`Recurso`, `Método`, `De`, `Até` e `Buscar`), catálogo dos **86 endpoints** (**44 caminhos**) à esquerda com status em tempo real, painel contextual **Dados / JSON** no topo direito e **Log e atividade em tempo real** (com barra de progresso, resumo do período, pendências e erros por linha) no quadrante inferior direito:
-  - **Enviar tudo**: envia os 8 cadastros em modo delta ou **Carga completa** (inativando registros antigos no ERP, com trava de 30% confirmável direto no Log). Para cada par filial e produto alterado, o delta de estoque envia a soma dos depósitos ativos, inclusive quando o saldo chega a zero.
+  - **Enviar tudo**: envia os 8 cadastros em modo delta ou **Carga completa** (inativando registros antigos no ERP, com confirmação no Log acima de 30% apenas em lotes sem recusas). Para cada par filial e produto alterado, o delta de estoque envia a soma dos depósitos ativos, inclusive quando o saldo chega a zero.
   - **Receber tudo**: sincroniza Pedidos, Pré-cadastros, Notas fiscais (somente leitura — RN-INF-19) e Títulos do ERP por cursor delta;
   - **Testar tudo**: consulta a saúde do servidor (`GET /v1/saude`), testa `POST /v1/sinal` e sonda as permissões dos 12 recursos, destacando eventuais bloqueios HTTP 403 sem ecoar chave nem corpo;
   - **Ações ▾**: alterna Dados/JSON, executa o endpoint selecionado (quando em Dados), atualiza pendências, cria/edita/inativa/exclui registros locais, confere formato e abre **Importar pasta CSV…** (com conferência);
@@ -70,7 +70,16 @@ Confira o limite de aplicação configurado pela empresa. No FDV, cadastre as ma
 - **Depósito e Estoque:** depósito `<filial>-<deposito>` (`0101001-01`) e saldo `<filial>-<deposito>-<sku>` (`0101001-01-CXD13062`)
 - **Cliente:** `<codigo>-<loja>` (ex.: `000001-01`)
 - **Histórico (VM):** pedido `<filial>-<numero_pedido>`, nota fiscal `<filial>-<serie>-<numero_nf>`, título `<filial>-<serie>-<numero_nf>-<parcela>` e usuário da hierarquia `<codigo_6d>` (ou `GER-<slug>` / `SUP-<slug>` quando não houver código numérico próprio).
-- **Migração de tenant de homologação com chaves legadas (`THA-*` / `BAP-*`):** antes de recarregar os dados com chaves naturais limpas, execute `node ferramentas/implantar_vm_thathyany.mjs --empresa <slug> --somente-zerar --executar --confirmar-empresa <slug>` (automaticamente **bloqueado em produção** pela trava fiscal quando o tenant possuir notas em `ambiente = 'producao'`) e, no Simulador, use **Reiniciar sincronização** antes de enviar a nova carga.
+
+### Simulação no formato novo
+
+Use uma **empresa de demonstração vazia** no ERP. Em **Empresa**, escolha **Nova empresa**, informe o endereço do ERP, o conector e a chave dessa empresa. Confira o nome do destino, carregue a pasta `mockup-data` do pacote atual e, em **Endpoints**, marque **Carga completa** e use **Enviar tudo**.
+
+Se o perfil local ainda tiver a simulação anterior, selecione **Carregar pasta CSV…** e a pasta atual. Clique em **Iniciar nova simulação**. O programa abre uma base separada neste computador e desliga o envio automático. A importação é local e mantém a conexão selecionada. Antes de enviar, escolha uma empresa de demonstração vazia e confira a chave desse perfil.
+
+Antes da carga completa e do primeiro envio dos oito cadastros, o simulador confere as filiais, formas de pagamento e produtos. Se encontrar o mesmo CNPJ ou código com outro identificador, interrompe a carga inteira. Use outro destino exclusivo para a demonstração. Trocar a chave na mesma empresa ou reiniciar a sincronização local mantém os dados no ERP. Uma carga completa pode inativar cadastros ausentes e não deve ser usada para limpar outra empresa.
+
+HTTP 200 significa que o ERP respondeu. Veja também a situação e o total de erros de cada lote. Um lote com recusas não permite confirmar inativação no simulador.
 
 A massa que vem pronta é a de uma **autopeças simulada**: o catálogo de produtos do BAP, com **preço e estoque fictícios**, 65 condições de pagamento e 4.466 clientes com nome, CPF/CNPJ e endereço **inventados**. Não há dado pessoal real. Para refazer a massa: `python ferramentas/gerar_mockup.py` (lê `ferramentas/dados/base_bap_catalogo.csv`; também aceita `--catalogo <BASE_BAP_UNIFICADA_PRODUTOS_BAP.xlsx>`).
 

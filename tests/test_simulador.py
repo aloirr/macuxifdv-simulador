@@ -62,8 +62,12 @@ def test_importar_de_novo_so_marca_o_que_mudou(tmp_path):
 
 
 class ErpFalso:
-    """Dublê da /v1/entrada: guarda o cursor por cadastro e conclui todo lote."""
+    """Dublê de ERP vazio que guarda o cursor por cadastro e conclui todo lote."""
     destino = "erp-falso"
+
+    def listar_delta(self, recurso, **kwargs):
+        assert recurso in ("filiais", "formas-pagamento", "produtos", "estoque")
+        return Resposta(200, {"itens": [], "tem_mais": False})
 
     def __init__(self):
         self.cursores = {}
@@ -879,7 +883,7 @@ def test_resposta_vazia_nao_autoriza_envio_ampliado(monkeypatch):
 
 def test_versao_simulador_nao_sobe_antes_da_release():
     from simulador.api import VERSAO_SIMULADOR
-    assert VERSAO_SIMULADOR == "1.0.26"
+    assert VERSAO_SIMULADOR == "1.0.27"
 
 
 def test_config_modo_api_retrocompativel_e_sem_chave_no_json(tmp_path, monkeypatch):
@@ -1413,7 +1417,7 @@ def test_esperar_usa_prefixo_do_cliente_em_erro_403_legado(monkeypatch):
     from simulador import config
     from simulador.api import ClienteApi, VERSAO_SIMULADOR
 
-    assert VERSAO_SIMULADOR == "1.0.26"
+    assert VERSAO_SIMULADOR == "1.0.27"
     assert not hasattr(ClienteApi, "testar_conexao_e_permissoes")
     assert not hasattr(ClienteApi, "listar_unidades_produto")
 
@@ -1864,7 +1868,7 @@ def test_formatar_historico_txt_e_seguranca_sem_segredos():
     from simulador.api import VERSAO_SIMULADOR
     from simulador.banco import Banco, formatar_historico_txt
 
-    assert VERSAO_SIMULADOR == "1.0.26"
+    assert VERSAO_SIMULADOR == "1.0.27"
     tz_manaus = timezone(timedelta(hours=-4))
     banco = Banco(":memory:")
     segredo_custom = "SEGREDO_EXTERNO_NAO_VAZAR_999"
@@ -2362,7 +2366,7 @@ def test_v1_0_18_subdominio_empresa_links_ambiente_e_retrocompatibilidade(tmp_pa
     from simulador import config
     from simulador.api import VERSAO_SIMULADOR
 
-    assert VERSAO_SIMULADOR == "1.0.26"
+    assert VERSAO_SIMULADOR == "1.0.27"
     assert config.normalizar_subdominio("Thathyany Auto Peças!") == "thathyany-auto-pecas"
     assert config.normalizar_subdominio("   ") == "thathyany"
     assert config.dominio_base_ambiente("https://erp.macuxifdv.com.br") == "macuxifdv.com.br"
@@ -2751,7 +2755,7 @@ def test_v6_mrk_3c_01_e_rd_3c_04_assinatura_erp_rotulos_amigaveis_e_moeda():
     from simulador.marca import MACUXI_ERP_LOGO_NEGATIVO_PNG_B64
 
     # Regra 6: VERSAO_SIMULADOR preservada
-    assert VERSAO_SIMULADOR == "1.0.26"
+    assert VERSAO_SIMULADOR == "1.0.27"
 
     # MRK-3C-01: assinatura Macuxi ERP no pacote, LEIA-ME e exportação TXT
     assert "Macuxi ERP · Simulador" in (simulador.__doc__ or "")
@@ -2800,3 +2804,258 @@ def test_v6_mrk_3c_01_e_rd_3c_04_assinatura_erp_rotulos_amigaveis_e_moeda():
     assert "Pedidos (ERP)" in txt
     assert "pedidos_erp" not in txt
 
+
+
+@pytest.mark.parametrize(("cad", "local", "remoto"), [
+    ("filial", _filial_fiscal(external_id="9101", cnpj="11222333000181"), {"cnpj": "11.222.333/0001-81"}),
+    ("forma_pagamento", {"external_id": "PIX", "codigo": "PIX", "nome": "Pix"}, {"codigo": "PIX"}),
+    ("produto", _produto_fiscal(external_id="P1"), {"codigo": "P1"}),
+    ("produto", _produto_fiscal(external_id="P1"), {"sku": "P1"}),
+])
+def test_carga_completa_destino_ocupado_bloqueia_antes_do_primeiro_envio(monkeypatch, cad, local, remoto):
+    banco = Banco(":memory:")
+    banco.gravar(cad, local)
+    _salvar_vendedor(banco, "Vendedor de exemplo")
+
+    def responder(metodo, caminho, *_):
+        assert metodo == "GET"
+        if "cursor=dois" not in caminho:
+            return Resposta(200, {"itens": [], "tem_mais": True, "proximo_cursor": "dois"})
+        return Resposta(200, {"itens": [{**remoto, "external_id": "OUTRO", "ativo": True}], "tem_mais": False})
+
+    cli, chamadas = ClienteRestGravador.criar(monkeypatch, responder)
+    mensagens = []
+    resultado = Sincronizador(banco, cli, aviso=mensagens.append).rodada(modo="completo")
+    assert len(chamadas) == 2
+    assert resultado["resumo"] == {} and set(resultado["parados"]) == set(k.ORDEM)
+    assert k.ROTULOS[cad] in resultado["motivo"] and "empresa de simulação vazia" in resultado["motivo"]
+    assert not any("OUTRO" in m or "11222333" in m for m in mensagens)
+    assert banco.obter(cad, local["external_id"]) and not banco.obter(cad, "OUTRO")
+    assert not banco.historico() and not banco.ler_envio(cli.destino, cad)
+
+
+@pytest.mark.parametrize("pagina", [
+    Resposta(200, {"itens": [], "tem_mais": True, "proximo_cursor": "repetido"}),
+    Resposta(200, {"itens": [], "tem_mais": True}),
+    Resposta(200, {"itens": [None], "tem_mais": False}),
+    Resposta(200, {"itens": [{}], "tem_mais": False}),
+    Resposta(200, {}),
+    Resposta(403, {"codigo": "ESCOPO_INSUFICIENTE"}),
+])
+def test_carga_completa_sem_conferencia_valida_nao_escreve(monkeypatch, pagina):
+    banco = Banco(":memory:")
+    banco.gravar("produto", _produto_fiscal(external_id="P1"))
+    def responder(metodo, *_):
+        assert metodo == "GET" and len(chamadas) <= 2
+        return pagina
+    cli, chamadas = ClienteRestGravador.criar(monkeypatch, responder)
+    r = Sincronizador(banco, cli).rodada(["produto"], modo="completo")
+    assert r["parados"] == ["produto"] and r["motivo"].startswith("Carga não enviada.")
+
+
+def test_conferencia_da_carga_permite_empresa_nova_e_reenvio_com_os_mesmos_codigos(monkeypatch):
+    banco = Banco(":memory:")
+    banco.gravar("forma_pagamento", {"external_id": "PIX", "nome": "Pix", "codigo": "PIX"})
+    registros = []
+    def responder(metodo, caminho, corpo, *_):
+        if caminho.startswith("/formas-pagamento?"):
+            return Resposta(200, {"itens": registros, "tem_mais": False})
+        if metodo == "POST":
+            assert caminho == "/formas-pagamento/lotes" and corpo["modo"] == "completo"
+            assert [r["external_id"] for r in corpo["registros"]] == ["PIX"]
+            registros[:] = corpo["registros"]
+            return Resposta(202, {"lote_id": "carga"})
+        assert caminho.startswith("/lotes/carga")
+        return Resposta(200, {"lote_id": "carga", "status": "concluido", "erros": [],
+                              "contagens": {"recebidas": 1, "com_erro": 0}})
+
+    cli, chamadas = ClienteRestGravador.criar(monkeypatch, responder)
+    for _ in range(2):
+        r = Sincronizador(banco, cli).rodada(["forma_pagamento"], modo="completo")
+        assert r == {"resumo": {"forma_pagamento": {"enviados": 1}}, "parados": []}
+    assert sum(c["metodo"] == "POST" for c in chamadas) == 2
+
+
+def test_recusas_bloqueiam_confirmacao_de_inativacao_mesmo_com_http_200(monkeypatch):
+    banco = Banco(":memory:")
+    _salvar_vendedor(banco, "Vendedor de exemplo")
+    def responder(metodo, caminho, *_):
+        if metodo == "POST":
+            assert caminho == "/vendedores/lotes"
+            return Resposta(202, {"lote_id": "recusado"})
+        return Resposta(200, {
+            "lote_id": "recusado", "status": "aguardando_confirmacao", "contagens": {"recebidas": 1, "com_erro": 1},
+            "erros": [{"indice": 0, "campo": "codigo", "codigo": "regra_invalida"}],
+            "inativacao": {"candidatos": 1, "percentual": 1},
+        })
+    avisos, progresso = [], []
+    cli, chamadas = ClienteRestGravador.criar(monkeypatch, responder)
+    sinc = Sincronizador(banco, cli, aviso=avisos.append, ao_progresso=progresso.append)
+    assert sinc.rodada(["vendedor"], modo="completo")["parados"] == ["vendedor"]
+    assert progresso[-1]["status"] == "erro" and progresso[-1]["com_erro"] == 1
+    assert not any("Confirme" in s for s in avisos)
+    assert banco.historico()[0]["com_erro"] == 1 and len(banco.erros("recusado")) == 1
+    assert not sinc.confirmar_inativacao_lote("recusado", "vendedor", "exemplo")[0]
+    assert len(chamadas) == 2
+
+
+def test_duplicidade_local_nao_sobrescreve_identificadores(monkeypatch):
+    banco = Banco(":memory:")
+    for ext in ("A", "B"):
+        banco.gravar("produto", _produto_fiscal(external_id=ext))
+    cli, chamadas = ClienteRestGravador.criar(monkeypatch, lambda *_: pytest.fail("não deveria consultar o ERP"))
+    res = Sincronizador(banco, cli).rodada(["produto"], modo="completo")
+    assert not chamadas and "código repetido" in res["motivo"] and banco.contar("produto") == 2
+
+
+@pytest.mark.parametrize("modo", ["delta", "completo"])
+def test_simulacao_anterior_nunca_e_enviada_nem_copiada_para_perfil_novo(tmp_path, monkeypatch, modo):
+    with Banco.abrir_perfil(tmp_path, "rascunho") as banco:
+        banco.gravar("forma_pagamento", {"external_id": "THA-FOR-PIX", "codigo": "PIX", "nome": "Pix"})
+        cli, chamadas = ClienteRestGravador.criar(monkeypatch, lambda *_: pytest.fail("uso de rede"))
+        res = Sincronizador(banco, cli).rodada(modo=modo)
+        assert not res["resumo"] and "pacote atual" in res["motivo"] and not chamadas
+        with Banco.abrir_perfil(tmp_path, "simulacao", rascunho=Path(banco.caminho)) as destino:
+            assert not destino.contar("forma_pagamento")
+        assert banco.obter("forma_pagamento", "THA-FOR-PIX")
+
+
+def test_sem_vinculo_mesmo_se_identificador_do_erp_for_nulo(monkeypatch):
+    banco = Banco(":memory:")
+    banco.gravar("forma_pagamento", {"external_id": "PIX", "codigo": "PIX", "nome": "Pix"})
+    cli, chamadas = ClienteRestGravador.criar(monkeypatch, lambda *_: Resposta(200, {
+        "itens": [{"codigo": "PIX", "external_id": None}], "tem_mais": False,
+    }))
+    res = Sincronizador(banco, cli).rodada(["forma_pagamento"], modo="completo")
+    assert "empresa de simulação vazia" in res["motivo"]
+    assert [r["metodo"] for r in chamadas] == ["GET"]
+
+
+def test_codigo_de_produto_que_inicia_com_prefixo_continua_valido():
+    banco = Banco(":memory:")
+    banco.gravar("produto", _produto_fiscal(external_id="THA-PRO-NATURAL", sku="THA-PRO-NATURAL"))
+    assert not banco.simulacao_anterior()
+
+
+@pytest.mark.parametrize(("cad", "campo", "valor"), [
+    ("filial", "external_id", "THA-FIL-0101001"),
+    ("vendedor", "external_id", "THA-VEN-001"),
+    ("forma_pagamento", "external_id", "THA-FOR-CREDITO"),
+    ("prazo_pagamento", "forma_external_id", "THA-FOR-PIX"),
+    ("produto", "similares", "A| THA-PRO-123"),
+    ("produto", "oferece_junto", "BAP-PRO-ABC|XYZ"),
+    ("preco", "produto_external_id", "THA-PRO-123"),
+    ("estoque", "deposito_external_id", "THA-DEP-0101001-01"),
+    ("cliente", "external_id", "THA-CLI-001"),
+    ("cliente", "tabela_preco_external_id", "BAP-TAB-AM1"),
+])
+def test_identificador_anterior_nao_se_mistura_em_nenhum_cadastro(cad, campo, valor, monkeypatch):
+    from simulador.api import OperadorUnitario
+
+    with Banco(":memory:") as banco:
+        linha = {"external_id": "ATUAL", "nome": "Exemplo", campo: valor}
+        banco.gravar(cad, linha)
+        assert banco.simulacao_anterior()
+        cli, chamadas = ClienteRestGravador.criar(monkeypatch, lambda *_: pytest.fail("envio de dado antigo"))
+        op = OperadorUnitario(banco, cli)
+        for operar in (lambda: op.criar(cad, linha), lambda: op.atualizar_parcial(cad, "ATUAL", linha, {"nome"}),
+                       lambda: op.upsert(cad, linha), lambda: op.inativar(cad, "ATUAL")):
+            with pytest.raises(ValueError, match="pacote atual"):
+                operar()
+        assert not chamadas
+
+
+def test_primeiro_delta_dos_oito_cadastros_confere_erp_antes_de_usar_cursor(monkeypatch):
+    with Banco(":memory:") as banco:
+        banco.importar_pasta(RAIZ / "mockup-data")
+        def handler(metodo, caminho, *_):
+            assert metodo == "GET" and caminho.startswith("/filiais?")
+            return Resposta(200, {"itens": [{"external_id": "0101001", "cnpj": "99999999000199"}],
+                                  "tem_mais": False})
+        cli, chamadas = ClienteRestGravador.criar(monkeypatch, handler)
+        resultado = Sincronizador(banco, cli).rodada()
+        assert not resultado["resumo"] and "empresa de simulação vazia" in resultado["motivo"]
+        assert len(chamadas) == 1 and not banco.historico()
+
+
+def test_recusas_no_get_de_lote_tambem_bloqueiam_confirmacao_pelo_editor_json(monkeypatch):
+    from simulador import endpoints as ep
+    from simulador.api import SimuladorEndpoints
+
+    cli, chamadas = ClienteRestGravador.criar(monkeypatch, lambda *_: Resposta(200, {
+        "lote_id": "recusado", "status": "aguardando_confirmacao", "contagens": {"recebidas": 7, "com_erro": 7},
+    }))
+    with Banco(":memory:") as banco:
+        endpoints = SimuladorEndpoints(banco, cli)
+        res = endpoints.executar(ep.buscar_endpoint("GET", "/v1/lotes/{id}"), params={"id": "recusado"})
+        assert not res.ok and res.erro.codigo == "linhas_recusadas" and res.resposta.status == 200
+        h = banco.historico()[0]
+        assert h["status"] == "aguardando_confirmacao" and h["recebidas"] == 7 and h["com_erro"] == 7
+        with pytest.raises(ValueError, match="recusadas"):
+            endpoints.executar(ep.buscar_endpoint("POST", "/v1/lotes/{id}/confirmar-inativacao"),
+                               params={"id": "recusado"}, corpo={"token_confirmacao": "exemplo"})
+        assert [r["metodo"] for r in chamadas] == ["GET"]
+
+
+def test_delta_de_perfil_com_produtos_recusados_ainda_confere_destino(monkeypatch):
+    from simulador.banco import EnvioLote
+
+    with Banco(":memory:") as banco:
+        for cad in k.ORDEM:
+            banco.gravar(cad, {"external_id": "ITEM"})
+        def responder(metodo, caminho, *_):
+            assert metodo == "GET" and caminho.startswith("/filiais?")
+            return Resposta(200, {"itens": [{"external_id": "outro", "cnpj": "11222333000181"}],
+                                  "tem_mais": False})
+        cli, chamadas = ClienteRestGravador.criar(monkeypatch, responder)
+        banco.gravar("filial", {"external_id": "0101001", "cnpj": "11222333000181"})
+        reg = {"external_id": "ITEM", "alterado_em": k.agora_utc()}
+        envio = EnvioLote("chave-1", "envio-1", {"registros": [reg]})
+        assert banco.preparar_envio(cli.destino, "produto", envio, None)
+        banco.confirmar_envio(cli.destino, "produto", envio.chave, "lote-A")
+        banco.encerrar_envio(cli.destino, "produto", envio, recusado=False, resultado={
+            "lote_id": "lote-A", "status": "aguardando_confirmacao",
+            "contagens": {"recebidas": 1, "com_erro": 1}, "erros": [{"indice": 0}],
+        })
+        assert banco.primeira_carga(cli.destino)
+        saida = Sincronizador(banco, cli).rodada()
+        assert not saida["resumo"] and "empresa de simulação vazia" in saida["motivo"]
+        assert [c["metodo"] for c in chamadas] == ["GET"]
+        banco.registrar_lote("produto", {"lote_id": "outro", "status": "concluido", "contagens": {"com_erro": 0}})
+        assert banco.primeira_carga(cli.destino)
+
+
+@pytest.mark.parametrize("situacao,contagens,erros,esperado", [
+    ("concluido", {"com_erro": 7, "recebidas": 7}, [], 7),
+    ("falhou", {}, [], 0),
+    ("falhou", {}, [{"indice": 0}, {"indice": 1}], 2),
+    ("concluido_com_erros", {}, [], 0),
+])
+def test_editor_nao_confunde_sucesso_http_com_lote_valido(monkeypatch, situacao, contagens, erros, esperado):
+    from simulador import endpoints as ep
+    from simulador.api import SimuladorEndpoints
+
+    cli, chamadas = ClienteRestGravador.criar(monkeypatch, lambda *_: Resposta(200, {
+        "status": situacao, "contagens": contagens, "erros": erros,
+    }))
+    with Banco(":memory:") as banco:
+        endpoints = SimuladorEndpoints(banco, cli)
+        res = endpoints.executar(ep.buscar_endpoint("GET", "/v1/lotes/{id}"), params={"id": "lote-teste"})
+        assert not res.ok and res.resposta.status == 200
+        h = banco.historico()[0]
+        assert h["status"] in ("falhou", "concluido_com_erros") and h["com_erro"] == esperado
+        assert banco.lote_com_recusas("lote-teste")
+        assert len(chamadas) == 1
+
+
+def test_falha_de_rede_na_conferencia_para_a_carga_sem_exibir_a_excecao(monkeypatch):
+    def responder(metodo, *_):
+        assert metodo == "GET"
+        raise ErroRede("detalhe interno")
+
+    with Banco(":memory:") as banco:
+        banco.gravar("filial", {"external_id": "0101001", "cnpj": "11222333000181"})
+        cli, chamadas = ClienteRestGravador.criar(monkeypatch, responder)
+        erro = Sincronizador(banco, cli).rodada(["filial"], modo="completo")
+        assert len(chamadas) == 1 and not erro["resumo"]
+        assert "Falha de conexão" in erro["motivo"] and "detalhe interno" not in erro["motivo"]

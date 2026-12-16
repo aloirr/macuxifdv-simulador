@@ -402,7 +402,7 @@ def test_log_unificado_em_endpoints_tempo_real_datas_trava_30_e_exportar_txt(app
     app.banco.registrar_operacao_rest("estoque", "lote_completo", "POST /v1/estoque/lotes", "aguardando_confirmacao", 200, "lote-trava-ui", recebidas=50)
     app._atividade_atual = None
     app._listar_hist()
-    item_trava = next(i for i in app.hist.get_children() if app.hist.item(i, "values")[4] == "aguardando_confirmacao")
+    item_trava = next(i for i in app.hist.get_children() if app.hist.item(i, "values")[4] == "A confirmar")
     app.hist.selection_set(item_trava)
     app._atualizar_detalhe_hist()
     assert app.bt_confirmar_inativacao.winfo_manager() == "pack"
@@ -414,7 +414,7 @@ def test_log_unificado_em_endpoints_tempo_real_datas_trava_30_e_exportar_txt(app
         erros=[{"external_id": "CL-1", "campo": "endereco.cep", "codigo": "INVALIDO", "mensagem": "CEP obrigatório"}],
     )
     app._listar_hist()
-    item_err = next(i for i in app.hist.get_children() if app.hist.item(i, "values")[4] == "concluido_com_erros")
+    item_err = next(i for i in app.hist.get_children() if app.hist.item(i, "values")[4] == "Com recusas")
     app.hist.selection_set(item_err)
     app._atualizar_detalhe_hist()
     assert app.faixa_erro_log.winfo_manager() == "grid"
@@ -625,7 +625,7 @@ def test_v6_mrk_3c_01_assinatura_macuxi_erp_e_compatibilidade_appdata(app):
     from simulador.api import VERSAO_SIMULADOR
     from simulador.app import AZUL_NOITE
 
-    assert VERSAO_SIMULADOR == "1.0.26"
+    assert VERSAO_SIMULADOR == "1.0.27"
     assert app.title() == f"Macuxi ERP · Simulador v{VERSAO_SIMULADOR}"
     assert "Macuxi FDV" not in app.title()
     assert str(app.faixa_cabecalho_marca.cget("bg")).upper() == AZUL_NOITE
@@ -815,3 +815,22 @@ def test_v6_rd_3c_04_zero_nomes_sql_crus_nas_tabelas_e_formulario(app):
         if jan.winfo_exists():
             jan.destroy()
 
+
+
+def test_lote_recusado_nao_permite_confirmar_inativacao(app, monkeypatch):
+    from tkinter import simpledialog
+
+    def proibido(*args, **kwargs):
+        raise AssertionError("Não deve solicitar token em um lote com erros")
+
+    monkeypatch.setattr(simpledialog, "askstring", proibido)
+    app.banco.registrar_operacao_rest(
+        "produto", "lote_completo", "POST /v1/produtos/lotes", "aguardando_confirmacao", 200, "lote-recusa",
+        recebidas=4695, com_erro=4695,
+    )
+    app._listar_hist()
+    app.hist.selection_set("0")
+    app._atualizar_detalhe_hist()
+    assert app.bt_confirmar_inativacao.winfo_manager() == ""
+    assert app.faixa_erro_log.winfo_manager() == "grid"
+    app._confirmar_inativacao()

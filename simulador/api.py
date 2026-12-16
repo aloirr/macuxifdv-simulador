@@ -24,7 +24,7 @@ from . import endpoints as ep
 from .banco import Banco, EnvioLote
 from .saldos import identificador, marco, par_estoque, recusas, resolver_saldos
 
-VERSAO_SIMULADOR = "1.0.26"
+VERSAO_SIMULADOR = "1.0.27"
 
 STATUS_FINAIS_LOTE = ("concluido", "concluido_com_erros", "falhou", "aguardando_confirmacao")
 
@@ -985,6 +985,7 @@ class OperadorUnitario:
         cadastro: str,
         linha: dict[str, str],
     ) -> tuple[bool, Resposta | None, ErroAmigavel | None, list[str]]:
+        self.banco.exigir_formato_atual()
         if cadastro == "estoque":
             return (*self._enviar_saldo(linha["external_id"]), [])
         payload, erros = k.para_payload_unitario(cadastro, linha)
@@ -1002,6 +1003,7 @@ class OperadorUnitario:
         linha: dict[str, str],
         campos_alterados: set[str] | list[str] | tuple[str, ...],
     ) -> tuple[bool, Resposta | None, ErroAmigavel | None, list[str]]:
+        self.banco.exigir_formato_atual()
         if cadastro == "estoque":
             return (*self._enviar_saldo(external_id), [])
         payload, erros = k.para_payload_unitario(cadastro, linha, campos_alterados=campos_alterados)
@@ -1017,6 +1019,7 @@ class OperadorUnitario:
         cadastro: str,
         linha: dict[str, str],
     ) -> tuple[bool, Resposta | None, ErroAmigavel | None, list[str]]:
+        self.banco.exigir_formato_atual()
         if cadastro == "estoque":
             return (*self._enviar_saldo(linha["external_id"]), [])
         payload, erros = k.para_payload_unitario(cadastro, linha)
@@ -1037,6 +1040,7 @@ class OperadorUnitario:
         cadastro: str,
         external_id: str,
     ) -> tuple[bool, Resposta, ErroAmigavel | None]:
+        self.banco.exigir_formato_atual()
         if cadastro == "estoque":
             return self._enviar_saldo(external_id)
         endpoint = f"DELETE /v1{k.caminho_unitario(cadastro, external_id)}"
@@ -1125,6 +1129,61 @@ class Sincronizador:
                 return res
             time.sleep(self.espera_lote_s)
         return {"lote_id": lote_id, "status": "tempo_esgotado"}
+
+    def _conferir_carga(self, lista: list[str]) -> str | None:
+        """Apenas consulta. Nunca substitui um external_id local pelo retornado pelo servidor."""
+        for cad, campo, remoto in (("filial", "cnpj", "cnpj"), ("forma_pagamento", "codigo", "codigo"),
+                                   ("produto", "sku", "codigo")):
+            if cad not in lista:
+                continue
+            rotulo = k.ROTULOS[cad]
+            try:
+                locais = self.banco.chaves_da_carga(cad, campo)
+            except ValueError as exc:
+                return str(exc)
+            if not locais:
+                continue
+            por_id = {ext: codigo for codigo, ext in locais.items()}
+            self.aviso(f"Conferindo {rotulo} no ERP antes de enviar…")
+            recurso = k.recurso_rest(cad)
+            cursor = None
+            vistos: set[str] = set()
+            invalida = f"O ERP não retornou uma lista válida de {rotulo}. Tente novamente."
+            while not self.cancelado:
+                try:
+                    r = self.cliente.listar_delta(recurso, cursor=cursor, incluir_inativos=False)
+                except ErroRede:
+                    return f"Falha de conexão ao consultar {rotulo}. Confira a rede e tente novamente."
+                if r.status != 200:
+                    self._notificar_erro(r, cad, "ler", f"GET /v1/{recurso}")
+                    return f"Não foi possível consultar {rotulo} no ERP (HTTP {r.status}). Confira o acesso de leitura."
+                if not isinstance(r.json, dict) or not isinstance(r.json.get("itens"), list):
+                    return invalida
+                for ficha in r.json["itens"]:
+                    if not isinstance(ficha, dict):
+                        return invalida
+                    if ficha.get("ativo") is False:
+                        continue
+                    codigo = str(ficha.get(remoto) or "").strip()
+                    if cad == "produto" and not codigo:
+                        codigo = str(ficha.get("sku") or "").strip()
+                    if cad == "filial":
+                        codigo = codigo.translate(str.maketrans("", "", "./- "))
+                    ext = ficha.get("external_id")
+                    if not isinstance(ext, (str, type(None))) or (not codigo and cad != "filial"):
+                        return invalida
+                    if ((codigo in locais and ext != locais[codigo])
+                            or (ext in por_id and codigo != por_id[ext])):
+                        return f"{rotulo} com códigos diferentes no ERP. Use uma empresa de simulação vazia."
+                if r.json.get("tem_mais") is False:
+                    break
+                cursor = r.json.get("proximo_cursor")
+                if r.json.get("tem_mais") is not True or not isinstance(cursor, str) or not cursor or cursor in vistos:
+                    return invalida
+                vistos.add(cursor)
+            if self.cancelado:
+                return "Conferência cancelada."
+        return None
 
     def _sincronizar(
         self,
@@ -1323,16 +1382,22 @@ class Sincronizador:
                     ensure_ascii=False,
                 )
                 self.banco.encerrar_envio(destino, cad, envio, recusado=False, resultado=res)
-                self.aviso(
-                    f"{rotulo}: lote {lote_id[:8]} aguardando_confirmacao (trava 30% · "
-                    f"{candidatos} candidatos · {percentual}% · expira em {expira_em}). "
-                    f"Confirme no Log da aba Endpoints ou em Plataforma › Integração."
-                )
+                if indices_recusados:
+                    texto = f"{rotulo}: {len(indices_recusados)} linha(s) recusada(s). Corrija a carga antes de inativar."
+                    self.aviso(texto)
+                else:
+                    texto = f"{rotulo}: aguardando confirmação (30%)"
+                    perc = percentual * 100 if isinstance(percentual, (int, float)) and 0 <= percentual <= 1 else percentual
+                    self.aviso(
+                        f"{rotulo}: lote {lote_id[:8]} aguardando_confirmacao (trava 30% · "
+                        f"{candidatos} candidatos · {perc}% · expira em {expira_em}). "
+                        "Revise os dados antes de confirmar a inativação."
+                    )
                 self._emitir_progresso({
                     "fase": "envio", "cadastro": cad, "rotulo": rotulo, "endpoint": endpoint_lote,
-                    "indice": indice, "total_cadastros": total_cadastros, "status": "aviso",
-                    "estado_lote": estado,
-                    "http_status": 200, "enviados_cad": enviados, "texto": f"{rotulo}: aguardando confirmação (30%)",
+                    "indice": indice, "total_cadastros": total_cadastros, "status": "erro" if indices_recusados else "aviso",
+                    "estado_lote": estado, "com_erro": len(indices_recusados),
+                    "http_status": 200, "enviados_cad": enviados, "texto": texto,
                 })
                 return enviados, True
 
@@ -1364,7 +1429,7 @@ class Sincronizador:
             if c.get("obsoletas") or c.get("duplicadas_no_lote"):
                 self.aviso(f"{rotulo}: o lote contém versões antigas ou repetidas. Confira o resultado antes de continuar.")
                 return enviados, True
-            if estado == "falhou" or muitos_erros:
+            if estado == "falhou" or muitos_erros or (modo == "completo" and c.get("com_erro")):
                 self.aviso(f"{rotulo}: parado (veja os erros no Log)")
                 self._emitir_progresso({
                     "fase": "envio", "cadastro": cad, "rotulo": rotulo, "endpoint": endpoint_lote,
@@ -1376,8 +1441,8 @@ class Sincronizador:
             if c.get("com_erro"):
                 recusadas.update(identificador(cad, corpo["registros"][i]) for i in indices_recusados)
                 self.aviso(f"{rotulo}: as linhas recusadas ficaram pendentes para a próxima sincronização.")
-                # Até 10% permite terminar as partes seguintes, sem reenviar os erros na mesma rodada.
-                if modo != "completo" and quantidade < k.LIMITE_REGISTROS_LOTE:
+                # Apenas um delta pode continuar após recusas parciais.
+                if quantidade < k.LIMITE_REGISTROS_LOTE:
                     break
             if not avancou and modo != "completo":
                 self.aviso(f"{rotulo}: o cursor não avançou; parado")
@@ -1402,6 +1467,9 @@ class Sincronizador:
     def confirmar_inativacao_lote(self, lote_id: str, cadastro: str, token_confirmacao: str) -> tuple[bool, Resposta, ErroAmigavel | None]:
         """Confirma inativação suspensa pela trava de 30% (RN-INF-22)."""
         endpoint = f"POST /v1/lotes/{lote_id}/confirmar-inativacao"
+        if self.banco.lote_com_recusas(lote_id):
+            msg = "Há linhas recusadas. A inativação foi bloqueada no simulador."
+            return False, Resposta(0, {"mensagem": msg}), ErroAmigavel(0, "linhas_recusadas", msg, endpoint)
         r = self.cliente.confirmar_inativacao(lote_id, token_confirmacao)
         if r.status in (200, 202):
             corpo = _objeto_json(r.json)
@@ -1438,6 +1506,16 @@ class Sincronizador:
         resumo: dict[str, dict] = {}
         lista = list(cadastros or k.ORDEM)
         total_cads = len(lista)
+        if not self.cancelado:
+            try:
+                self.banco.exigir_formato_atual()
+            except ValueError as exc:
+                return {"resumo": {}, "parados": sorted(lista), "motivo": f"Envio bloqueado. {exc}"}
+            if (self._modo_cliente() == config.MODO_REST_V1
+                    and (modo == "completo" or self.banco.primeira_carga(self.cliente.destino))):
+                motivo = self._conferir_carga(lista)
+                if motivo:
+                    return {"resumo": {}, "parados": sorted(lista), "motivo": f"Carga não enviada. {motivo}"}
         for idx, cad in enumerate(lista, start=1):
             if self.cancelado:
                 break
@@ -1680,6 +1758,8 @@ class SimuladorEndpoints:
         elif spec.tipo_resposta == "pdf":
             extras.setdefault("Accept", "application/pdf")
         if spec.caminho == "/lotes/{id}/confirmar-inativacao":
+            if self.banco.lote_com_recusas((params or {})["id"].strip()):
+                raise ValueError("Há linhas recusadas. A inativação foi bloqueada no simulador.")
             if not any(h.lower() == "x-macuxi-confirmar-inativacao" for h in extras):
                 token_corpo = str(corpo.get("token_confirmacao") or "").strip() if isinstance(corpo, dict) else ""
                 extras["X-Macuxi-Confirmar-Inativacao"] = token_corpo or "sim-token-confirmacao-teste"
@@ -1715,6 +1795,26 @@ class SimuladorEndpoints:
             if r.status == 403 and self.ao_erro_403:
                 self.ao_erro_403(erro)
 
+        lote_com_erro = False
+        recusadas = 0
+        recebidas = 1
+        if ok and spec.caminho == "/lotes/{id}" and isinstance(r.json, dict):
+            situacao_lote = str(r.json.get("status") or "")
+            contagens = _objeto_json(r.json.get("contagens"))
+            qtd = contagens.get("com_erro")
+            erros = r.json.get("erros")
+            if type(qtd) is int and qtd > 0:
+                recusadas = qtd
+            elif isinstance(erros, list):
+                recusadas = len(erros)
+            total = contagens.get("recebidas")
+            recebidas = total if type(total) is int and total >= 0 else 0
+            lote_com_erro = recusadas > 0 or situacao_lote in ("falhou", "concluido_com_erros")
+            if lote_com_erro:
+                ok = False
+                texto = "O lote tem recusas. Confira as linhas no ERP." if recusadas else "Houve uma falha no lote. Confira o ERP."
+                erro = ErroAmigavel(r.status, "linhas_recusadas" if recusadas else "falhou", texto, endpoint_txt)
+
         resumo = ""
         if spec.tipo_resposta == "pdf" and ok:
             resumo = f"PDF DANFE ({len(r.conteudo_bytes)} bytes)"
@@ -1735,7 +1835,12 @@ class SimuladorEndpoints:
             if isinstance(r.json, dict):
                 ref_id = str(r.json.get("lote_id") or r.json.get("id") or req_id)
             precond = None if ok else self._classificar_precondicao_esperada(spec, params, corpo, r, erro)
-            if precond is not None:
+            if lote_com_erro:
+                ref_id = str((params or {}).get("id") or ref_id)
+                status_hist = situacao_lote if situacao_lote in ("aguardando_confirmacao", "falhou") else "concluido_com_erros"
+                detalhe_hist = erro.mensagem
+                com_erro_hist = recusadas
+            elif precond is not None:
                 status_hist, detalhe_hist = precond
                 com_erro_hist = 0
             else:
@@ -1755,7 +1860,7 @@ class SimuladorEndpoints:
                 status=status_hist,
                 http_status=r.status,
                 lote_id=ref_id,
-                recebidas=1,
+                recebidas=recebidas,
                 novas=1 if r.status == 201 else 0,
                 atualizadas=1 if ok and spec.metodo in ("PATCH", "PUT", "DELETE") else 0,
                 com_erro=com_erro_hist,
