@@ -42,7 +42,7 @@ from .api import (
     explicar,
     resumir_saude,
 )
-from .banco import Banco, formatar_historico_txt, parsear_data_filtro, validar_pasta_csv
+from .banco import Banco, formatar_historico_txt, parsear_data_filtro, registro_tem_erro, validar_pasta_csv
 from .marca import MACUXI_ERP_LOGO_NEGATIVO_PNG_B64, MACUXI_SIMBOLO_NEGATIVO_PNG_B64
 
 
@@ -1169,7 +1169,12 @@ class App(tk.Tk):
         for cad, lbl in self._lbl_cont_cad.items():
             lbl.config(text=_fmt_int(self.banco.contar(cad)))
         avisos_legada = self.banco.detectar_base_legada()
-        if avisos_legada:
+        if self.banco.simulacao_anterior():
+            self.lbl_resumo_sinc.config(
+                text="Formato anterior. Use Carregar pasta CSV… e selecione a pasta mockup-data do pacote atual.",
+                foreground=AMBAR,
+            )
+        elif avisos_legada:
             self.lbl_resumo_sinc.config(
                 text=f"⚠ Base local desatualizada ({'; '.join(avisos_legada)}). Clique em 'Carregar pasta CSV…' para atualizar.",
                 foreground=AMBAR,
@@ -1383,9 +1388,9 @@ class App(tk.Tk):
             jan.destroy()
             self._carregar_pasta_csv()
 
-        bt_confirmar = ttk.Button(
-            rodape, text="Confirmar e ir para Endpoints", style="Primary.TButton", command=confirmar
-        )
+        separar = self.banco.simulacao_anterior()
+        acao = "Iniciar nova simulação" if separar else "Confirmar e ir para Endpoints"
+        bt_confirmar = ttk.Button(rodape, text=acao, style="Primary.TButton", command=confirmar)
         bt_confirmar.pack(side="left")
         if not rel["ok"]:
             bt_confirmar.state(["disabled"])
@@ -1395,12 +1400,19 @@ class App(tk.Tk):
         corpo = ttk.Frame(jan, padding=12)
         corpo.pack(fill="both", expand=True)
 
+        if separar:
+            ttk.Label(
+                corpo, text=("A base anterior fica separada neste computador. O envio automático será desligado.\n"
+                             "A conexão continua a mesma. Antes de enviar, escolha uma empresa de simulação vazia no ERP."),
+                wraplength=850, justify="left",
+            ).pack(fill="x", pady=(0, 8))
+
         # Faixa resumo verde ou vermelha
         if rel["ok"]:
             bg_r, fg_r = VERDE_BG, VERDE
             txt_r = (
-                f"✔ {rel['presentes']}/{rel['total_arquivos']} arquivos encontrados e validados · "
-                f"{_fmt_int(rel['total_validas'])} linhas válidas · 0 erros. Pronto para importar."
+                f"✔ {rel['presentes']}/{rel['total_arquivos']} arquivos validados · "
+                f"{_fmt_int(rel['total_validas'])} linhas válidas."
             )
         else:
             bg_r, fg_r = VERMELHO_BG, VERMELHO
@@ -1576,9 +1588,9 @@ class App(tk.Tk):
             base = 88
         elif col in k.COLUNAS_MOEDA:
             base = 120
-        elif col == "sku":
-            base = 148
-        elif col in ("codigo", "ncm", "cest", "status", "ambiente"):
+        elif col in ("sku", "codigo"):
+            base = 168
+        elif col in ("ncm", "cest", "status", "ambiente"):
             base = 118
         elif col in k.COLUNAS_DATA_HORA:
             base = 172
@@ -1680,7 +1692,7 @@ class App(tk.Tk):
         self.faixa_aviso_completa = tk.Frame(f, bg=AMBAR_BG, highlightbackground=AMBAR, highlightthickness=1)
         tk.Label(
             self.faixa_aviso_completa,
-            text="⚠ Carga completa ativa: registros fora desta carga serão inativados no ERP (sujeito à trava de 30%).",
+            text="⚠ Na carga completa, registros ausentes podem ser inativados no ERP. Acima de 30%, é preciso confirmar.",
             bg=AMBAR_BG, fg=AMBAR, font=("Segoe UI", 9, "bold"), anchor="w", padx=10, pady=4,
         ).pack(fill="x")
 
@@ -1729,9 +1741,11 @@ class App(tk.Tk):
             self.grade_ep.column(col, width=larg, minwidth=minw, anchor=anc, stretch=(col == "caminho"))
         self._configurar_tags_contraste_treeview(self.grade_ep)
         sy_ep = ttk.Scrollbar(esq, orient="vertical", command=self.grade_ep.yview)
-        self.grade_ep.configure(yscrollcommand=sy_ep.set)
+        sx_ep = ttk.Scrollbar(esq, orient="horizontal", command=self.grade_ep.xview)
+        self.grade_ep.configure(yscrollcommand=sy_ep.set, xscrollcommand=sx_ep.set)
         self.grade_ep.grid(row=0, column=0, sticky="nsew")
         sy_ep.grid(row=0, column=1, sticky="ns")
+        sx_ep.grid(row=1, column=0, sticky="ew")
         self.grade_ep.bind("<<TreeviewSelect>>", lambda _e: self._ao_selecionar_endpoint(), add="+")
 
         # Coluna direita empilhada: topo = Dados/JSON (46%), embaixo = Log e atividade em tempo real (54%)
@@ -1856,13 +1870,20 @@ class App(tk.Tk):
         barra_live.grid(row=0, column=0, sticky="ew", pady=(0, 4))
         self.lbl_live_status = tk.Label(
             barra_live, text="Pronto para sincronizar", bg=BRANCO, fg=AZUL_NOITE,
-            font=("Segoe UI", 9, "bold"), anchor="w",
+            font=("Segoe UI", 9, "bold"), anchor="w", justify="left", wraplength=520,
         )
-        self.lbl_live_status.pack(side="left", fill="x", expand=True)
         self.lbl_pendencias = tk.Label(
             barra_live, text="Pendências: —", bg=BRANCO, fg=TEXTO_APOIO, font=("Segoe UI", 9), anchor="e",
         )
         self.lbl_pendencias.pack(side="right", padx=(8, 0))
+        self.lbl_live_status.pack(side="left", fill="x", expand=True)
+
+        def ajustar_aviso(evento) -> None:
+            largura = max(100, evento.width - 6)
+            if int(self.lbl_live_status.cget("wraplength")) != largura:
+                self.lbl_live_status.configure(wraplength=largura)
+
+        self.lbl_live_status.bind("<Configure>", ajustar_aviso, add="+")
 
         self.pb_live = ttk.Progressbar(
             self.painel_log, style="Macuxi.Horizontal.TProgressbar", mode="determinate", maximum=100, value=0
@@ -1878,10 +1899,10 @@ class App(tk.Tk):
         self.hist = ttk.Treeview(wrap_h, columns=cols_h, show="headings", selectmode="browse", height=5)
         for col, tit, larg, minw, anc in [
             ("em", "Data/hora", 122, 112, "w"),
-            ("operacao", "Operação", 96, 88, "w"),
+            ("operacao", "Operação", 124, 112, "w"),
             ("recurso_rest", "Endpoint", 196, 156, "w"),
             ("http_status", "HTTP", 52, 48, "center"),
-            ("status", "Situação", 138, 112, "w"),
+            ("status", "Situação", 154, 120, "w"),
             ("recebidas", "Qtd", 58, 50, "e"),
             ("com_erro", "Erros", 54, 48, "e"),
         ]:
@@ -2828,7 +2849,21 @@ class App(tk.Tk):
                     raise ValueError(f"Complete a pasta com {', '.join(ausentes)} e tente novamente.")
             elif validar_pasta_csv(pasta) != conferencia:
                 raise ValueError("Os arquivos mudaram desde a conferência. Selecione a pasta novamente.")
-            resultado = self.banco.importar_pasta(pasta)
+            if self.rodando:
+                raise ValueError("Aguarde a operação em andamento antes de importar.")
+            nova_simulacao = self.banco.simulacao_anterior()
+            if nova_simulacao:
+                if conferencia is None:
+                    raise ValueError("Use Carregar pasta CSV… para iniciar uma nova simulação.")
+                anterior = self.banco
+                self.banco, resultado = anterior.iniciar_simulacao(pasta, conferencia)
+                anterior.close()
+                self.var_envio_auto.set(False)
+                self.empresa.envio_automatico = False
+                self._aplicar_config_auto()
+                self._trocar_banco_perfil()
+            else:
+                resultado = self.banco.importar_pasta(pasta)
         except (csv.Error, UnicodeError, OSError):
             motivo = "Verifique os arquivos e a codificação UTF-8."
         except sqlite3.Error:
@@ -2838,7 +2873,8 @@ class App(tk.Tk):
         else:
             ignoradas = sum(r.get("ignoradas", 0) for r in resultado.values())
             if not ignoradas:
-                self._atualizar_resumo_base_local()
+                if not nova_simulacao:
+                    self._atualizar_resumo_base_local()
                 self._listar_dados()
                 return resultado
             contagem = "1 linha ignorada" if ignoradas == 1 else f"{_fmt_int(ignoradas)} linhas ignoradas"
@@ -2914,10 +2950,9 @@ class App(tk.Tk):
         if carga_completa:
             ok = messagebox.askyesno(
                 "Confirmar carga completa",
-                "A carga completa vai:\n"
-                "1. Enviar todos os 8 cadastros ativos do banco local;\n"
-                "2. Inativar no Macuxi ERP os registros antigos fora desta carga.\n\n"
-                "Se mais de 30% de algum cadastro for inativado, o ERP pausa o lote para confirmação no Log abaixo.\n\n"
+                "Confira se a empresa selecionada é exclusiva para a simulação.\n\n"
+                "A carga completa envia os 8 cadastros e pode inativar no ERP os registros ausentes.\n\n"
+                "Acima de 30%, o ERP exige confirmação. Lotes com recusas não podem ser confirmados aqui.\n\n"
                 "Deseja continuar?",
             )
             if not ok:
@@ -2946,11 +2981,16 @@ class App(tk.Tk):
                 rot_modo = "carga completa" if carga_completa else "delta"
                 self._publicar_evento(f"Envio iniciado ({rot_modo} · {cli.prefixo}).")
                 res = self.sinc.rodada(modo=modo_envio)
+                if res.get("motivo"):
+                    self._publicar_evento(("envio_bloqueado", res["motivo"]))
+                    return
                 self._publicar_evento(("fim_progresso", None))
-                self._publicar_evento(
-                    "Envio concluído."
-                    + (f" Parados: {', '.join(k.ROTULOS[c] for c in res['parados'])}." if res["parados"] else "")
-                )
+                if self.sinc.cancelado:
+                    self._publicar_evento("Envio interrompido.")
+                elif res["parados"]:
+                    self._publicar_evento(("log_erro", "Envio com pendências em " + ", ".join(k.ROTULOS[c] for c in res["parados"])))
+                else:
+                    self._publicar_evento("Envio concluído.")
             except ErroRede as e:
                 self._publicar_evento(("log_erro", str(e)))
             finally:
@@ -3233,12 +3273,14 @@ class App(tk.Tk):
             if status == "nao_aplicavel":
                 status = "Não aplicável"
                 n_nao_aplicavel += 1
-            elif status.startswith("pre_condicao") or status in ("concluido_com_erros", "aguardando_confirmacao"):
-                tag = "alerta"
-                n_alerta += 1
-            elif (http_st and int(http_st) >= 400) or status in ("falhou", "consulta_recusada", "escopo_insuficiente", "modulo_inativo", "empresa_inativa"):
+            elif registro_tem_erro(h):
+                if h.get("com_erro") and status in ("aguardando_confirmacao", "concluido_com_erros", "concluido"):
+                    status = "Com recusas"
                 tag = "erro"
                 n_erro += 1
+            elif status.startswith("pre_condicao") or status == "aguardando_confirmacao":
+                tag = "alerta"
+                n_alerta += 1
             elif status in ("ok", "concluido", "criado", "atualizado", "recebido", "inativado (lógico)", "inativacao_confirmada"):
                 tag = "ok"
                 n_ok += 1
@@ -3250,14 +3292,19 @@ class App(tk.Tk):
                 op_rot,
                 h.get("recurso_rest") or "",
                 "" if http_st is None else str(http_st),
-                status,
+                {"concluido": "Concluído", "aguardando_confirmacao": "A confirmar", "falhou": "Falhou",
+                 "concluido_com_erros": "Com erros"}.get(status, status),
                 "" if h.get("recebidas") is None else str(h.get("recebidas")),
                 "" if h.get("com_erro") is None else str(h.get("com_erro")),
             ]
             self.hist.insert("", "end", iid=str(i), values=valores, tags=(tag,) if tag else ())
         total = len(self._historico_atual)
         if not self.rodando and self._atividade_atual is None:
-            resumo_txt = f"{total} registro(s)  ·  {n_ok} OK  ·  {n_alerta} alerta(s)  ·  {n_erro} erro(s)"
+            resumo_txt = "1 operação" if total == 1 else f"{total} operações"
+            if n_ok == total and total:
+                resumo_txt += " concluída" if total == 1 else " concluídas"
+            elif total:
+                resumo_txt += f"  ·  {n_ok} OK  ·  {n_alerta} alerta(s)  ·  {n_erro} erro(s)"
             if n_nao_aplicavel:
                 situacao = "não aplicável" if n_nao_aplicavel == 1 else "não aplicáveis"
                 resumo_txt += f"  ·  {n_nao_aplicavel} {situacao}"
@@ -3327,24 +3374,26 @@ class App(tk.Tk):
             return
 
         status = str(item.get("status") or "")
-        if status == "aguardando_confirmacao":
+        lote_id = str(item.get("lote_id") or "")
+        erros = self.banco.erros(lote_id) if lote_id else []
+        tem_erro = bool(erros) or registro_tem_erro(item)
+        if status == "aguardando_confirmacao" and lote_id and not tem_erro and not self.banco.lote_com_recusas(lote_id):
             if self.bt_confirmar_inativacao.winfo_manager() != "pack":
                 self.bt_confirmar_inativacao.pack(side="left", padx=(6, 0), after=self.bt_limpar_filtros)
         elif self.bt_confirmar_inativacao.winfo_manager() == "pack":
             self.bt_confirmar_inativacao.pack_forget()
 
-        lote_id = str(item.get("lote_id") or "")
-        erros = self.banco.erros(lote_id) if lote_id else []
         detalhe = str(item.get("detalhe") or "").strip()
-        http_st = item.get("http_status")
-        tem_erro = bool(erros) or bool(item.get("com_erro")) or (http_st is not None and int(http_st) >= 400)
         if status == "nao_aplicavel":
             self.faixa_erro_log.config(bg=NEVOA, highlightbackground=AZUL_SUAVE)
             self.lbl_erro_log.config(text=detalhe or "Não aplicável", bg=NEVOA, fg=AZUL_NOITE,
                                      wraplength=max(300, self.painel_log.winfo_width() - 48))
             self.faixa_erro_log.grid(row=3, column=0, sticky="ew", pady=(4, 0))
         elif tem_erro:
-            if erros:
+            if status == "aguardando_confirmacao":
+                total = _fmt_int(int(item.get("com_erro") or len(erros)))
+                resumo = f"✖ Carga com {total} recusa(s). Inativação bloqueada. Clique duas vezes para ver os detalhes."
+            elif erros:
                 e0 = erros[0]
                 resumo = (
                     f"✖ {len(erros)} erro(s) por linha — ex.: {e0.get('external_id') or '-'} · "
@@ -3379,6 +3428,8 @@ class App(tk.Tk):
         if not item or item.get("status") != "aguardando_confirmacao":
             return
         lote_id = str(item.get("lote_id") or "")
+        if not lote_id or registro_tem_erro(item) or self.banco.lote_com_recusas(lote_id):
+            return
         cadastro = str(item.get("cadastro") or "")
         geracao = self._geracao_perfil
         token = simpledialog.askstring(
@@ -3419,6 +3470,7 @@ class App(tk.Tk):
     def _ler_fila(self) -> None:
         mudou_hist = False
         mudou_dados = False
+        bloqueio = None
         while not self.fila.empty():
             evento = self.fila.get()
             if isinstance(evento, tuple) and len(evento) == 2 and isinstance(evento[0], int):
@@ -3432,6 +3484,10 @@ class App(tk.Tk):
                 elif tipo == "progresso" and isinstance(dado, dict):
                     self._aplicar_progresso_live(dado)
                     mudou_hist = True
+                elif tipo == "envio_bloqueado":
+                    bloqueio = str(dado)
+                    self.pb_live["value"] = 0
+                    self._atividade_atual = None
                 elif tipo == "fim_progresso":
                     self.pb_live["value"] = 100
                     self._atividade_atual = None
@@ -3480,6 +3536,8 @@ class App(tk.Tk):
             self._atualizar_resumo_base_local()
             if self._modo_painel_dir == "dados":
                 self._listar_dados()
+        if bloqueio:
+            self._log(bloqueio, erro=True)
         self.after(250, self._ler_fila)
 
 

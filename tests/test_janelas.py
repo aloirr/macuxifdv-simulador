@@ -1050,7 +1050,7 @@ def test_confirmacao_ou_seletor_de_arquivo_nao_muda_o_perfil_de_destino(app, mon
     cad = "vendedor"
     _lista(app, cad)
     origem = app.banco.caminho
-    app.banco.registrar_operacao_rest(cad, "lote", "POST /v1/vendedores/lotes", "aguardando_confirmacao")
+    app.banco.registrar_operacao_rest(cad, "lote", "POST /v1/vendedores/lotes", "aguardando_confirmacao", 200, "lote-perfil")
     app._listar_hist()
     app.hist.selection_set("0")
     pasta = tmp_path / "exportacao"
@@ -1133,7 +1133,7 @@ def test_log_separa_nao_aplicavel_e_exibe_motivo_sem_http(app, monkeypatch, tmp_
     monkeypatch.setattr(messagebox, "showinfo", lambda titulo, texto: detalhes.append((titulo, texto)))
     app._ver_erros(None)
     assert detalhes == [("Detalhes · Não aplicável", motivo)]
-    app.hist.selection_set(por_status["falhou"])
+    app.hist.selection_set(por_status["Falhou"])
     app.update()
     assert str(app.lbl_erro_log.cget("fg")) == VERMELHO
     assert "Falha" in app.lbl_erro_log.cget("text")
@@ -1144,3 +1144,136 @@ def test_log_separa_nao_aplicavel_e_exibe_motivo_sem_http(app, monkeypatch, tmp_
     assert "Não aplicáveis      : 1" in exportado
     assert "Total com erro      : 1" in exportado
     assert "- | Não aplicável" in exportado and motivo in exportado
+
+
+def test_nova_simulacao_separa_base_sem_vinculo_ou_envio(app, tmp_path, monkeypatch):
+    pasta = _pasta_csv_teste(tmp_path / "atual")
+    anterior = Path(app.banco.caminho)
+    produto = _amostra("produto")
+    antigo = "THA-PRO-" + produto["sku"]
+    app.banco.gravar("produto", dict(produto, external_id=antigo))
+    app.banco.registrar_operacao_rest("produto", "lote_completo", "/v1/produtos/lotes", "concluido", 200)
+    app.empresa.envio_automatico = True
+    app.var_envio_auto.set(True)
+    app._aplicar_config_auto()
+    app._atualizar_resumo_base_local()
+    assert "Formato anterior" in app.lbl_resumo_sinc.cget("text")
+    monkeypatch.setattr(app, "_cliente", lambda **kw: pytest.fail("a importação não deve usar a rede"))
+    jan = app._carregar_pasta_csv(pasta)
+    assert jan._bt_confirmar.cget("text") == "Iniciar nova simulação"
+    jan.destroy()
+    assert Path(app.banco.caminho) == anterior and app.banco.simulacao_anterior()
+    jan = app._carregar_pasta_csv(pasta)
+    jan._bt_confirmar.invoke()
+    assert not jan.winfo_exists() and app.abas.select() == str(app.aba_endpoints)
+    assert not app.automatico and not config.carregar().envio_automatico
+    assert not app.var_carga_completa_bap.get() and not app.banco.historico()
+    assert app.banco.obter("produto", produto["sku"]) and not app.banco.obter("produto", antigo)
+    assert all(app.banco.contar(cad) == 1 for cad in k.ORDEM)
+    with Banco(anterior) as original, app._abrir_banco_perfil() as reaberto:
+        assert original.obter("produto", antigo) and len(original.historico()) == 1
+        assert reaberto.caminho == app.banco.caminho != str(anterior)
+        assert reaberto.obter("produto", produto["sku"]) and not reaberto.simulacao_anterior()
+        assert all(r["iguais"] == 1 for r in reaberto.importar_pasta(pasta).values())
+
+
+def test_nova_simulacao_nao_abandona_lote_pendente(app, tmp_path, monkeypatch):
+    from tkinter import messagebox
+    from simulador.banco import EnvioLote
+
+    pasta = _pasta_csv_teste(tmp_path / "atual")
+    app.banco.gravar("filial", dict(_amostra("filial"), external_id="BAP-FIL-" + _amostra("filial")["codigo"]))
+    assert app.banco.preparar_envio("destino", "filial", EnvioLote("teste", "abc", {"registros": []}), None)
+    avisos = []
+    monkeypatch.setattr(messagebox, "showwarning", lambda titulo, texto, **kw: avisos.append(texto))
+    janela = app._carregar_pasta_csv(pasta)
+    janela._bt_confirmar.invoke()
+    assert janela.winfo_exists() and "envio pendente" in avisos[0]
+    assert app.banco.ler_envio("destino", "filial").chave == "teste"
+    assert app.banco.simulacao_anterior()
+    assert not Path(app.banco.caminho).with_name("simulacao.sqlite3").exists()
+    janela.destroy()
+
+
+def test_importar_pasta_antiga_desfaz_todos_os_cadastros(app, tmp_path):
+    pasta = _pasta_csv_teste(tmp_path / "antiga")
+    arquivo = pasta / "produto.csv"
+    sku = _amostra("produto")["sku"]
+    arquivo.write_text(arquivo.read_text(encoding="utf-8").replace(
+        "\n" + sku + ";", "\nTHA-PRO-" + sku + ";"), encoding="utf-8")
+    with pytest.raises(ValueError, match="pacote atual"):
+        app.banco.importar_pasta(pasta)
+    assert all(app.banco.contar(cad) == 0 for cad in k.ORDEM)
+
+
+
+def test_bloqueio_antes_do_envio_permanece_visivel_apos_processar_fila(app, monkeypatch):
+    from tkinter import messagebox
+    from simulador.api import ClienteApi, Resposta
+
+    app.abas.select(app.aba_endpoints)
+    app.banco.gravar("filial", _amostra("filial"))
+    cli = ClienteApi("https://erp.invalid", "sim", "exemplo")
+    def consultar(metodo, caminho, *args, **kw):
+        assert metodo == "GET" and caminho.startswith("/filiais?")
+        return Resposta(200, {"itens": [{"cnpj": _amostra("filial")["cnpj"], "external_id": "outro"}],
+                              "tem_mais": False})
+    monkeypatch.setattr(cli, "_chamar", consultar)
+    monkeypatch.setattr(app, "_cliente", lambda: cli)
+    monkeypatch.setattr(app, "_em_fundo", lambda alvo: alvo())
+    monkeypatch.setattr(messagebox, "askyesno", lambda *args: True)
+    app.var_carga_completa_bap.set(True)
+    app._enviar()
+    app._ler_fila()
+    app.update_idletasks()
+    assert "empresa de simulação vazia" in app.lbl_live_status.cget("text")
+    assert float(app.pb_live["value"]) == 0 and not app.hist.get_children()
+    assert not app.bt_confirmar_inativacao.winfo_manager()
+
+
+def test_resumo_da_carga_mostra_operacoes_e_legendas_sem_mudar_dados(app):
+    app.abas.select(app.aba_endpoints)
+    for n in (1, 2):
+        app.banco.registrar_operacao_rest("produto", "lote_completo", "POST /v1/produtos/lotes",
+                                          "concluido", 200, f"produto-{n}", recebidas=4695)
+        app._listar_hist()
+        assert app.lbl_live_status.cget("text") == ("1 operação concluída" if n == 1 else "2 operações concluídas")
+        valores = app.hist.item("0", "values")
+        assert valores[1] == "Lote completo" and valores[4] == "Concluído" and valores[5] == "4695"
+        assert app.banco.historico()[0]["status"] == "concluido"
+    assert app.grade_ep.cget("xscrollcommand")
+    app.banco.registrar_operacao_rest("produto", "lote_completo", "POST /v1/produtos/lotes",
+                                      "concluido", 200, "produto-3", recebidas=1, com_erro=1)
+    app._listar_hist()
+    assert app.hist.item("0", "values")[4] == "Com recusas"
+    assert "1 erro" in app.lbl_live_status.cget("text")
+
+
+def test_bloqueio_ajusta_a_largura_sem_cortar_pendencias(app):
+    app.geometry("1020x620")
+    app.abas.select(app.aba_endpoints)
+    app.lbl_live_status.config(text="Carga não enviada. Formas de pagamento com códigos diferentes no ERP. "
+                                    "Use uma empresa de simulação vazia.")
+    for aviso in ("Pendências: —", "Pendências: consultando…", "Pendências: sem chave"):
+        app.lbl_pendencias.config(text=aviso)
+        app.update()
+        assert app.lbl_pendencias.winfo_width() >= app.lbl_pendencias.winfo_reqwidth()
+        assert int(app.lbl_live_status.cget("wraplength")) < app.lbl_live_status.winfo_width()
+        assert app.lbl_live_status.winfo_height() >= app.lbl_live_status.winfo_reqheight()
+
+
+@pytest.mark.parametrize("status,rotulo", [("falhou", "Falhou"), ("concluido_com_erros", "Com erros")])
+def test_log_e_txt_informam_falha_sem_inventar_recusas(app, status, rotulo):
+    from simulador.banco import formatar_historico_txt
+
+    app.abas.select(app.aba_endpoints)
+    app.banco.registrar_operacao_rest("lotes", "simulacao_get", "GET /v1/lotes/exemplo", status, 200, "exemplo",
+                                      detalhe="Falha no lote", com_erro=0)
+    app._listar_hist()
+    assert app.hist.item("0", "values")[4] == rotulo and app.hist.item("0", "values")[6] == "0"
+    assert "1 erro" in app.lbl_live_status.cget("text")
+    app.hist.selection_set("0")
+    app.update()
+    assert "Falha no lote" in app.lbl_erro_log.cget("text")
+    txt = formatar_historico_txt(app.banco.historico(), versao_simulador="exemplo")
+    assert "Total com erro      : 1" in txt

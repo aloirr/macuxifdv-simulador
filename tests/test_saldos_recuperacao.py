@@ -265,3 +265,17 @@ def test_resultado_incoerente_preserva_o_lote_e_retoma_so_por_consulta(tmp_path,
             assert b.ler_envio(erp.destino, "vendedor").corpo is not None
         assert sincronizar(b, erp, "vendedor")["parados"] == []
         assert len(erp.envios) == 1 and erp.lidos == 2
+
+
+
+def test_recusa_na_primeira_parte_nao_conclui_carga_completa(monkeypatch):
+    monkeypatch.setattr(k, "LIMITE_REGISTROS_LOTE", 20)
+    with Banco(":memory:") as banco:
+        erp = Receptor()
+        linhas = preparar(banco, "vendedor", 21)
+        erp.rejeitar = {linhas[0]["external_id"]}
+        res = sincronizar(banco, erp, "vendedor", modo="completo")
+        assert res["parados"] == ["vendedor"]
+        assert len(erp.envios) == 1 and not erp.envios[0]["sessao"]["ultimo"]
+        assert len(erp.ids()) == 20
+        assert banco.historico()[0]["com_erro"] == 1

@@ -171,6 +171,10 @@ def test_sincronizador_bap_central_um_clique(tmp_path: Path):
             super().__init__("https://erp.exemplo.invalid", "sim", "mk_test_12345678")
             self._cursores: dict[str, dict | None] = {}
 
+        def listar_delta(self, recurso: str, **kwargs) -> Resposta:
+            assert recurso in ("filiais", "formas-pagamento", "produtos", "estoque")
+            return Resposta(200, {"itens": [], "tem_mais": False})
+
         def cursor(self, cad: str) -> Resposta:
             return Resposta(200, {"cursor": self._cursores.get(cad)}, "")
 
@@ -266,6 +270,10 @@ def test_sincronizador_bap_central_carga_completa(tmp_path: Path):
         def __init__(self) -> None:
             super().__init__("https://erp.exemplo.invalid", "sim", "mk_test_12345678")
             self._cursores: dict[str, dict | None] = {}
+
+        def listar_delta(self, recurso: str, **kwargs) -> Resposta:
+            assert recurso in ("filiais", "formas-pagamento", "produtos", "estoque")
+            return Resposta(200, {"itens": [], "tem_mais": False})
 
         def cursor(self, cad: str) -> Resposta:
             return Resposta(200, {"cursor": self._cursores.get(cad)}, "")
