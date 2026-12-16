@@ -46,6 +46,16 @@ Regra fixa do Alexandre para todos os agentes, inclusive Claude, Codex e Google.
 
 No Simulador, valide o SQLite local e execute os testes de tela com ambiente gráfico. Aplique a verificação de coordenação nos repositórios que oferecem `scripts/coord.mjs`. O CI final deste projeto é `gerar-exe`.
 
+## Regra fixa de execução e retomada · 16/12/2026
+
+Vale para todos os agentes e tarefas abertas, inclusive após compactação ou troca de sessão.
+
+- Antes de começar ou retomar, leia o último registro da tarefa e confira as mudanças desde então. Compare o código, os PRs, as execuções em curso e a versão publicada. Uma tarefa aberta pode aguardar apenas validação. Separe implementação, revisão, publicação e comprovação em uso.
+- Mantenha um único registro no quadro, na tarefa ou no PR existente. Ao avançar, parar ou transferir, atualize responsável, revisão, evidências e IDs, bloqueio e próxima ação. Omita segredos e dados pessoais. Retome a execução existente pelo ID. Se houver dúvida sobre um disparo, confira o histórico antes de agir.
+- Confira espaço, dependências, acessos e verificações acionadas pelos arquivos antes de trabalhar. Divida o trabalho sem sobrepor responsáveis. Execute em paralelo as etapas independentes e reúna as revisões aplicáveis sobre a mesma revisão final.
+- Faça uma vez cada verificação local exigida para a revisão. Antes de repetir, registre o motivo e o alcance da repetição. Mudança relevante, evidência inválida, falha comprovada ou controle obrigatório justificam nova execução. Repita só o necessário e preserve o histórico. Em falha externa, confirme a recuperação antes da nova tentativa permitida.
+- Respeite a regra Tudo Local Antes do GitHub, o CI final obrigatório, os Guardiões e as autorizações. Informe tempo medido, espera externa e economia estimada separadamente. Não prometa prazo de serviço indisponível.
+
 ## Regra fixa de integração contínua · 13/12/2026
 
 Alexandre definiu este padrão para os projetos atuais e novos do ecossistema Macuxi e BAP.
