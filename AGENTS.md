@@ -65,3 +65,12 @@ Alexandre definiu este padrão para os projetos atuais e novos do ecossistema Ma
 - Preservar escopo, testes, Guardiões, revisões e aprovações. Comprovar que a divisão cobre cada caso uma única vez, inclusive testes novos. Manter a verificação final obrigatória e bloquear falha, cancelamento ou ausência de qualquer etapa exigida para o escopo.
 - Cancelar somente execuções superadas do mesmo PR. Separar chaves de cache por ferramenta e grupo. Não reutilizar credenciais, dados de clientes ou resultados de outra revisão como evidência.
 - Manter publicação, migrações e deploy sob as autorizações próprias. Ao iniciar um projeto, incluir estas regras nas instruções do repositório e validar o CI no primeiro PR.
+
+## Regra fixa de definição de entrega em produção · 16/12/2026
+
+Regra fixa do Alexandre para todos os agentes e sessões, inclusive após compactação ou troca de sessão.
+
+- Uma correção ou melhoria somente é considerada entregue quando estiver publicada em produção, disponível para uso e com funcionamento verificado após a publicação. Integrar o código ao `main` não encerra a tarefa.
+- Cumprir o ciclo completo autorizado dos sistemas alterados: implementação, testes locais completos, revisões independentes obrigatórias, abertura de PR, CI e Guardiões verdes, merge, preparação da versão, publicação/deploy, conferência da versão publicada e comprovação do funcionamento em produção.
+- Não solicitar novamente autorizações já concedidas pelo Alexandre. Quando um controle exigir aprovação específica (governança ou deploy nominal), apresentar imediatamente a solicitação consolidada e prosseguir com as demais etapas liberadas.
+- Executar testes físicos em aparelho apenas por solicitação expressa do Alexandre e preservar dados, credenciais, histórico e integrações existentes.
